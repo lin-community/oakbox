@@ -10,8 +10,28 @@ import std.os
 import std.strings
 import std.testing
 
+fun McpJsonStr(s: String) -> String {
+	let sb = StringBuilder.New()
+	sb.AppendByte(b'"')
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b'\\' {
+			sb.Append(#"\\"#)
+		} else if b == b'"' {
+			sb.Append(#"\""#)
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.AppendByte(b'"')
+	sb.Build()
+}
+
 fun MakeMcpTempDir(t: ^testing.Test, tag: String) -> String {
-	let dir = os.TempDir() + "/oakbox-mcp-test-" + tag + "-" + kernel.Sha256Hex((tag + "-seed").Bytes()).Slice(0, 10)
+	let raw = os.TempDir().Replace("\\", "/")
+	let dir = raw + "/oakbox-mcp-test-" + tag + "-" + kernel.Sha256Hex((tag + "-seed").Bytes()).Slice(0, 10)
 	_ = fs.RemoveAll(dir)
 	t.AssertOk(fs.EnsureDir(dir))
 	dir
@@ -111,12 +131,18 @@ fun TestMcpWorldClockDiffVerifyAndDriverLifecycle(t: ^testing.Test) {
 	defer handle.Close()
 	InitMcpSession(t, handle.server)
 
-	let snapRes = CallTool(t, handle.server, 10, "world_snap", #"{"dir":""# + worldA + #"","epoch_ms":1000}"#)
+	let snapRes = CallTool(t, handle.server, 10, "world_snap", #"{"dir":"# + McpJsonStr(worldA) + #","epoch_ms":1000}"#)
 	t.Equal(snapRes.GetBool("isError") ?? true, false)
 	let digest = json.Value.Obj(snapRes.GetObj("structuredContent") ?? [:]).GetStr("digest") ?? ""
 	t.Equal(digest.Len(), 64)
 
-	let forkRes = CallTool(t, handle.server, 11, "world_fork", #"{"digest":""# + digest + #"","label":"fork-1"}"#)
+	let forkRes = CallTool(
+		t,
+		handle.server,
+		11,
+		"world_fork",
+		#"{"digest":"# + McpJsonStr(digest) + #","label":"fork-1"}"#,
+	)
 	t.Equal(forkRes.GetBool("isError") ?? true, false)
 
 	// Virtual clock valid + stale expectation rejected without mutation.
@@ -144,7 +170,7 @@ fun TestMcpWorldClockDiffVerifyAndDriverLifecycle(t: ^testing.Test) {
 		handle.server,
 		16,
 		"oakbox_diff",
-		#"{"world_a":""# + worldA + #"","world_b":""# + worldB + "\"}",
+		#"{"world_a":"# + McpJsonStr(worldA) + #","world_b":"# + McpJsonStr(worldB) + "}",
 	)
 	t.Equal(diffRes.GetBool("isError") ?? true, false)
 	let diffSc = json.Value.Obj(diffRes.GetObj("structuredContent") ?? [:])
@@ -153,8 +179,8 @@ fun TestMcpWorldClockDiffVerifyAndDriverLifecycle(t: ^testing.Test) {
 
 	// oakbox_verify with pinned spec.
 	let pinned = t.AssertOk(verify.InitSpec(root))
-	let verArgs = #"{"spec_path":""# + pinned.specPath + #"","actual_world":""# + worldA +
-		#"","spec_sha256":""# + pinned.sha256 + "\"}"
+	let verArgs = #"{"spec_path":"# + McpJsonStr(pinned.specPath) + #","actual_world":"# +
+		McpJsonStr(worldA) + #","spec_sha256":"# + McpJsonStr(pinned.sha256) + "}"
 	t.Equal(CallTool(t, handle.server, 17, "oakbox_verify", verArgs).GetBool("isError") ?? true, false)
 
 	// driver_devices, driver_route (mandatory Apple guardrail), capture, teardown, reconcile, restore.

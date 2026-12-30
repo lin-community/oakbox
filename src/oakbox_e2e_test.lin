@@ -139,8 +139,28 @@ fun E2eBuildDuplicateChargeWal() -> List[U8] {
 	out
 }
 
+fun E2eJsonStr(s: String) -> String {
+	let sb = StringBuilder.New()
+	sb.AppendByte(b'"')
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b'\\' {
+			sb.Append(#"\\"#)
+		} else if b == b'"' {
+			sb.Append(#"\""#)
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.AppendByte(b'"')
+	sb.Build()
+}
+
 fun E2eTempDir(t: ^testing.Test, tag: String) -> String {
-	let d = os.TempDir() + "/oakbox-e2e-" + tag + "-" + kernel.Sha256Hex((tag + "-m9").Bytes()).Slice(0, 10)
+	let raw = os.TempDir().Replace("\\", "/")
+	let d = raw + "/oakbox-e2e-" + tag + "-" + kernel.Sha256Hex((tag + "-m9").Bytes()).Slice(0, 10)
 	_ = fs.RemoveAll(d)
 	t.AssertOk(fs.EnsureDir(d))
 	d
@@ -386,9 +406,9 @@ fun TestE2eNightlyGateOfflineExpenseDuplicateChargeAndMcp19(t: ^testing.Test) {
 
 	let s = mh.server
 	_ = E2eMcpOk(t, s, 3, "oakbox_discover", "{}")
-	let snapDigest = E2eMcpOk(t, s, 4, "world_snap", #"{"dir":""# + baseDir + #"","epoch_ms":1000}"#).GetStr("digest") ?? ""
+	let snapDigest = E2eMcpOk(t, s, 4, "world_snap", #"{"dir":"# + E2eJsonStr(baseDir) + #","epoch_ms":1000}"#).GetStr("digest") ?? ""
 	t.Equal(snapDigest.Len(), 64)
-	_ = E2eMcpOk(t, s, 5, "world_fork", #"{"digest":""# + snapDigest + #"","label":"mcp-f1"}"#)
+	_ = E2eMcpOk(t, s, 5, "world_fork", #"{"digest":"# + E2eJsonStr(snapDigest) + #","label":"mcp-f1"}"#)
 	_ = E2eMcpOk(t, s, 6, "clock_advance", #"{"set_ms":2000}"#)
 	let stale = E2eMcpCall(t, s, 7, "clock_advance", #"{"expected_ms":1999,"delta_ms":50}"#)
 	t.Equal(stale.GetBool("isError") ?? false, true)
@@ -398,12 +418,18 @@ fun TestE2eNightlyGateOfflineExpenseDuplicateChargeAndMcp19(t: ^testing.Test) {
 	let armArgs = #"{"upstream_port":"# + upPort.ToString() + #","rules":[{"id":"r1","action":"pass"}]}"#
 	_ = E2eMcpOk(t, s, 9, "fault_arm", armArgs)
 	_ = E2eMcpOk(t, s, 10, "fault_events", "{}")
-	_ = E2eMcpOk(t, s, 11, "fault_replay", #"{"cassette_path":""# + baseDir + "/http.json\"}")
+	_ = E2eMcpOk(t, s, 11, "fault_replay", #"{"cassette_path":"# + E2eJsonStr(baseDir + "/http.json") + "}")
 	_ = E2eMcpOk(t, s, 12, "fault_stop", "{}")
-	let diffSc = E2eMcpOk(t, s, 13, "oakbox_diff", #"{"world_a":""# + baseDir + #"","world_b":""# + buggyDir + "\"}")
+	let diffSc = E2eMcpOk(
+		t,
+		s,
+		13,
+		"oakbox_diff",
+		#"{"world_a":"# + E2eJsonStr(baseDir) + #","world_b":"# + E2eJsonStr(buggyDir) + "}",
+	)
 	t.Equal(diffSc.GetBool("identical") ?? true, false)
-	let verArgs = #"{"spec_path":""# + specPath + #"","actual_world":""# + fixedDir +
-		#"","baseline_world":""# + baseDir + "\"}"
+	let verArgs = #"{"spec_path":"# + E2eJsonStr(specPath) + #","actual_world":"# + E2eJsonStr(fixedDir) +
+		#","baseline_world":"# + E2eJsonStr(baseDir) + "}"
 	t.Equal(E2eMcpOk(t, s, 14, "oakbox_verify", verArgs).GetBool("passed") ?? false, true)
 	_ = E2eMcpOk(t, s, 15, "driver_route", #"{"step":"verify"}"#)
 	_ = E2eMcpOk(t, s, 16, "driver_devices", "{}")
