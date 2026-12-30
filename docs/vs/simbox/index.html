@@ -3,16 +3,16 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Oakbox 对比 simbox · Lin 语言 (Lin Programming Language) 纯 Lin 确定性验证沙盒</title>
-  <meta name="description" content="Oakbox（橡盒）__OAKBOX_VERSION__ 与 simbox 的客观架构对比：面向 Lin 语言 (Lin Programming Language) 的单二进制零 C FFI 验证沙盒、纯 Lin SQLite3+WAL 与 bplist00 解析、OpenHarmony hdc 驱动、Apache-2.0 与 Apple 硬件许可证边界。">
+  <title>Oakbox 对比 simbox（双主线对照）· Lin 语言 (Lin Programming Language)</title>
+  <meta name="description" content="Oakbox（橡盒）__OAKBOX_VERSION__ 与 anshpay/simbox 的双主线客观架构对比：A 面 Linux 免 Mac 跑 iOS 模拟器（x86Sim）、SwiftUI（xtool）、macOS KVM VM 与多端设备编排；B 面 19 个 MCP 工具的 AI 确定性验证沙盒。">
   <link rel="canonical" href="https://lin-community.github.io/oakbox/vs/simbox/">
   <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/oakbox/vs/simbox/">
   <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/oakbox/vs/simbox/">
   <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
   <meta property="og:type" content="article">
   <meta property="og:site_name" content="Oakbox · Lin 语言 (Lin Programming Language)">
-  <meta property="og:title" content="Oakbox 对比 simbox — 纯 Lin 单二进制 vs Python+Rust 混合架构">
-  <meta property="og:description" content="从部署形态、C FFI 表面、二进制解析、设备驱动（含 HarmonyOS hdc）、MCP 接口与 Apple 硬件合规边界客观对比 Oakbox 与 simbox。">
+  <meta property="og:title" content="Oakbox 对比 simbox — 免 Mac 跑 iOS/macOS 与 AI 验证沙盒双主线对照">
+  <meta property="og:description" content="客观对比 Oakbox（纯 Lin 单二进制 + sysinfo/ssh/vmm@0.2.0）与 simbox（Python + Rust 混合）在免 Mac 移动端编排与 AI 确定性验证两条主线上的异同。">
   <meta property="og:url" content="https://lin-community.github.io/oakbox/vs/simbox/">
   <meta property="og:image" content="https://lin-community.github.io/oakbox/assets/og-card.png">
   <meta property="og:image:width" content="1200">
@@ -20,15 +20,15 @@
   <meta property="og:locale" content="zh_CN">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Oakbox 对比 simbox · Lin 语言 (Lin Programming Language)">
-  <meta name="twitter:description" content="客观对比 Oakbox 纯 Lin 确定性验证沙盒与 simbox Python+Rust 混合方案（无虚构性能跑分）。">
+  <meta name="twitter:description" content="双主线客观对比 Oakbox 纯 Lin 方案与 simbox Python+Rust 混合方案（无虚构性能跑分）。">
   <meta name="twitter:image" content="https://lin-community.github.io/oakbox/assets/og-card.png">
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
     "@type": "TechArticle",
     "inLanguage": "zh-CN",
-    "headline": "Oakbox 对比 simbox — Lin 语言纯 Lin 确定性验证沙盒架构比较",
-    "description": "面向 Lin 语言 (Lin Programming Language) 的 Oakbox __OAKBOX_VERSION__ 与 simbox 的客观技术对比。",
+    "headline": "Oakbox 对比 simbox — 免 Mac 跑 iOS/macOS 与 AI 确定性验证沙盒双主线对比",
+    "description": "面向 Lin 语言 (Lin Programming Language) 的 Oakbox __OAKBOX_VERSION__ 与 simbox 的客观双主线技术对比。",
     "url": "https://lin-community.github.io/oakbox/vs/simbox/",
     "about": {
       "@type": "SoftwareApplication",
@@ -101,63 +101,63 @@
         <div class="subpage-crumb">
           <a href="../../">Oakbox 首页</a>
           <span>/</span>
-          <span>架构对比</span>
+          <span>双主线对比</span>
         </div>
-        <h1>Oakbox 对比 simbox</h1>
+        <h1>Oakbox 对比 simbox（双主线对照）</h1>
         <p class="subpage-lead">
-          <strong>Oakbox（橡盒）__OAKBOX_VERSION__</strong> 以单个零 FFI 二进制为 <strong>Lin 语言 (Lin Programming Language)</strong> 提供完整的确定性验证沙盒工作流。以下为与 <code>simbox</code> 的客观架构对比——不包含任何未经实测的虚构性能跑分。
+          <code>anshpay/simbox</code> 和 <strong>Oakbox（橡盒）__OAKBOX_VERSION__</strong> 本质上都是<strong>把两件互补的事放进同一个 CLI</strong>：<strong>A 面</strong>是在 Linux 上免 Mac 编排 iOS/macOS 与多端设备（<code>x86Sim</code>、<code>xtool</code>、QEMU/KVM macOS 虚拟机、Android 与团队真 Mac）；<strong>B 面</strong>是给 AI 编程助手用的 19 工具确定性验证沙盒（<code>mcp</code>、快照/分叉、HTTP 故障代理、SQLite/JSON/plist 差异对比、缩减与二分）。以下为两条主线的客观对照，不含虚构性能跑分。
         </p>
 
-        <h2>核心架构横向对比</h2>
+        <h2>双主线与架构横向对比</h2>
         <div class="subpage-table-wrap">
           <table class="subpage-table">
             <thead>
               <tr>
                 <th>对比维度</th>
-                <th>Oakbox __OAKBOX_VERSION__（Lin 语言）</th>
+                <th>Oakbox __OAKBOX_VERSION__（纯 Lin）</th>
                 <th>simbox（Python + Rust 混合）</th>
               </tr>
             </thead>
             <tbody>
               <tr>
-                <td><strong>运行时与交付形态</strong></td>
-                <td>单个静态编译的纯 Lin 二进制（<code>oakbox</code>），无需安装 Python 虚拟环境或跨语言桥接。</td>
-                <td>由 Python 编排层与 Rust 原生扩展组件协同组成。</td>
+                <td><strong>产品定位（双主线）</strong></td>
+                <td>单二进制同时覆盖：A 面跨端/Linux 免 Mac 编排 + B 面 19 工具 AI 确定性验证沙盒。</td>
+                <td>同一 CLI 同时覆盖：A 面移动端与 Linux 免 Mac 开发编排 + B 面 19 工具 AI 验证引擎。</td>
               </tr>
               <tr>
-                <td><strong>C FFI 依赖面</strong></td>
-                <td>全部 10 个子包 <strong>0 C FFI</strong>（不使用 <code>std.ffi</code>、<code>@Extern</code> 或 <code>@Link</code>），原生集成 <code>sysinfo/ssh/vmm@0.2.0</code>。</td>
-                <td>存在 Python / Rust 及外部动态库之间的原生扩展边界。</td>
+                <td><strong>A 面 · Linux 免 Mac（iOS 模拟器 / SwiftUI）</strong></td>
+                <td>内置 <code>oakbox.x86sim</code> 与 <code>oakbox.vm_dev</code>：编排 <code>x86Sim</code> / <code>xtool</code>（<code>setup/start/stop/open/screenshot</code>、<code>new/run/dev</code>）、真 PNG 非空白校验、<code>TurboPool</code> cgroup v2 温池与 Mach-O 预检（绝不下载 Apple 软件）。</td>
+                <td>编排开源 <code>x86Sim</code>（无 VM 跑 Apple 27.2 模拟器）与 <code>xtool</code>（SwiftUI / React Native / Flutter 在 Linux 上构建运行）。</td>
               </tr>
               <tr>
-                <td><strong>SQLite3 + WAL 与 <code>bplist00</code></strong></td>
-                <td><code>oakbox.verify</code> 内置 100% 纯 Lin 的 SQLite3 + WAL 页解析器、查询求值器、XML plist 与二进制 <code>bplist00</code> 编解码器。</td>
-                <td>依赖宿主机或运行时生态的数据库与 plist 解析库。</td>
+                <td><strong>A 面 · macOS KVM VM 与宿主机调优</strong></td>
+                <td>下沉并复用纯 Lin 底座：<code>vmm@0.2.0</code>（QMP <code>standby/wake/snapshot</code> + QCOW2 防穿越校验）、<code>ssh@0.2.0</code>（<code>MuxPool</code> 遥控 <code>simctl</code>）、<code>sysinfo@0.2.0</code>（<code>host tune</code> 与零 root 缓存）。</td>
+                <td>由 Python 编排层驱动 QEMU / KVM / <code>reims-vgpu</code> 与 SSH，管理 macOS 26/27 虚拟机及团队真 Mac 协同。</td>
               </tr>
               <tr>
-                <td><strong>设备驱动矩阵与无 Mac 编排</strong></td>
-                <td>内置 <code>local</code>（实机验证）及 <code>linux-x86sim</code>、<code>linux-kvm-vm</code>、<code>android</code>、<code>mac-native</code>、<strong><code>harmony</code>（<code>hdc</code>）</strong>、<code>qemu-vm</code>（离线/模拟验证）；内置 <code>xtool</code> 脚手架、<code>TurboPool</code> 与 <code>host tune</code>。</td>
-                <td>聚焦 iOS / Android / 本地模拟流程；OpenHarmony（<code>hdc</code>）与纯 Lin <code>sysinfo/ssh/vmm</code> 并非默认内置。</td>
+                <td><strong>B 面 · AI 确定性验证与二进制解析</strong></td>
+                <td><code>oakbox mcp</code> 暴露 <strong>19 个工具</strong>（<code>Redactor</code> 严格脱敏、1 MiB 行限）；<code>oakbox.verify</code> 内置 100% 纯 Lin SQLite3+WAL 页解析器、XML 与 <code>bplist00</code> 编解码、PNG diff、10 类钉扎不变量、<code>ddmin</code> 缩减与二分定位。</td>
+                <td><code>simbox mcp</code> 暴露 19 个工具，围绕 <code>snap</code> / <code>fork</code> / <code>SIMBOX_PROXY</code> 故障注入 / <code>diff</code> &amp; <code>equiv</code> / <code>shrink</code> / <code>bisect</code> 完成离线验证闭环。</td>
               </tr>
               <tr>
-                <td><strong>MCP 工具接口</strong></td>
-                <td>内置 <code>oakbox mcp</code> stdio JSON-RPC 2.0 服务，暴露全部 <strong>19 个工具</strong>（<code>Redactor</code> 严格脱敏、单行 1 MiB 上限）。</td>
-                <td>通过 Python 运行时暴露验证与世界状态操纵 MCP 工具。</td>
+                <td><strong>部署形态与 C FFI 边界</strong></td>
+                <td>单个静态编译的纯 Lin 二进制（<code>oakbox</code>），10 个子包 <strong>0 C FFI</strong>（无 <code>std.ffi</code>、<code>@Extern</code> 或 <code>@Link</code>），无需 Python 虚拟环境。</td>
+                <td>Python 3.12+ 编排层与原生 Rust 扩展协同交付（Linux / macOS wheel 附带原生验证引擎；其他平台回退为纯 Python CLI）。</td>
               </tr>
               <tr>
-                <td><strong>规格与历史防篡改</strong></td>
-                <td>对 <code>.oakspec</code>（10 类不变量）与二分历史清单均强制执行 SHA-256 边车校验，不匹配即 fail-closed。</td>
-                <td>支持规格驱动的不变量检查与历史二分定位流程。</td>
+                <td><strong>多端驱动与诚实实测状态</strong></td>
+                <td>覆盖 <code>local</code>（<strong>实机已验证</strong>）、<code>linux-x86sim</code>、<code>linux-kvm-vm</code>、<code>android</code>、<code>mac-native</code>、<strong><code>harmony</code>（<code>hdc</code>）</strong>、<code>qemu-vm</code>（以上 6 端目前为<strong>离线/模拟验证</strong>）。</td>
+                <td>Android 已通过实机生命周期与状态检查，<code>linux-x86sim</code> 与 <code>mac-native</code> 在上游标注为待实机签收；未内置 OpenHarmony <code>hdc</code>。</td>
               </tr>
               <tr>
                 <td><strong>开源许可证</strong></td>
                 <td><strong>Apache-2.0</strong>（涵盖核心库、CLI 与纯 Lin 二进制解析器）。</td>
-                <td>遵循上游仓库及其打包依赖各自的许可证条款。</td>
+                <td><strong>MIT</strong>（遵循上游仓库及其所编排第三方组件各自许可证）。</td>
               </tr>
               <tr>
-                <td><strong>Apple 硬件合规边界</strong></td>
-                <td>在 <code>oakbox.kernel</code> 层硬性强制：<code>sign</code>、<code>archive</code>、<code>release</code>、<code>kmp-link</code>、<code>xcode-asset</code> 严格要求真实 macOS 硬件。</td>
-                <td>受限于相同的 Apple Xcode 与 Apple SDKs Agreement，构建与模拟器执行同样需真实 Apple 硬件。</td>
+                <td><strong>Apple 硬件合规护栏</strong></td>
+                <td>在 <code>oakbox.kernel</code> 层硬性强制：<code>sign</code>、<code>archive</code>、<code>release</code>、<code>kmp-link</code>、<code>xcode-asset</code> 严格路由至真实 macOS 硬件，无法覆盖。</td>
+                <td>受限于相同的 Apple Xcode 与 Apple SDKs Agreement；发布与签名构建同样要求真实 Apple 硬件。</td>
               </tr>
             </tbody>
           </table>
@@ -169,13 +169,13 @@
 
         <h2>如何选择 Oakbox 或 simbox？</h2>
         <ul>
-          <li><strong>选择 Oakbox：</strong>如果你希望获得一个由 Lin 语言编写、零 C FFI 的单二进制确定性验证沙盒；希望在不安装 Python 或 C 头文件的前提下直接解析 SQLite3+WAL 与 <code>bplist00</code>；需要同时覆盖 HarmonyOS（<code>hdc</code>）、Android（<code>adb</code>）、macOS（<code>xcrun simctl</code>）与 QEMU（QMP）；或者想通过 <code>oakbox.kernel</code> / <code>oakbox.world</code> / <code>oakbox.verify</code> 将验证能力直接嵌入 Lin 应用。</li>
-          <li><strong>选择 simbox：</strong>如果你现有的 CI 流水线已深度绑定 Python 生态，且依赖自定义 Python 断言插件或钩子脚本，而非独立编译的二进制或 stdio MCP 集成。</li>
+          <li><strong>选择 Oakbox：</strong>希望获得一个由 Lin 语言编写、零 C FFI 的单二进制 CLI，同时具备 Linux 免 Mac 编排底座（可复用的 <code>sysinfo/ssh/vmm@0.2.0</code>）与 19 工具 AI 确定性验证沙盒；需要原生纯 Lin SQLite3+WAL / <code>bplist00</code> 解析与 OpenHarmony（<code>hdc</code>）支持。</li>
+          <li><strong>选择 simbox：</strong>现有 CI 或团队脚本深度绑定 Python 生态，需要直接复用上游 Python 生态插件、云控制台部署模板或实机验证过的 Android 工作流。</li>
         </ul>
 
         <div class="subpage-links">
-          <a class="btn primary" href="../../guides/mcp-verification-loop/">阅读 MCP 验证闭环指南</a>
-          <a class="btn secondary" href="../../">返回 Oakbox 首页</a>
+          <a class="btn primary" href="../../">返回 Oakbox 首页</a>
+          <a class="btn secondary" href="../../guides/mcp-verification-loop/">阅读 MCP 验证闭环指南</a>
           <a class="btn secondary" href="../../api/">API 文档</a>
         </div>
       </article>

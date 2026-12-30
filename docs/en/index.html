@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Oakbox __OAKBOX_VERSION__ · Pure-Lin Deterministic Verification Sandbox for Lin Programming Language</title>
-  <meta name="description" content="Oakbox __OAKBOX_VERSION__ for the Lin Programming Language (Lin Lang): 100% pure-Lin (0 C FFI) deterministic verification sandbox &amp; Linux-without-Mac iOS/macOS orchestrator with 10 acyclic subpackages, 19 MCP tools, sysinfo/ssh/vmm@0.2.0, SQLite3+WAL and bplist00 diff, fault proxy, shrink, and bisect.">
+  <title>Oakbox __OAKBOX_VERSION__ · Linux-without-Mac iOS/macOS &amp; AI Verification Sandbox for Lin Programming Language</title>
+  <meta name="description" content="Oakbox __OAKBOX_VERSION__ for the Lin Programming Language (Lin Lang): a two-in-one 100% pure-Lin (0 C FFI) CLI — Half A orchestrates iOS simulators (x86Sim), SwiftUI (xtool), macOS KVM VMs (sysinfo/ssh/vmm@0.2.0), Android, and HarmonyOS without a Mac; Half B gives AI coding agents 19 MCP tools for deterministic snapshots, fault injection, SQLite3+WAL/bplist00 diffing, shrink, and bisect.">
   <link rel="canonical" href="https://lin-community.github.io/oakbox/en/">
   <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/oakbox/">
   <link rel="alternate" hreflang="en" href="https://lin-community.github.io/oakbox/en/">
@@ -12,8 +12,8 @@
   <link rel="alternate" type="text/plain" title="LLMs.txt" href="../llms.txt">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Oakbox · Lin Programming Language">
-  <meta property="og:title" content="Oakbox __OAKBOX_VERSION__ · Pure-Lin Deterministic Verification Sandbox for Lin Lang">
-  <meta property="og:description" content="100% pure-Lin deterministic verification sandbox &amp; Linux-without-Mac iOS/macOS orchestrator: 19 MCP tools, 10 subpackages, linux-x86sim/linux-kvm-vm, zero C FFI SQLite3+WAL &amp; bplist00 diff, fault proxy, shrink, and bisect.">
+  <meta property="og:title" content="Oakbox __OAKBOX_VERSION__ · Linux-without-Mac iOS/macOS &amp; AI Verification Sandbox">
+  <meta property="og:description" content="Pure-Lin simbox parity for Lin Programming Language: Linux-without-Mac x86Sim/xtool/KVM macOS VMs plus 19 MCP tools for SQLite3+WAL &amp; bplist00 diff, fault proxy, shrink, and bisect.">
   <meta property="og:url" content="https://lin-community.github.io/oakbox/en/">
   <meta property="og:image" content="https://lin-community.github.io/oakbox/assets/og-card.png">
   <meta property="og:image:width" content="1200">
@@ -21,8 +21,8 @@
   <meta property="og:locale" content="en_US">
   <meta property="og:locale:alternate" content="zh_CN">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Oakbox __OAKBOX_VERSION__ · Deterministic Verification Sandbox for Lin Programming Language">
-  <meta name="twitter:description" content="100% pure-Lin (0 C FFI) sandbox with 19 MCP tools, SQLite3+WAL+bplist00 diff, HTTP/TCP fault proxy, shrink, and bisect.">
+  <meta name="twitter:title" content="Oakbox __OAKBOX_VERSION__ · Linux-without-Mac iOS/macOS &amp; AI Sandbox for Lin Lang">
+  <meta name="twitter:description" content="100% pure-Lin (0 C FFI) dual-core CLI: Linux-without-Mac x86Sim/xtool/macOS KVM VMs + 19-tool AI deterministic verification sandbox.">
   <meta name="twitter:image" content="https://lin-community.github.io/oakbox/assets/og-card.png">
   <script type="application/ld+json">
   {
@@ -38,7 +38,7 @@
     "softwareVersion": "__OAKBOX_VERSION__",
     "codeRepository": "https://github.com/lin-community/oakbox",
     "url": "https://lin-community.github.io/oakbox/en/",
-    "description": "100% pure-Lin deterministic verification sandbox library and CLI for the Lin Programming Language with 19 MCP tools, zero C FFI SQLite3+WAL and bplist00 diff, fault injection proxy, shrinking, and bisect."
+    "description": "100% pure-Lin dual-core CLI and library for the Lin Programming Language: Half A orchestrates iOS simulators (x86Sim), SwiftUI (xtool), macOS KVM VMs, Android, and HarmonyOS (hdc) on Linux without a Mac; Half B provides 19 MCP tools for deterministic snapshots, fault injection, SQLite3+WAL and bplist00 diffing, shrink, and bisect."
   }
   </script>
   <link rel="icon" type="image/svg+xml" href="../assets/oakbox.svg">
@@ -78,7 +78,7 @@
     <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M9 3v4m6-4v4M9 17v4m6-4v4M3 9h4m-4 6h4m10-6h4m-4 6h4"/></symbol>
   </svg>
 
-  <a class="skip" href="#loop">Skip to content</a>
+  <a class="skip" href="#mobile-apple">Skip to content</a>
 
   <header class="site-header">
     <div class="container header-inner">
@@ -88,7 +88,8 @@
         <span class="brand-ver">v__OAKBOX_VERSION__</span>
       </a>
       <nav class="main-nav" id="mainNav" aria-label="Primary">
-        <a href="#capabilities">Capabilities</a>
+        <a href="#mobile-apple">iOS on Linux</a>
+        <a href="#loop">AI Verify Loop</a>
         <a href="#mcp-tools">MCP Tools</a>
         <a href="#drivers">Drivers</a>
         <a href="../vs/simbox/">vs simbox</a>
@@ -133,16 +134,16 @@
             </span>
           </div>
           <h1 id="heroTitle">
-            <span class="hero-kicker">Oakbox</span>
-            Reproduce, pinpoint, and verify every bug safely.
+            <span class="hero-kicker">Oakbox &middot; Pure-Lin simbox</span>
+            One CLI: run iOS/macOS on Linux without a Mac, and let AI agents verify every bug.
           </h1>
           <p class="hero-lead">
-            A deterministic verification sandbox built for the Lin Programming Language. Inject faults in isolation, diff application state, and shrink failing traces in a single zero-dependency binary.
+            A two-in-one CLI for the Lin Programming Language: <strong>Half A</strong> orchestrates iOS simulators (<code>x86Sim</code>), SwiftUI (<code>xtool</code>), macOS KVM VMs (<code>sysinfo/ssh/vmm@0.2.0</code>), Android, and HarmonyOS (<code>hdc</code>) on Linux; <strong>Half B</strong> exposes 19 MCP tools for snapshots, fault injection, SQLite3+WAL &amp; <code>bplist00</code> diffing, shrinking, and bisect.
           </p>
           <div class="hero-actions">
-            <a class="btn primary" href="../guides/mcp-verification-loop/">
-              <svg class="icon" aria-hidden="true"><use href="#i-book"></use></svg>
-              <span>Quickstart</span>
+            <a class="btn primary" href="#mobile-apple">
+              <svg class="icon" aria-hidden="true"><use href="#i-cpu"></use></svg>
+              <span>Explore Linux Workflows</span>
             </a>
             <button class="cmd-chip" type="button" data-copy="oakbox mcp" aria-label="Copy oakbox mcp command">
               <span class="prompt">$</span>
@@ -154,11 +155,11 @@
             </button>
           </div>
           <p class="hero-meta-strip">
-            <span>10 pure-Lin subpackages</span>
+            <span>iOS / macOS / Android / HarmonyOS</span>
             <span class="meta-sep" aria-hidden="true">&middot;</span>
             <span>19 MCP tools</span>
             <span class="meta-sep" aria-hidden="true">&middot;</span>
-            <span>0 C FFI</span>
+            <span>10 pure-Lin subpackages &middot; 0 C FFI</span>
           </p>
         </div>
 
@@ -167,9 +168,9 @@
             <div class="window-head">
               <div class="window-dots" aria-hidden="true"><i></i><i></i><i></i></div>
               <div class="window-tabs" id="heroTabs" role="tablist" aria-label="Quickstart snippets">
-                <button type="button" class="win-tab active" role="tab" aria-selected="true" data-hero-tab="mcp">MCP Setup</button>
-                <button type="button" class="win-tab" role="tab" aria-selected="false" data-hero-tab="demo">Demo</button>
-                <button type="button" class="win-tab" role="tab" aria-selected="false" data-hero-tab="cli">CLI Loop</button>
+                <button type="button" class="win-tab active" role="tab" aria-selected="true" data-hero-tab="apple">iOS on Linux</button>
+                <button type="button" class="win-tab" role="tab" aria-selected="false" data-hero-tab="vm">macOS VM</button>
+                <button type="button" class="win-tab" role="tab" aria-selected="false" data-hero-tab="mcp">AI Verify (MCP)</button>
               </div>
               <button class="copy-btn" id="heroCopyBtn" type="button">
                 <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
@@ -180,7 +181,7 @@
             <pre class="code-body" id="heroCode" tabindex="0"><code></code></pre>
             <div class="window-foot">
               <span class="foot-tag" id="heroFootTag"></span>
-              <a class="foot-link" id="heroFootLink" href="../guides/mcp-verification-loop/">
+              <a class="foot-link" id="heroFootLink" href="../vs/simbox/">
                 <span id="heroFootHint"></span>
                 <svg class="icon" aria-hidden="true"><use href="#i-external"></use></svg>
               </a>
@@ -190,84 +191,39 @@
       </div>
     </section>
 
-    <section id="loop" class="section alternate" aria-labelledby="loopTitle">
+    <section id="mobile-apple" class="section" aria-labelledby="appleTitle">
       <div class="container">
         <div class="section-head">
           <div>
-            <span class="eyebrow">Verification Loop</span>
-            <h2 id="loopTitle">6 Steps From Flaky Failure to Verified Fix</h2>
-            <p class="section-sub">Click any step to inspect the matching CLI command and MCP tool. Every step is deterministic and redacted by default.</p>
+            <span class="eyebrow">Half A &middot; Multi-Device &amp; Linux-without-Mac</span>
+            <h2 id="appleTitle">Orchestrate iOS, SwiftUI, and macOS KVM Workflows Without a Mac</h2>
+            <p class="section-sub">Aligned directly with <code>simbox</code>'s mobile CLI surface and powered by pure-Lin <code>sysinfo/ssh/vmm@0.2.0</code> (dev/test on Linux; signing and release stay locked to genuine Apple hardware).</p>
           </div>
-          <a class="btn secondary" href="../guides/mcp-verification-loop/">Read Full Guide<svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></a>
-        </div>
-        <div class="loop-grid" role="group" aria-label="6-step verification loop">
-          <button type="button" class="loop-step active" data-loop-step="0" aria-pressed="true">
-            <span class="loop-num">1</span>
-            <code>world_snap</code>
-            <p>Snapshot app state and databases.</p>
-          </button>
-          <button type="button" class="loop-step" data-loop-step="1" aria-pressed="false">
-            <span class="loop-num">2</span>
-            <code>fault_arm</code>
-            <p>Inject drops, delays, or offline faults.</p>
-          </button>
-          <button type="button" class="loop-step" data-loop-step="2" aria-pressed="false">
-            <span class="loop-num">3</span>
-            <code>oakbox_diff</code>
-            <p>Diff databases, plists, and images.</p>
-          </button>
-          <button type="button" class="loop-step" data-loop-step="3" aria-pressed="false">
-            <span class="loop-num">4</span>
-            <code>oakbox_shrink</code>
-            <p>Minimize a failing trace automatically.</p>
-          </button>
-          <button type="button" class="loop-step" data-loop-step="4" aria-pressed="false">
-            <span class="loop-num">5</span>
-            <code>oakbox_bisect</code>
-            <p>Pinpoint the exact regression commit.</p>
-          </button>
-          <button type="button" class="loop-step" data-loop-step="5" aria-pressed="false">
-            <span class="loop-num">6</span>
-            <code>oakbox_verify</code>
-            <p>Re-check every pinned invariant.</p>
-          </button>
-        </div>
-        <div class="loop-detail" id="loopDetail" aria-live="polite"></div>
-      </div>
-    </section>
-
-    <section id="capabilities" class="section" aria-labelledby="capTitle">
-      <div class="container">
-        <div class="section-head">
-          <div>
-            <span class="eyebrow">Core Capabilities</span>
-            <h2 id="capTitle">Built for Deterministic Verification, Zero Runtime Overhead</h2>
-            <p class="section-sub">Fault simulation, structural diffing, and agent tooling compiled into one pure-Lin binary.</p>
-          </div>
+          <a class="btn secondary" href="../vs/simbox/">vs simbox<svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></a>
         </div>
         <div class="cap-grid">
           <article class="cap-card">
-            <div class="icon-badge amber"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg></div>
-            <h3>Deterministic Sandbox &amp; Faults</h3>
-            <p>BLAKE3+SHA-256 world snapshots, isolated forks, atomic virtual clock, post-commit drop (DropAfterCommit) proxy, and offline cassette replay.</p>
-            <div class="cap-tags">Snapshots · Fork · Clock · FaultProxy</div>
+            <div class="icon-badge amber"><svg class="icon" aria-hidden="true"><use href="#i-cpu"></use></svg></div>
+            <h3>Zero-VM iPhone Simulators &amp; SwiftUI</h3>
+            <p>Orchestrates open-source <code>x86Sim</code> and <code>xtool</code>: plain-word <code>setup / start / stop / open / screenshot</code> planning (0 Apple downloads), <code>new / run / dev</code> SwiftUI scaffolding, non-blank PNG checks, <code>TurboPool</code> cgroup v2 freeze/thaw, and Mach-O preflight.</p>
+            <div class="cap-tags">x86Sim &middot; xtool &middot; TurboPool &middot; Mach-O</div>
           </article>
           <article class="cap-card">
             <div class="icon-badge teal"><svg class="icon" aria-hidden="true"><use href="#i-layers"></use></svg></div>
-            <h3>Pure-Lin Structural Diffing</h3>
-            <p>Zero C FFI parsing for SQLite3+WAL pages, JSON, XML/bplist00 plists, and PNG pixels — paired with 10 pinned invariants, shrinking, and bisect.</p>
-            <div class="cap-tags">SQLite3+WAL · JSON · Plist · PNG</div>
+            <h3>macOS KVM VMs &amp; Host Tuning</h3>
+            <p>Uses <code>vmm@0.2.0</code> for <code>macos26-x64</code> / <code>macos27-arm64</code> profiles, safe QCOW2 backing-chain checks, and QMP <code>standby / wake / snapshot</code>; <code>ssh@0.2.0</code> <code>MuxPool</code> for remote <code>simctl</code>; and <code>sysinfo@0.2.0</code> for <code>host tune</code> audits and zero-root shader cache.</p>
+            <div class="cap-tags">vmm@0.2.0 &middot; ssh@0.2.0 &middot; sysinfo@0.2.0</div>
           </article>
           <article class="cap-card">
-            <div class="icon-badge emerald"><svg class="icon" aria-hidden="true"><use href="#i-cpu"></use></svg></div>
-            <h3>AI Agents &amp; Linux-without-Mac</h3>
-            <p>19 stdio MCP tools paired with <code>linux-x86sim</code>, <code>linux-kvm-vm</code>, <code>xtool</code>, <code>turbo</code>, and <code>host tune</code> (on <code>sysinfo/ssh/vmm@0.2.0</code>), plus Android, macOS, and HarmonyOS (<code>hdc</code>).</p>
-            <div class="cap-tags">MCP · x86sim · KVM VM · TurboPool</div>
+            <div class="icon-badge emerald"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg></div>
+            <h3>Android, HarmonyOS &amp; Team Mac Mesh</h3>
+            <p>Declare Linux, Android (<code>adb</code>), OpenHarmony (<code>hdc</code>), and a paired team Mac in one <code>oakbox.toml</code> with outbound-polling Mesh. Kernel policy immutably routes <code>sign</code>, <code>archive</code>, <code>release</code>, <code>kmp-link</code>, and <code>xcode-asset</code> to genuine Apple hardware.</p>
+            <div class="cap-tags">oakbox.toml &middot; Android &middot; hdc &middot; Mesh</div>
           </article>
         </div>
 
         <details class="arch-details">
-          <summary>View 10-subpackage acyclic architecture DAG</summary>
+          <summary>View 10-subpackage acyclic architecture DAG (0 C FFI)</summary>
           <div class="arch-details-body">
             <div class="dag-grid">
               <article class="dag-card">
@@ -358,7 +314,53 @@
       </div>
     </section>
 
-    <section id="mcp-tools" class="section alternate" aria-labelledby="mcpTitle">
+    <section id="loop" class="section alternate" aria-labelledby="loopTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">Half B &middot; AI Verification Loop</span>
+            <h2 id="loopTitle">6 Steps From Flaky Failure to Verified Fix</h2>
+            <p class="section-sub">Pure-Lin structural diffing across SQLite3+WAL, JSON, XML/<code>bplist00</code>, and PNG pixels. Click any step to inspect the matching CLI command and MCP tool.</p>
+          </div>
+          <a class="btn secondary" href="../guides/mcp-verification-loop/">Read Full Guide<svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></a>
+        </div>
+        <div class="loop-grid" role="group" aria-label="6-step verification loop">
+          <button type="button" class="loop-step active" data-loop-step="0" aria-pressed="true">
+            <span class="loop-num">1</span>
+            <code>world_snap</code>
+            <p>Snapshot app state and databases.</p>
+          </button>
+          <button type="button" class="loop-step" data-loop-step="1" aria-pressed="false">
+            <span class="loop-num">2</span>
+            <code>fault_arm</code>
+            <p>Inject drops, delays, or offline faults.</p>
+          </button>
+          <button type="button" class="loop-step" data-loop-step="2" aria-pressed="false">
+            <span class="loop-num">3</span>
+            <code>oakbox_diff</code>
+            <p>Diff databases, plists, and images.</p>
+          </button>
+          <button type="button" class="loop-step" data-loop-step="3" aria-pressed="false">
+            <span class="loop-num">4</span>
+            <code>oakbox_shrink</code>
+            <p>Minimize a failing trace automatically.</p>
+          </button>
+          <button type="button" class="loop-step" data-loop-step="4" aria-pressed="false">
+            <span class="loop-num">5</span>
+            <code>oakbox_bisect</code>
+            <p>Pinpoint the exact regression commit.</p>
+          </button>
+          <button type="button" class="loop-step" data-loop-step="5" aria-pressed="false">
+            <span class="loop-num">6</span>
+            <code>oakbox_verify</code>
+            <p>Re-check every pinned invariant.</p>
+          </button>
+        </div>
+        <div class="loop-detail" id="loopDetail" aria-live="polite"></div>
+      </div>
+    </section>
+
+    <section id="mcp-tools" class="section" aria-labelledby="mcpTitle">
       <div class="container">
         <div class="section-head">
           <div>
@@ -395,7 +397,7 @@
       </div>
     </section>
 
-    <section id="drivers" class="section" aria-labelledby="driversTitle">
+    <section id="drivers" class="section alternate" aria-labelledby="driversTitle">
       <div class="container">
         <div class="section-head">
           <div>
@@ -469,7 +471,7 @@
       </div>
     </section>
 
-    <section id="resources" class="section alternate" aria-labelledby="resourceTitle">
+    <section id="resources" class="section" aria-labelledby="resourceTitle">
       <div class="container">
         <div class="section-head">
           <div>
@@ -502,7 +504,7 @@
           <article class="resource-card">
             <div class="icon-badge emerald"><svg class="icon" aria-hidden="true"><use href="#i-layers"></use></svg></div>
             <h3>Comparisons &amp; Guides</h3>
-            <p>Objective tradeoffs against <code>simbox</code> and a walkthrough of the MCP verification loop.</p>
+            <p>Dual-core comparison against <code>simbox</code> and a walkthrough of the MCP verification loop.</p>
             <div class="resource-actions">
               <a class="text-link" href="../vs/simbox/"><span>vs simbox</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></a>
               <a class="text-link" href="../guides/mcp-verification-loop/"><span>MCP Guide</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></a>

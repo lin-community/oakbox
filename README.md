@@ -1,8 +1,13 @@
 # oakbox (橡盒) `v0.2.0`
 
-**100% Pure-Lin (`[pure]`) deterministic verification sandbox library, CLI, 19-tool MCP server, and Linux-without-Mac iOS/macOS orchestrator** (`simbox` parity) — 10 acyclic subpackages, zero C FFI, zero external runtime dependencies, zero CDN links.
+**100% Pure-Lin (`[pure]`) two-in-one CLI and library** (`simbox` dual-core parity):
 
-`oakbox` gives AI coding agents and CI pipelines reproducible world snapshots, deterministic virtual clocks, loopback-only fault injection, semantic multi-format diffing (including pure-Lin binary SQLite3 + WAL), SHA-256-pinned invariant oracles, 1-minimal `ddmin` trace shrinking, monotone history bisection, multi-platform sandbox drivers, declarative `oakbox.toml` fabrics, outbound-polling mesh, and pure-Lin Linux-without-Mac iOS/macOS orchestration (`linux-x86sim`, `linux-kvm-vm`, `xtool`, `turbo` cgroup v2 warm-pool, `host tune`) built on `sysinfo@0.2.0`, `ssh@0.2.0`, and `vmm@0.2.0`.
+- **Half A · Linux-without-Mac iOS/macOS & Multi-Device Orchestrator**: built on `sysinfo@0.2.0`, `ssh@0.2.0`, and `vmm@0.2.0` for zero-VM iPhone simulator orchestration (`x86Sim`), SwiftUI-on-Linux (`xtool`), macOS KVM VMs (QMP/QCOW2), `turbo` cgroup v2 warm-pool, `host tune` auditing, plus Android (`adb`), OpenHarmony (`hdc`), and paired team Mac routing (dev/test on Linux; `sign`/`archive`/`release`/`kmp-link`/`xcode-asset` immutably routed to genuine Apple hardware).
+- **Half B · 19-Tool AI Deterministic Verification Sandbox (`oakbox mcp`)**: content-addressed world snapshots, isolated forks, deterministic virtual clocks, loopback-only fault injection proxy, pure-Lin binary SQLite3 + WAL & `bplist00` semantic diffing, SHA-256-pinned invariant oracles, 1-minimal `ddmin` trace shrinking, and monotone history bisection.
+
+10 acyclic subpackages, zero C FFI, zero external runtime dependencies, zero CDN links.
+
+> **Verification boundary**: Only the `local` driver has live end-to-end verification on macOS / Linux / Windows CI. `linux-x86sim`, `linux-kvm-vm` (live `x86Sim`/`reims-vgpu`/`xtool`/QEMU KVM boot and cgroup v2 `freeze`), `android`, `mac-native`, `harmony`, `qemu-vm`, and physical iPhone flows are currently verified via **offline protocol / parser / mock / loopback tests**.
 
 ## Architecture (10 Acyclic Subpackages, Zero FFI)
 

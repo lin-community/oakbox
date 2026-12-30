@@ -1,8 +1,13 @@
 # oakbox（橡盒）`v0.2.0`
 
-**100% 纯 Lin（`[pure]`）确定性验证沙盒库、完整 CLI、19 工具 MCP 服务器与 Linux 无 Mac iOS/macOS 编排器**（完整对标 `simbox`）—— 10 个无环子包、零 C FFI、零外部运行时依赖、零 CDN 外链。
+**100% 纯 Lin（`[pure]`）一盒两用 CLI 与库**（完整对标 `simbox` 双主线）：
 
-`oakbox` 为 AI 编程 Agent 与 CI 流水线提供内容寻址世界快照、确定性虚拟时钟、仅限回环的故障注入代理、多格式语义 Diff（含纯 Lin 二进制 SQLite3 + WAL 读取）、SHA-256 锁定不变量预言机、1-极小 `ddmin` 轨迹最小化、单调历史二分定位、跨平台沙盒驱动、声明式 `oakbox.toml` 编排、纯出站轮询 Mesh，以及基于 `sysinfo@0.2.0`、`ssh@0.2.0`、`vmm@0.2.0` 的纯 Lin Linux 无 Mac iOS/macOS 编排能力（`linux-x86sim`、`linux-kvm-vm`、`xtool`、`turbo` cgroup v2 预热池、`host tune`）。
+- **A 面 · Linux 免 Mac 跑 iOS/macOS 与多端设备编排**：基于 `sysinfo@0.2.0`、`ssh@0.2.0`、`vmm@0.2.0` 提供零 VM iPhone 模拟器编排（`x86Sim`）、SwiftUI-on-Linux（`xtool`）、macOS KVM 虚拟机（QMP/QCOW2）、`turbo` cgroup v2 温池、`host tune` 宿主机调优，以及 Android（`adb`）、OpenHarmony（`hdc`）与真 Mac 合规路由（开发/测试放 Linux，签名/归档/发布强制路由真实 Apple 硬件）。
+- **B 面 · 19 工具 AI 确定性验证沙盒（`oakbox mcp`）**：提供内容寻址世界快照、隔离分叉、确定性虚拟时钟、仅限回环的故障注入代理、纯 Lin 二进制 SQLite3 + WAL 与 `bplist00` 语义 Diff、SHA-256 锁定不变量预言机、1-极小 `ddmin` 轨迹最小化与单调历史二分定位。
+
+全仓由 10 个无环子包构成，零 C FFI、零外部运行时依赖、零 CDN 外链。
+
+> **实测边界声明**：当前 `local` 驱动已在 macOS / Linux / Windows CI 完成真机端到端验证；`linux-x86sim`、`linux-kvm-vm`（真实 `x86Sim`/`reims-vgpu`/`xtool`/QEMU KVM 启动与 cgroup v2 `freeze`）、`android`、`mac-native`、`harmony`、`qemu-vm` 及物理 iPhone 联调目前为**离线协议 / 解析器 / Mock / 回环测试通过**。
 
 ## 架构概览（10 个严格无环子包 DAG，零 FFI）
 
