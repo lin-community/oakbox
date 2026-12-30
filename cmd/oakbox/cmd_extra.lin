@@ -1,6 +1,7 @@
 //! Shared CLI argument parser, output formatting, `doctor`, `interop`, and `completion` commands.
 
 import oakbox.drivers
+import oakbox.engine
 import oakbox.fabric
 import oakbox.kernel
 import oakbox.world
@@ -9,6 +10,8 @@ import std.json
 import std.os
 import std.strings
 import std.time
+import sysinfo
+import vmm
 
 /// Parsed CLI flags and positional arguments for a single command invocation.
 pub struct CliArgs {
@@ -52,6 +55,12 @@ fun ParseCliArgs(rawArgs: List[String]) -> CliArgs {
 		if tok == "-h" || tok == "--help" {
 			boolFlags.Set("help", true)
 			i += 1
+			continue
+		}
+		if tok == "-o" && i + 1 < rawArgs.Len() {
+			flags.Set("o", rawArgs[i + 1])
+			flags.Set("out", rawArgs[i + 1])
+			i += 2
 			continue
 		}
 		if tok.StartsWith("--") {
@@ -238,21 +247,71 @@ fun CmdDoctor(args: CliArgs) -> I64 {
 		po.Set("limits_notice", json.Value.Str(p.limitsNotice))
 		arr.Push(json.Value.Obj(po))
 	}
+	let caps = sysinfo.ProbeHostVirtCaps()
+	let cgroup = sysinfo.ProbeCgroupV2()
+	let tuning = sysinfo.EvaluateHostTuning(caps)
+	let engineStatuses = engine.CheckAllEngineStatuses(args.homeDir + "/engines")
+	let engArr: List[json.Value] = []
+	for es in engineStatuses {
+		let eo: Map[String, json.Value] = [:]
+		eo.Set("name", json.Value.Str(es.name))
+		eo.Set("installed", json.Value.Bool(es.installed))
+		eo.Set("baseline_version", json.Value.Str(es.baselineVersion))
+		eo.Set("binary_path", json.Value.Str(es.binaryPath))
+		engArr.Push(json.Value.Obj(eo))
+	}
 	let homeExists = fs.IsDir(args.homeDir)
 	let out: Map[String, json.Value] = [:]
 	out.Set("ok", json.Value.Bool(true))
-	out.Set("version", json.Value.Str(world.VERSION))
+	out.Set("version", json.Value.Str(CLI_VERSION))
 	out.Set("pure_lin", json.Value.Bool(true))
-	out.Set("host_os", json.Value.Str(drivers.HostOsName()))
+	out.Set("subpackages", json.Value.Int(10))
+	out.Set("host_os", json.Value.Str(caps.os))
+	out.Set("host_arch", json.Value.Str(caps.arch))
+	out.Set("kvm_ready", json.Value.Bool(tuning.kvmReady))
+	out.Set("tuning_score", json.Value.Int(tuning.score))
+	out.Set("cgroup_v2_mounted", json.Value.Bool(cgroup.mounted))
+	out.Set("cgroup_v2_freeze", json.Value.Bool(cgroup.hasFreeze))
 	out.Set("home_dir", json.Value.Str(args.homeDir))
 	out.Set("home_initialized", json.Value.Bool(homeExists))
 	out.Set("mcp_tools", json.Value.Int(19))
 	out.Set("drivers_probed", json.Value.Int(probes.Len()))
 	out.Set("drivers_available", json.Value.Int(availCount))
 	out.Set("probes", json.Value.Arr(arr))
-	let summary = "oakbox doctor: v" + world.VERSION + " (" + drivers.HostOsName() + "), " +
-		availCount.ToString() + "/" + probes.Len().ToString() +
-		" host toolchains available, 19 MCP tools ready"
+	out.Set("engines", json.Value.Arr(engArr))
+
+	var profSummary = ""
+	if let .Some(profName) = FlagOpt(args, "profile") {
+		let profile = match vmm.FindVmProfile(profName.Trim()) {
+			.Some(p) => p
+			.None => return EmitFail(args.jsonMode, 2, "NotFound", "unknown VM profile: " + profName, [:])
+		}
+		let freeGiB = FlagInt(args, "free-disk-gib", 120) as U64
+		var compat = false
+		var pErr = ""
+		let notesArr: List[json.Value] = []
+		match vmm.ValidateProfileHost(profile, caps.os, caps.arch, tuning.kvmReady, freeGiB) {
+			.Ok(notes) => {
+				compat = true
+				for n in notes {
+					notesArr.Push(json.Value.Str(n))
+				}
+			}
+			.Err(e) => {
+				compat = false
+				pErr = e.ToString()
+			}
+		}
+		out.Set("profile_name", json.Value.Str(profile.name))
+		out.Set("profile_compatible", json.Value.Bool(compat))
+		out.Set("profile_notes", json.Value.Arr(notesArr))
+		out.Set("profile_error", json.Value.Str(pErr))
+		profSummary = ", profile=" + profile.name + "(" + (if compat { "compatible" } else { "incompatible" }) + ")"
+	}
+	let summary = "oakbox doctor: v" + CLI_VERSION + " (" + caps.os + "/" + caps.arch + ", kvm=" +
+		tuning.kvmReady.ToString() + ", score=" + tuning.score.ToString() + "), " +
+		availCount.ToString() + "/" + probes.Len().ToString() + " host toolchains, 19 MCP tools" +
+		profSummary
 	EmitOk(args.jsonMode, out, summary)
 }
 
@@ -407,7 +466,7 @@ fun CmdCompletion(rawArgs: List[String]) -> I64 {
 	} else {
 		"bash"
 	}
-	let cmds = "init-spec snap fork restore recover-staging crash-plan chaos diff verify equiv shrink bisect play mcp driver fabric up down workflow sweep state serve join mesh interop doctor status completion demo help version"
+	let cmds = "init-spec snap fork restore recover-staging crash-plan chaos diff verify equiv shrink bisect play mcp driver drivers fabric up down workflow sweep state serve join mesh interop setup start stop open screenshot new run profiles engine host native turbo vm snapshot iphone dev physical-ios acceptance doctor status completion demo help version"
 	let script = match shell {
 		"bash" => {
 			let sb = StringBuilder.New()

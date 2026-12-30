@@ -10,20 +10,22 @@ import std.fs
 import std.json
 import std.os
 
+const CLI_VERSION: String = "0.2.0"
+
 fun PrintUsage() {
-	let text = "oakbox " + world.VERSION + " — 100% Pure-Lin deterministic verification sandbox\n\n" +
-		"Usage:\n  oakbox <command> [subcommand] [options]\n\n" + "World & Fault Commands:\n" +
-		"  init-spec [dir]                  Create starter oakbox.oakspec + .sha256 pin\n" +
-		"  snap <dir> [--epoch-ms N]        Seal content-addressed <digest>.oakworld snapshot\n" +
-		"  fork <digest> <label>            Create writable isolated fork\n" +
-		"  restore <digest> <target-dir>    Verify and restore sealed snapshot\n" +
-		"  recover-staging                  Clean abandoned staging artifacts\n" +
-		"  crash-plan <before> <after>      Generate SplitMix64 SQLite WAL crash plan\n" +
-		"  chaos --upstream-port P          Inspect/arm deterministic fault rule engine\n" + """
+	let text = "oakbox " + CLI_VERSION + """
+		 — 100% Pure-Lin deterministic verification sandbox & Linux-without-Mac orchestration
+
+
+		""" + "Usage:\n  oakbox <command> [subcommand] [options]\n\n" + "World & Fault Commands:\n" + "  init-spec [dir]                  Create starter oakbox.oakspec + .sha256 pin\n" + "  snap <dir> [--epoch-ms N]        Seal content-addressed <digest>.oakworld snapshot\n" + "  fork <digest> <label>            Create writable isolated fork\n" + "  restore <digest> <target-dir>    Verify and restore sealed snapshot\n" + "  recover-staging                  Clean abandoned staging artifacts\n" + "  crash-plan <before> <after>      Generate SplitMix64 SQLite WAL crash plan\n" + "  chaos --upstream-port P          Inspect/arm deterministic fault rule engine\n" + """
 		  play <motion.json> [--step N]    Replay deterministic sensor/motion recording
 
 
-		""" + "Verification Commands:\n" + "  diff <world-a> <world-b>         Unified semantic diff (SQLite/JSON/TOML/YAML/Plist/PNG)\n" + "  verify <spec> <actual-world>     Evaluate SHA-256 pinned .oakspec oracle\n" + "  equiv <base> <work> ...          Differential baseline vs candidate equivalence\n" + "  shrink <base> <work> <trace> ... 1-minimal ddmin trace shrinker\n" + "  bisect <history.json> <spec>     Monotone pinned history bisection\n\n" + "MCP, Drivers, Fabric & Mesh:\n" + "  mcp [--home DIR]                 Serve 19-tool MCP JSON-RPC 2.0 over stdio\n" + "  driver {probe|route|devices|capture|restore|teardown|reconcile}\n" + "  fabric {init|validate|nodes|route|plan|up|status|down|artifact}\n" + "  up | down                        Bring fabric nodes up / down\n" + "  workflow {list|run}              List or run oakbox.toml workflows\n" + "  sweep [oakbox.toml]              Expand sweep matrix & render zero-CDN HTML report\n" + "  state {capture|restore|diff|inspect}  Manage .oakstate portable fixtures\n" + "  serve | join | mesh {status|nodes|token}\n" + "  interop {simlock|maestro|agent-device}\n\n" + "Diagnostics:\n" + "  demo [--json]                    Run self-contained E2E verification demo\n" + "  doctor [--json]                  Probe host toolchains and sandbox readiness\n" + "  status [--json]                  Show OAKBOX_HOME snapshots/forks summary\n" + "  completion {bash|zsh|fish}       Print shell completion script\n" + "  version | help                   Print version or this help message\n"
+		""" + "Verification Commands:\n" + "  diff <world-a> <world-b>         Unified semantic diff (SQLite/JSON/TOML/YAML/Plist/PNG)\n" + "  verify <spec> <actual-world>     Evaluate SHA-256 pinned .oakspec oracle\n" + "  equiv <base> <work> ...          Differential baseline vs candidate equivalence\n" + "  shrink <base> <work> <trace> ... 1-minimal ddmin trace shrinker\n" + "  bisect <history.json> <spec>     Monotone pinned history bisection\n\n" + "Apple-on-Linux, Engine, Host & VM Commands (v0.2.0):\n" + "  setup [device] [--dry-run]       Plan x86Sim setup (iphone|ipad|watch|tv|vision|duo)\n" + "  start|stop|open|screenshot ...   Plain-word simulator lifecycle & PNG non-blank check\n" + "  new <AppName> [--dir path]       Scaffold SwiftUI SwiftPM app (xtool)\n" + "  run [dir] [--device kind]        Build/run SwiftUI app via xtool (--dry-run)\n" + "  profiles [--json]                List built-in vmm VM profiles (macos26-x64, macos27-arm64...)\n" + "  engine {status|install|check-libs} [--backend x86sim|reims|xtool|qemu]\n" + "  host tune [--profile name] [--apply] [--dir path]\n" + "  native {create|list|boot|shutdown|delete} [--device kind]\n" + "  turbo {status|freeze|thaw|register|evict}\n" + "  vm {list|create|start|stop|standby|wake|status|ssh} [--profile name]\n" + "  snapshot {save|restore|list} [--vm name]\n" + "  drivers overlay [--profile name] Print macOS guest driver overlay plan\n" + "  iphone {list|boot|shutdown|install|launch|screenshot} [--vm name]\n" + "  dev {build|test|debug} [--dir path] [--dry-run]\n" + "  physical-ios {check|run|manual|export} [--dry-run]\n" + """
+		  acceptance {verify|summary}      Verify tamper-evident SHA-256 acceptance receipts
+
+
+		""" + "MCP, Drivers, Fabric & Mesh:\n" + "  mcp [--home DIR]                 Serve 19-tool MCP JSON-RPC 2.0 over stdio\n" + "  driver {probe|route|devices|capture|restore|teardown|reconcile}\n" + "  fabric {init|validate|nodes|route|plan|up|status|down|artifact}\n" + "  up | down | workflow | sweep | state | serve | join | mesh | interop\n\n" + "Diagnostics:\n" + "  demo [--json]                    Run self-contained E2E verification demo\n" + "  doctor [--profile name] [--json] Probe host drivers, sysinfo virt caps & vmm profile\n" + "  status [--json]                  Show OAKBOX_HOME snapshots/forks summary\n" + "  completion {bash|zsh|fish}       Print shell completion script\n" + "  version | help                   Print version or this help message\n"
 	os.WriteStdout(text)
 }
 
@@ -31,9 +33,9 @@ fun CmdVersion(a: CliArgs) -> I64 {
 	let out: Map[String, json.Value] = [:]
 	out.Set("ok", json.Value.Bool(true))
 	out.Set("name", json.Value.Str("oakbox"))
-	out.Set("version", json.Value.Str(world.VERSION))
+	out.Set("version", json.Value.Str(CLI_VERSION))
 	out.Set("pure_lin", json.Value.Bool(true))
-	EmitOk(a.jsonMode, out, "oakbox " + world.VERSION + " (pure-lin)")
+	EmitOk(a.jsonMode, out, "oakbox " + CLI_VERSION + " (pure-lin)")
 }
 
 fun CountDirFiles(dir: String) -> I64 {
@@ -113,6 +115,25 @@ pub fun Main() -> I64 {
 		"serve" => CmdServe(ParseCliArgs(rest))
 		"join" => CmdJoin(ParseCliArgs(rest))
 		"mesh" => CmdMesh(rest)
+		"setup" => CmdSetup(ParseCliArgs(rest))
+		"start" => CmdStart(ParseCliArgs(rest))
+		"stop" => CmdStop(ParseCliArgs(rest))
+		"open" => CmdOpen(ParseCliArgs(rest))
+		"screenshot" => CmdScreenshot(ParseCliArgs(rest))
+		"new" => CmdNewApp(ParseCliArgs(rest))
+		"run" => CmdRunApp(ParseCliArgs(rest))
+		"profiles" => CmdProfiles(ParseCliArgs(rest))
+		"engine" => CmdEngine(rest)
+		"host" => CmdHost(rest)
+		"native" => CmdNative(rest)
+		"turbo" => CmdTurbo(rest)
+		"vm" => CmdVm(rest)
+		"snapshot" => CmdSnapshot(rest)
+		"drivers" => CmdDriversPlural(rest)
+		"iphone" => CmdIphone(rest)
+		"dev" => CmdDev(rest)
+		"physical-ios" => CmdPhysicalIos(rest)
+		"acceptance" => CmdAcceptance(rest)
 		_ => {
 			let a = ParseCliArgs(rest)
 			EmitFail(a.jsonMode, 2, "InvalidInput", "unknown command: " + cmd + " (run 'oakbox help')", [:])

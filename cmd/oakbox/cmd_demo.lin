@@ -306,7 +306,7 @@ fun CmdDemo(a: CliArgs) -> I64 {
 		json.Value.Bool(!diffRes.identical && !buggyRep.passed && fixedRep.passed && shrinkRes.isOneMinimal &&
 			bisectRes.verdict == .Exact),
 	)
-	out.Set("version", json.Value.Str(world.VERSION))
+	out.Set("version", json.Value.Str(CLI_VERSION))
 	out.Set("world_digest", json.Value.Str(baseSnap.digest))
 	out.Set("diff_detected", json.Value.Bool(!diffRes.identical))
 	out.Set("diff_count", json.Value.Int(diffRes.differences.Len()))

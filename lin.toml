@@ -1,6 +1,6 @@
 [package]
 name = "oakbox"
-version = "0.1.0"
+version = "0.2.0"
 lin = ">=0.22.0-rc.2"
 entry = "src"
 description = "100% Pure-Lin deterministic verification sandbox library (simbox parity): kernel routing/lease/grant/manifest, BLAKE3+SHA-256 world snapshots, multi-world atomic cuts, SQLite WAL crash plans, HTTP/TCP fault proxy, cassette replay, and QMP RR ledger."
@@ -21,3 +21,6 @@ smart_http = { pkg = "lin-community/smart-http", version = ">=0.2.2" }
 "lin-community/xml" = ">=0.1.5"
 "lin-community/tar" = ">=0.2.3"
 "lin-community/gzip" = ">=0.3.4"
+"lin-community/sysinfo" = ">=0.2.0"
+"lin-community/ssh" = ">=0.2.0"
+"lin-community/vmm" = ">=0.2.0"

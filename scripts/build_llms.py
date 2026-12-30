@@ -19,6 +19,9 @@ CANONICAL_SUBPACKAGE_ORDER = [
     "fabric",
     "mesh",
     "mcp_server",
+    "engine",
+    "x86sim",
+    "vm_dev",
 ]
 
 
@@ -136,6 +139,9 @@ def main() -> int:
         sections.append(f"- Subpackages: {', '.join(f'`oakbox.{m}`' for m in modules)}")
         sections.append(
             "- MCP server: `oakbox mcp` (19 deterministic sandbox tools over newline-delimited JSON-RPC 2.0 stdio)"
+        )
+        sections.append(
+            "- Linux-without-Mac iOS/macOS orchestration: `oakbox.engine` (`sysinfo@0.2.0` + `vmm@0.2.0` host tune & SHA-256 engine installs), `oakbox.x86sim` (`linux-x86sim` presets, PNG checks & `TurboPool` cgroup v2 freeze/thaw), `oakbox.vm_dev` (`linux-kvm-vm`, QCOW2/QMP/SSH mux, `xtool` SwiftUI scaffolding & tamper-evident acceptance receipts)"
         )
         sections.append(
             "- Verification loop: `world_snap` -> `fault_arm (drop_after_commit)` -> `oakbox_diff` -> `oakbox_shrink` -> `oakbox_bisect` -> `oakbox_verify`"

@@ -1,0 +1,457 @@
+//! Apple-on-Linux plain-word simulator, SwiftUI (`xtool`), native container, and `TurboPool`
+//! CLI commands: `setup`, `start`, `stop`, `open`, `screenshot`, `new`, `run`, `native`, `turbo`.
+
+import oakbox.drivers
+import oakbox.vm_dev
+import oakbox.world
+import oakbox.x86sim
+import std.fs
+import std.json
+import std.strings
+import sysinfo
+import vmm
+
+fun StrListToJson(items: List[String]) -> json.Value {
+	let arr: List[json.Value] = []
+	for s in items {
+		arr.Push(json.Value.Str(s))
+	}
+	json.Value.Arr(arr)
+}
+
+fun JoinStrings(items: List[String], sep: String) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < items.Len() {
+		if i > 0 {
+			sb.Append(sep)
+		}
+		sb.Append(items[i])
+		i += 1
+	}
+	sb.Build()
+}
+
+fun PresetToJsonObj(p: x86sim.SimDevicePreset) -> Map[String, json.Value] {
+	let po: Map[String, json.Value] = [:]
+	po.Set("word", json.Value.Str(p.word))
+	po.Set("display_name", json.Value.Str(p.displayName))
+	po.Set("device_type_id", json.Value.Str(p.deviceTypeId))
+	po.Set("runtime_family", json.Value.Str(p.runtimeFamily))
+	po.Set("width_px", json.Value.Int(p.widthPx))
+	po.Set("height_px", json.Value.Int(p.heightPx))
+	po.Set("scale", json.Value.Int(p.scale))
+	po.Set("paired_watch", json.Value.Bool(p.pairedWatch))
+	po
+}
+
+fun CmdSetup(a: CliArgs) -> I64 {
+	let device = if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		FlagStr(a, "device", "iphone")
+	}
+	let setupBase = if a.homeDir == ".oakbox" {
+		"."
+	} else {
+		a.homeDir
+	}
+	let plan = match x86sim.BuildSetupPlan(device, setupBase) {
+		.Ok(p) => p
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let stepsArr: List[json.Value] = []
+	for st in plan.steps {
+		let so: Map[String, json.Value] = [:]
+		so.Set("order", json.Value.Int(st.order))
+		so.Set("id", json.Value.Str(st.id))
+		so.Set("title", json.Value.Str(st.title))
+		so.Set("required", json.Value.Bool(st.required))
+		so.Set("status", json.Value.Str(st.status))
+		so.Set("detail", json.Value.Str(st.detail))
+		stepsArr.Push(json.Value.Obj(so))
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("dry_run", json.Value.Bool(plan.dryRun || FlagBool(a, "dry-run")))
+	out.Set("downloads_apple_software", json.Value.Bool(plan.downloadsAppleSoftware))
+	out.Set("preset", json.Value.Obj(PresetToJsonObj(plan.preset)))
+	out.Set("root_dir", json.Value.Str(plan.paths.rootDir))
+	out.Set("engines_dir", json.Value.Str(plan.paths.enginesDir))
+	out.Set("devices_dir", json.Value.Str(plan.paths.devicesDir))
+	out.Set("runtimes_dir", json.Value.Str(plan.paths.runtimesDir))
+	out.Set("steps", json.Value.Arr(stepsArr))
+	EmitOk(a.jsonMode, out, "setup plan for " + plan.preset.displayName + " (" + plan.steps.Len().ToString() +
+		" steps, dry-run, 0 Apple downloads)")
+}
+
+fun ResolveX86SimBin(homeDir: String) -> String {
+	let managed = homeDir + "/engines/x86sim/bin/x86sim"
+	if fs.Exists(managed) {
+		return managed
+	}
+	drivers.ProbeBinaryOnPath("x86sim") ?? managed
+}
+
+fun CmdStart(a: CliArgs) -> I64 {
+	let word = if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		FlagStr(a, "device", "iphone")
+	}
+	let preset = match x86sim.ResolveDeviceWord(word) {
+		.Ok(p) => p
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let devId = FlagStr(a, "id", "sim-" + preset.word + "-1")
+	let bin = ResolveX86SimBin(a.homeDir)
+	let argv = match x86sim.BuildNativeBootArgv(bin, devId, FlagBool(a, "headless")) {
+		.Ok(v) => v
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let installed = fs.Exists(bin) || drivers.ProbeBinaryOnPath("x86sim") != .None
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("action", json.Value.Str("start"))
+	out.Set("device_id", json.Value.Str(devId))
+	out.Set("preset", json.Value.Obj(PresetToJsonObj(preset)))
+	out.Set("engine_installed", json.Value.Bool(installed))
+	out.Set("argv", StrListToJson(argv))
+	EmitOk(
+		a.jsonMode,
+		out,
+		"start " + preset.displayName + " (" + devId + "), engine_installed=" + installed.ToString(),
+	)
+}
+
+fun CmdStop(a: CliArgs) -> I64 {
+	let stopAll = FlagBool(a, "all")
+	let word = if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		FlagStr(a, "device", "iphone")
+	}
+	let bin = ResolveX86SimBin(a.homeDir)
+	let devId = if stopAll {
+		"all"
+	} else {
+		FlagStr(a, "id", "sim-" + word + "-1")
+	}
+	let argv = match x86sim.BuildNativeShutdownArgv(bin, devId) {
+		.Ok(v) => v
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("action", json.Value.Str("stop"))
+	out.Set("all", json.Value.Bool(stopAll))
+	out.Set("device_id", json.Value.Str(devId))
+	out.Set("argv", StrListToJson(argv))
+	EmitOk(a.jsonMode, out, "stop " + devId)
+}
+
+fun CmdOpen(a: CliArgs) -> I64 {
+	let word = if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		FlagStr(a, "device", "iphone")
+	}
+	let preset = match x86sim.ResolveDeviceWord(word) {
+		.Ok(p) => p
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("action", json.Value.Str("open"))
+	out.Set("preset", json.Value.Obj(PresetToJsonObj(preset)))
+	out.Set(
+		"viewport",
+		json.Value.Str(preset.widthPx.ToString() + "x" + preset.heightPx.ToString() + "@" + preset.scale.ToString() + "x"),
+	)
+	EmitOk(
+		a.jsonMode,
+		out,
+		"open " + preset.displayName + " (" + preset.widthPx.ToString() + "x" + preset.heightPx.ToString() + ")",
+	)
+}
+
+fun CmdScreenshot(a: CliArgs) -> I64 {
+	let word = if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		FlagStr(a, "device", "iphone")
+	}
+	let preset = match x86sim.ResolveDeviceWord(word) {
+		.Ok(p) => p
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let outPng = FlagStr(a, "out", FlagStr(a, "o", a.homeDir + "/screenshot-" + preset.word + ".png"))
+	let devId = FlagStr(a, "id", "sim-" + preset.word + "-1")
+	let bin = ResolveX86SimBin(a.homeDir)
+	let argv = match x86sim.BuildScreenshotArgv(bin, devId, outPng) {
+		.Ok(v) => v
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("device_id", json.Value.Str(devId))
+	out.Set("output_path", json.Value.Str(outPng))
+	out.Set("argv", StrListToJson(argv))
+	if fs.Exists(outPng) {
+		let raw = match fs.ReadBytes(outPng) {
+			.Ok(b) => b
+			.Err(e) => return EmitFail(a.jsonMode, 2, "IoError", "read screenshot failed: " + e.ToString(), out)
+		}
+		let chk = match x86sim.VerifyScreenshotPngBytes(raw) {
+			.Ok(c) => c
+			.Err(e) => return EmitOakErr(a.jsonMode, e)
+		}
+		out.Set("verified", json.Value.Bool(true))
+		out.Set("valid_png", json.Value.Bool(chk.validPng))
+		out.Set("non_blank", json.Value.Bool(chk.nonBlank))
+		out.Set("width", json.Value.Int(chk.width))
+		out.Set("height", json.Value.Int(chk.height))
+		out.Set("summary", json.Value.Str(chk.summary))
+		if !chk.nonBlank {
+			return EmitFail(a.jsonMode, 1, "VerifyFailed", chk.summary, out)
+		}
+	} else {
+		out.Set("verified", json.Value.Bool(false))
+	}
+	EmitOk(a.jsonMode, out, "screenshot plan for " + preset.displayName + " -> " + outPng)
+}
+
+fun CmdNewApp(a: CliArgs) -> I64 {
+	if a.positionals.Len() == 0 {
+		return EmitFail(a.jsonMode, 2, "InvalidInput", "usage: oakbox new <AppName> [--dir path] [--json]", [:])
+	}
+	let appName = a.positionals[0]
+	let parentDir = FlagStr(a, "dir", ".")
+	let res = match vm_dev.ScaffoldSwiftUiApp(parentDir, appName) {
+		.Ok(r) => r
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("app_name", json.Value.Str(res.appName))
+	out.Set("project_dir", json.Value.Str(res.projectDir))
+	out.Set("created_files", StrListToJson(res.createdFiles))
+	EmitOk(a.jsonMode, out, "scaffolded SwiftUI app " + res.appName + " at " + res.projectDir)
+}
+
+fun CmdRunApp(a: CliArgs) -> I64 {
+	let dir = if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		FlagStr(a, "dir", ".")
+	}
+	let device = FlagStr(a, "device", "iphone")
+	let dryRun = FlagBool(a, "dry-run")
+	let plan = match vm_dev.BuildXtoolRunPlan(dir, device, dryRun) {
+		.Ok(p) => p
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("project_dir", json.Value.Str(plan.projectDir))
+	out.Set("dry_run", json.Value.Bool(plan.dryRun))
+	out.Set("preset", json.Value.Obj(PresetToJsonObj(plan.preset)))
+	out.Set("argv", StrListToJson(plan.argv))
+	out.Set("steps", StrListToJson(plan.steps))
+	EmitOk(a.jsonMode, out, "xtool run plan for " + plan.projectDir + " on " + plan.preset.displayName)
+}
+
+fun CmdNative(rawArgs: List[String]) -> I64 {
+	if rawArgs.Len() == 0 {
+		return EmitFail(
+			false,
+			2,
+			"InvalidInput",
+			"usage: oakbox native <create|list|boot|shutdown|delete> [--device kind] [--json]",
+			[:],
+		)
+	}
+	let sub = rawArgs[0]
+	let a = ParseCliArgs(SliceArgs(rawArgs, 1))
+	let word = FlagStr(a, "device", "iphone")
+	let bin = ResolveX86SimBin(a.homeDir)
+	let devId = FlagStr(a, "id", FlagStr(a, "name", "sim-" + word + "-1"))
+	match sub {
+		"list" => {
+			let presets: List[json.Value] = []
+			for k in x86sim.SimDeviceKind.All() {
+				if let .Ok(p) = x86sim.ResolveDeviceWord(k.Name()) {
+					presets.Push(json.Value.Obj(PresetToJsonObj(p)))
+				}
+			}
+			let out: Map[String, json.Value] = [:]
+			out.Set("ok", json.Value.Bool(true))
+			out.Set("x86sim_bin", json.Value.Str(bin))
+			out.Set("presets", json.Value.Arr(presets))
+			EmitOk(a.jsonMode, out, "native x86Sim presets: " + presets.Len().ToString() + " device classes")
+		}
+		"create" => {
+			let preset = match x86sim.ResolveDeviceWord(word) {
+				.Ok(p) => p
+				.Err(e) => return EmitOakErr(a.jsonMode, e)
+			}
+			let dataDir = FlagStr(a, "data-dir", a.homeDir + "/x86sim/devices/" + devId)
+			let argv = match x86sim.BuildNativeCreateArgv(bin, devId, preset, dataDir) {
+				.Ok(v) => v
+				.Err(e) => return EmitOakErr(a.jsonMode, e)
+			}
+			let out: Map[String, json.Value] = [:]
+			out.Set("ok", json.Value.Bool(true))
+			out.Set("action", json.Value.Str("create"))
+			out.Set("device_id", json.Value.Str(devId))
+			out.Set("preset", json.Value.Obj(PresetToJsonObj(preset)))
+			out.Set("argv", StrListToJson(argv))
+			EmitOk(a.jsonMode, out, "native create " + devId + " (" + preset.displayName + ")")
+		}
+		"boot" => {
+			let argv = match x86sim.BuildNativeBootArgv(bin, devId, FlagBool(a, "headless")) {
+				.Ok(v) => v
+				.Err(e) => return EmitOakErr(a.jsonMode, e)
+			}
+			let out: Map[String, json.Value] = [:]
+			out.Set("ok", json.Value.Bool(true))
+			out.Set("action", json.Value.Str("boot"))
+			out.Set("device_id", json.Value.Str(devId))
+			out.Set("argv", StrListToJson(argv))
+			EmitOk(a.jsonMode, out, "native boot " + devId)
+		}
+		"shutdown" => {
+			let argv = match x86sim.BuildNativeShutdownArgv(bin, devId) {
+				.Ok(v) => v
+				.Err(e) => return EmitOakErr(a.jsonMode, e)
+			}
+			let out: Map[String, json.Value] = [:]
+			out.Set("ok", json.Value.Bool(true))
+			out.Set("action", json.Value.Str("shutdown"))
+			out.Set("device_id", json.Value.Str(devId))
+			out.Set("argv", StrListToJson(argv))
+			EmitOk(a.jsonMode, out, "native shutdown " + devId)
+		}
+		"delete" => {
+			let argv = match x86sim.BuildNativeDeleteArgv(bin, devId) {
+				.Ok(v) => v
+				.Err(e) => return EmitOakErr(a.jsonMode, e)
+			}
+			let out: Map[String, json.Value] = [:]
+			out.Set("ok", json.Value.Bool(true))
+			out.Set("action", json.Value.Str("delete"))
+			out.Set("device_id", json.Value.Str(devId))
+			out.Set("argv", StrListToJson(argv))
+			EmitOk(a.jsonMode, out, "native delete " + devId)
+		}
+		_ => EmitFail(a.jsonMode, 2, "InvalidInput", "unknown native subcommand: " + sub, [:])
+	}
+}
+
+fun CmdTurbo(rawArgs: List[String]) -> I64 {
+	if rawArgs.Len() == 0 {
+		return EmitFail(
+			false,
+			2,
+			"InvalidInput",
+			"usage: oakbox turbo <status|freeze|thaw|register|evict> [--device id] [--json]",
+			[:],
+		)
+	}
+	let sub = rawArgs[0]
+	let a = ParseCliArgs(SliceArgs(rawArgs, 1))
+	let leaseDir = a.homeDir + "/turbo-leases"
+	let cg = sysinfo.ProbeCgroupV2()
+	match sub {
+		"status" => {
+			let pool = match x86sim.TurboPool.New(leaseDir, FlagInt(a, "max-warm", 4), cg) {
+				.Ok(p) => p
+				.Err(e) => return EmitOakErr(a.jsonMode, e)
+			}
+			let parsed: Map[String, json.Value] = match json.Parse(pool.RenderStatusJson()) {
+				.Ok(.Obj(m)) => m
+				_ => [:]
+			}
+			parsed.Set("ok", json.Value.Bool(true))
+			EmitOk(
+				a.jsonMode,
+				parsed,
+				"turbo status: can_freeze=" + pool.CanFreeze().ToString() + " max_warm=" + pool.maxWarm.ToString(),
+			)
+		}
+		"freeze" | "thaw" => {
+			let devId = FlagStr(a, "device", if a.positionals.Len() > 0 {
+				a.positionals[0]
+			} else {
+				"sim-01"
+			})
+			let cgDir = FlagStr(a, "cgroup", "/sys/fs/cgroup/oakbox.slice/" + devId)
+			let plan = match x86sim.BuildCgroupFreezeWrite(cgDir, sub == "freeze") {
+				.Ok(p) => p
+				.Err(e) => return EmitOakErr(a.jsonMode, e)
+			}
+			let out: Map[String, json.Value] = [:]
+			out.Set("ok", json.Value.Bool(true))
+			out.Set("action", json.Value.Str(sub))
+			out.Set("device_id", json.Value.Str(devId))
+			out.Set("control_file", json.Value.Str(plan.controlFile))
+			out.Set("value", json.Value.Str(plan.value))
+			out.Set("host_cgroup_v2_freeze", json.Value.Bool(cg.mounted && cg.hasFreeze))
+			EmitOk(a.jsonMode, out, "turbo " + sub + " " + devId + " -> " + plan.controlFile + "=" + plan.value)
+		}
+		"register" => {
+			let devId = FlagStr(a, "device", if a.positionals.Len() > 0 {
+				a.positionals[0]
+			} else {
+				"sim-01"
+			})
+			let kindStr = FlagStr(a, "kind", "iphone")
+			let kind = match x86sim.SimDeviceKind.Parse(kindStr) {
+				.Some(k) => k
+				.None => return EmitFail(a.jsonMode, 2, "InvalidInput", "unknown device kind: " + kindStr, [:])
+			}
+			let cgDir = FlagStr(a, "cgroup", "/sys/fs/cgroup/oakbox.slice/" + devId)
+			let binPath = FlagStr(a, "binary", "")
+			let machoBytes = if binPath.Len() > 0 {
+				match fs.ReadBytes(binPath) {
+					.Ok(b) => b
+					.Err(e) => return EmitFail(a.jsonMode, 2, "NotFound", "read binary failed: " + e.ToString(), [:])
+				}
+			} else {
+				vmm.BuildMinimalMacho64(.X86_64, vmm.MH_EXECUTE, false, true)
+			}
+			var pool = match x86sim.TurboPool.New(leaseDir, 4, cg) {
+				.Ok(p) => p
+				.Err(e) => return EmitOakErr(a.jsonMode, e)
+			}
+			let entry = match pool.Register(devId, kind, cgDir, machoBytes.AsSlice(), !FlagBool(a, "allow-unsigned"), NowEpochMs()) {
+				.Ok(e) => e
+				.Err(e) => return EmitOakErr(a.jsonMode, e)
+			}
+			let out: Map[String, json.Value] = [:]
+			out.Set("ok", json.Value.Bool(true))
+			out.Set("device_id", json.Value.Str(entry.deviceId))
+			out.Set("kind", json.Value.Str(entry.kind.Name()))
+			out.Set("state", json.Value.Str(entry.state.Name()))
+			out.Set("macho_arch", json.Value.Str(entry.machoArch))
+			out.Set("macho_signed", json.Value.Bool(entry.machoSigned))
+			EmitOk(a.jsonMode, out, "turbo register " + entry.deviceId + " (" + entry.machoArch + ")")
+		}
+		"evict" => {
+			let devId = FlagStr(a, "device", if a.positionals.Len() > 0 {
+				a.positionals[0]
+			} else {
+				""
+			})
+			if devId.Len() == 0 {
+				return EmitFail(a.jsonMode, 2, "InvalidInput", "usage: oakbox turbo evict <device-id>", [:])
+			}
+			let out: Map[String, json.Value] = [:]
+			out.Set("ok", json.Value.Bool(true))
+			out.Set("action", json.Value.Str("evict"))
+			out.Set("device_id", json.Value.Str(devId))
+			EmitOk(a.jsonMode, out, "turbo evict " + devId)
+		}
+		_ => EmitFail(a.jsonMode, 2, "InvalidInput", "unknown turbo subcommand: " + sub, [:])
+	}
+}

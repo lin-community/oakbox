@@ -20,6 +20,16 @@ version = "0.3.8"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
+name = "fs_bare"
+git = "https://github.com/lin-community/fs-bare.git"
+requested = "version:^0.1.1"
+rev = "263cece0347e56a7aaea1eece9f69df9a3de2897"
+pkg = "lin-community/fs-bare"
+version = "0.1.1"
+registry = "https://linlang-dev.github.io/packages"
+deps = ["storage"]
+
+[[package]]
 name = "gzip"
 git = "https://github.com/lin-community/gzip.git"
 requested = "version:>=0.3.4"
@@ -60,6 +70,25 @@ registry = "https://linlang-dev.github.io/packages"
 deps = ["json_schema", "smart_http"]
 
 [[package]]
+name = "net_bare"
+git = "https://github.com/lin-community/net-bare.git"
+requested = "version:^0.1.1"
+rev = "4b02b99b65dd3d280c3d37d85f6f944beef0ab31"
+pkg = "lin-community/net-bare"
+version = "0.1.1"
+registry = "https://linlang-dev.github.io/packages"
+deps = ["bytes", "net_pkt"]
+
+[[package]]
+name = "net_pkt"
+git = "https://github.com/lin-community/net-pkt.git"
+requested = "version:^0.1.1"
+rev = "618fa1aaccfa6888d60d63900fd665eb3b20dd98"
+pkg = "lin-community/net-pkt"
+version = "0.1.1"
+registry = "https://linlang-dev.github.io/packages"
+
+[[package]]
 name = "regex"
 git = "https://github.com/lin-community/regex.git"
 requested = "version:>=0.1.1"
@@ -88,6 +117,33 @@ version = "0.2.7"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
+name = "ssh"
+git = "https://github.com/lin-community/ssh.git"
+requested = "version:>=0.2.0"
+rev = "c61f2cddbb6ba8b54c2b66d59c4dbd39297f2adc"
+pkg = "lin-community/ssh"
+version = "0.2.0"
+registry = "https://linlang-dev.github.io/packages"
+
+[[package]]
+name = "storage"
+git = "https://github.com/lin-community/storage.git"
+requested = "version:>=0.1.0"
+rev = "6f3f364b23813184537189c30cca7ee51ca03db2"
+pkg = "lin-community/storage"
+version = "0.1.3"
+registry = "https://linlang-dev.github.io/packages"
+
+[[package]]
+name = "sysinfo"
+git = "https://github.com/lin-community/sysinfo.git"
+requested = "version:>=0.2.0"
+rev = "d13edd9bff32e2f909c54fa1713a3b4c61bfe077"
+pkg = "lin-community/sysinfo"
+version = "0.2.0"
+registry = "https://linlang-dev.github.io/packages"
+
+[[package]]
 name = "tar"
 git = "https://github.com/lin-community/tar.git"
 requested = "version:>=0.2.3"
@@ -105,6 +161,16 @@ rev = "e7d5f5c996f16072fdfafdcddfdc5f123813817c"
 pkg = "lin-community/toml"
 version = "0.2.3"
 registry = "https://linlang-dev.github.io/packages"
+
+[[package]]
+name = "vmm"
+git = "https://github.com/lin-community/vmm.git"
+requested = "version:>=0.2.0"
+rev = "f2ef45442778f2ffa40d27da3fbe9c85db8bde4c"
+pkg = "lin-community/vmm"
+version = "0.2.0"
+registry = "https://linlang-dev.github.io/packages"
+deps = ["fs_bare", "net_bare"]
 
 [[package]]
 name = "xml"

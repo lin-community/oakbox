@@ -1,20 +1,23 @@
-# oakbox (橡盒)
+# oakbox (橡盒) `v0.2.0`
 
-**100% Pure-Lin (`[pure]`) deterministic verification sandbox library, CLI, and 19-tool MCP server** (`simbox` parity) — zero C FFI, zero external runtime dependencies, zero CDN links.
+**100% Pure-Lin (`[pure]`) deterministic verification sandbox library, CLI, 19-tool MCP server, and Linux-without-Mac iOS/macOS orchestrator** (`simbox` parity) — 10 acyclic subpackages, zero C FFI, zero external runtime dependencies, zero CDN links.
 
-`oakbox` gives AI coding agents and CI pipelines reproducible world snapshots, deterministic virtual clocks, loopback-only fault injection, semantic multi-format diffing (including pure-Lin binary SQLite3 + WAL), SHA-256-pinned invariant oracles, 1-minimal `ddmin` trace shrinking, monotone history bisection, multi-platform sandbox drivers, declarative `oakbox.toml` fabrics, and an outbound-polling verification mesh.
+`oakbox` gives AI coding agents and CI pipelines reproducible world snapshots, deterministic virtual clocks, loopback-only fault injection, semantic multi-format diffing (including pure-Lin binary SQLite3 + WAL), SHA-256-pinned invariant oracles, 1-minimal `ddmin` trace shrinking, monotone history bisection, multi-platform sandbox drivers, declarative `oakbox.toml` fabrics, outbound-polling mesh, and pure-Lin Linux-without-Mac iOS/macOS orchestration (`linux-x86sim`, `linux-kvm-vm`, `xtool`, `turbo` cgroup v2 warm-pool, `host tune`) built on `sysinfo@0.2.0`, `ssh@0.2.0`, and `vmm@0.2.0`.
 
-## Architecture (Strict Acyclic Package DAG, Zero FFI)
+## Architecture (10 Acyclic Subpackages, Zero FFI)
 
 | Package | Responsibility |
 | --- | --- |
 | `oakbox.kernel` | 13-step routing policy + immutable Apple-hardware guardrails, append-only CRC32+SHA-256 `FileJournal` device leases with revision/generation fencing, constant-time digest-only `GrantStore`, safe archive preflight & canonical dual hashing (`BLAKE3` + `SHA-256`). |
 | `oakbox.world` | `OakError`, `.oaktrace` NDJSON codec, `VirtualClock` (with atomic `AdvanceIfExpected` CAS), `Redactor` + opaque/binary classifier, `<digest>.oakworld` `WorldStore`, `MultiWorld` atomic cuts, SplitMix64 SQLite WAL `CrashPlan`, `FaultEngine` (4,096 ring + cursor-gap), `CassetteRecorder` / `CassetteMatcher`, loopback HTTP/TCP `FaultProxy` / `TcpRelay` / `ReplayServer`, QMP JSON + `icount` RR `IcountLedger`. |
 | `oakbox.verify` | Pure-Lin SQLite3 + WAL reader & read-only query evaluator, XML & `bplist00` Apple Plist parser, unified semantic `DiffWorlds` / `DiffPngBytes`, SHA-256-pinned `.oakspec` oracle (10 invariant kinds), differential `RunEquiv`, 1-minimal `ddmin` `ShrinkTrace`, and monotone `BisectHistory`. |
-| `oakbox.drivers` | Unified `SandboxDriver` contract (`local`, `android`, `mac-native`, `harmony`, `qemu-vm`), host toolchain probing (`ProbeHostDrivers`), kernel-delegated `DriverRoute`, and `PlayMotion` sensor replay. |
+| `oakbox.drivers` | Unified `SandboxDriver` contract (`local`, `android`, `mac-native`, `harmony`, `qemu-vm`, `linux-x86sim`, `linux-kvm-vm`), host toolchain probing (`ProbeHostDrivers`), kernel-delegated `DriverRoute`, and `PlayMotion` sensor replay. |
 | `oakbox.fabric` | `oakbox.toml` v1 parser & `FabricInit`, `FabricNodes`/`Route`/`Plan`/`Up`/`Status`/`Down`, `WorkflowList`/`Run`, dual-hashed `ArtifactStore`, `EvaluateSweep` + zero-CDN `RenderSweepHtml`, tamper-evident `.oakstate` archives, and `simlock`/`maestro`/`agent-device` interop helpers. |
 | `oakbox.mesh` | Fail-closed `smart-http` `MeshBroker`, outbound-polling `MeshWorkerClient` (zero inbound ports), `0600` digest-only node store, one-time join codes, and RFC 9110 `ETag` / `304 Not Modified` frame sync. |
 | `oakbox.mcp_server` | Newline-delimited JSON-RPC 2.0 MCP stdio server (`lin-community/mcp`, 1 MiB max line) exposing all 19 tools with `content`, `structuredContent`, `isError`, and automatic `Redactor` output scrubbing. |
+| `oakbox.engine` | Pinned upstream engine baselines (`x86sim`, `reims-vgpu`, `xtool`, `qemu`), fail-closed SHA-256 install plans, atomic directory swaps with rollback, shared-lib argv inspection (`ldd`/`otool -L`), and `sysinfo@0.2.0` + `vmm@0.2.0` host virtualization auditing & zero-root shader-cache tuning. |
+| `oakbox.x86sim` | Plain-word simulator presets (`iphone`, `ipad`, `watch`, `tv`, `vision`, `duo`), dry-run setup planning (never downloads Apple software), safe direct-argv builders, real PNG non-blank screenshot verification (`lin-community/image`), and `TurboPool` cgroup v2 freeze/thaw + `vmm` Mach-O 64-bit preflight. |
+| `oakbox.vm_dev` | `vmm@0.2.0` VM profile registry & QCOW2 backing-chain validation, QMP `standby`/`wake`/`snapshot` session control, `ssh@0.2.0` config resolution & `MuxPool` `xcrun simctl` dispatch, SwiftUI-on-Linux scaffolding (`xtool`), policy-guarded `physical-ios`, and SHA-256 tamper-evident `acceptance` receipts. |
 
 ## CLI Quickstart
 
@@ -28,7 +31,29 @@ Run the self-contained end-to-end demo and host readiness check:
 
 ```bash
 ./oakbox demo --json
-./oakbox doctor --json
+./oakbox doctor --profile macos26-x64 --json
+./oakbox profiles --json
+./oakbox host tune --profile macos26-x64 --json
+./oakbox setup iphone --dry-run --json
+```
+
+Linux-without-Mac iOS/macOS orchestration (`v0.2.0`):
+
+```bash
+# Engine baselines, host virtualization audit & zero-root shader cache
+./oakbox engine status --json
+./oakbox engine install --backend x86sim --dry-run --json
+./oakbox host tune --profile macos26-x64 --apply --dir .oakbox --json
+
+# Plain-word simulator setup, SwiftUI scaffolding (xtool), TurboPool & VM lifecycle
+./oakbox new HelloOak --dir /tmp --json
+./oakbox run /tmp/HelloOak --device iphone --dry-run --json
+./oakbox turbo status --json
+./oakbox vm create --name mac26 --profile macos26-x64 --json
+./oakbox vm standby --name mac26 --json
+./oakbox vm wake --name mac26 --json
+./oakbox drivers overlay --profile macos27-arm64 --json
+./oakbox acceptance verify --revision rev-020 --json
 ```
 
 Common workflows:
@@ -102,19 +127,21 @@ Add `oakbox` to your MCP client configuration (Claude Code, Cursor, Codex, Antig
 | Drivers | `driver_teardown` | Release driver lease with revision + generation fencing |
 | Drivers | `driver_reconcile` | Reconcile expired leases and cooldown windows |
 
-## Honest Driver Matrix & Operational Limits
+## Honest Driver Matrix & Verification Status
 
-| Driver | Host Toolchain | Provenance | Capture / Restore / Fork | Notes & Limits |
+| Driver | Host Toolchain | Provenance | Verification Level | Notes & Limits |
 | --- | --- | --- | --- | --- |
-| `local` | Built-in Pure-Lin (`WorldStore`) | `local-host` | Full (native + `wasm32-wasi`) | Always available, zero external binaries required |
-| `android` | `adb`, `emulator` | `linux-emulated` / `physical-device` | Direct-argv wrapper (no shell) | Requires Android SDK on `PATH` and running emulator/device |
-| `mac-native` | `xcrun simctl`, `xcodebuild` | `apple-hardware` | Direct-argv wrapper (no shell) | **macOS Apple hardware only** (see licensing notice below) |
-| `harmony` | `hdc` | `harmony-device` | Direct-argv wrapper (no shell) | Requires HarmonyOS SDK `hdc` on `PATH` |
-| `qemu-vm` | `qemu-system-x86_64` / `aarch64` | `linux-kvm` / `linux-emulated` | QMP JSON + `icount` RR ledger | Deterministic RR requires TCG `icount` and single vCPU |
+| `local` | Built-in Pure-Lin (`WorldStore`) | `local-host` | **Live-verified** (native + `wasm32-wasi`) | Always available, zero external binaries required |
+| `linux-x86sim` | `x86sim`, `reims-vgpu`, `xtool` | `linux-emulated` | **Offline/mock-verified** (argv, PNG, `TurboPool`, Mach-O) | Linux x86_64 `dev-run`/`build`/`test`/`verify`/`boot` without Mac; user supplies runtime; **cannot** run Apple signing/release |
+| `linux-kvm-vm` | `qemu-system-x86_64` + KVM + QMP + SSH | `linux-kvm` | **Offline/mock-verified** (QCOW2, QMP, `ssh.MuxPool`) | Linux KVM VM orchestration for `dev-run`/`build`/`test`/`verify`/`boot`; signing/release still requires genuine Apple hardware |
+| `android` | `adb`, `emulator` | `linux-emulated` / `physical-device` | **Offline/mock-verified** (direct argv & output parsing) | Live capture/restore requires Android SDK on `PATH` and running emulator/device |
+| `mac-native` | `xcrun simctl`, `xcodebuild` | `apple-hardware` | **Offline/mock-verified** (live requires macOS hardware) | **Genuine Apple hardware only**; mandatory for `sign`, `archive`, `release`, `kmp-link`, `xcode-asset` |
+| `harmony` | `hdc` | `harmony-device` | **Offline/mock-verified** (direct argv & output parsing) | Live execution requires HarmonyOS SDK `hdc` on `PATH` |
+| `qemu-vm` | `qemu-system-x86_64` / `aarch64` | `linux-kvm` / `linux-emulated` | **Offline/mock-verified** (QMP JSON + `icount` RR ledger) | Deterministic RR requires TCG `icount` and single vCPU |
 
-### Apple Hardware & Licensing Reminder
+### Apple Hardware, Upstream Attributions & Zero-Bundled-Assets Policy
 
-In accordance with Apple's macOS and Xcode Software License Agreements, macOS and iOS simulator/signing workloads may only run on genuine Apple-branded hardware. `oakbox.kernel` enforces an **immutable routing guardrail**: the 5 mandatory Apple-hardware steps — `sign`, `archive`, `release`, `kmp-link`, and `xcode-asset` — always require `Provenance.AppleHardware` and fail closed with `RouteDecision.ProvenanceRefused` on non-Apple nodes, regardless of user policy overrides.
+In accordance with Apple's macOS and Xcode Software License Agreements, `oakbox` **never bundles or downloads** Apple software, SDKs, or simulator runtimes. `oakbox.kernel` enforces an **immutable routing guardrail**: the 5 mandatory Apple-hardware steps — `sign`, `archive`, `release`, `kmp-link`, and `xcode-asset` — always require `Provenance.AppleHardware` and fail closed with `RouteDecision.ProvenanceRefused` on `linux-x86sim`, `linux-kvm-vm`, or any other non-Apple node, regardless of user policy overrides. See [NOTICE.md](NOTICE.md) for upstream attributions (`x86Sim`, `reims-vgpu`, `xtool`, `QEMU`) and licensing boundaries.
 
 ## Security & Hygiene Guarantees
 

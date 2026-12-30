@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Oakbox __OAKBOX_VERSION__（橡盒）· Lin 语言 (Lin Programming Language) 纯 Lin 确定性验证沙盒</title>
-  <meta name="description" content="Oakbox（橡盒）__OAKBOX_VERSION__ 面向 Lin 语言 (Lin Programming Language / Lin Lang)：100% 纯 Lin（0 C FFI）确定性验证沙盒，内置 7 个无环子包、19 个 MCP 工具、BLAKE3+SHA-256 世界快照、纯 Lin SQLite3+WAL 与 bplist00 结构化差异对比、HTTP/TCP 故障代理、Delta-Debug 缩减与二分定位。">
+  <meta name="description" content="Oakbox（橡盒）__OAKBOX_VERSION__ 面向 Lin 语言 (Lin Programming Language / Lin Lang)：100% 纯 Lin（0 C FFI）确定性验证沙盒与 Linux 无 Mac iOS/macOS 编排器，内置 10 个无环子包、19 个 MCP 工具、sysinfo/ssh/vmm@0.2.0 驱动栈、纯 Lin SQLite3+WAL 与 bplist00 对比、故障代理、缩减与二分定位。">
   <link rel="canonical" href="https://lin-community.github.io/oakbox/">
   <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/oakbox/">
   <link rel="alternate" hreflang="en" href="https://lin-community.github.io/oakbox/en/">
@@ -13,7 +13,7 @@
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Oakbox · Lin 语言 (Lin Programming Language)">
   <meta property="og:title" content="Oakbox __OAKBOX_VERSION__（橡盒）· Lin 语言纯 Lin 确定性验证沙盒">
-  <meta property="og:description" content="面向 Lin 语言 (Lin Programming Language) 的 100% 纯 Lin 确定性验证沙盒：19 个 MCP 工具、7 个无环子包、零 C FFI SQLite3+WAL 与 bplist00 对比、故障代理、缩减与二分定位。">
+  <meta property="og:description" content="面向 Lin 语言 (Lin Programming Language) 的 100% 纯 Lin 确定性验证沙盒与 Linux 无 Mac iOS/macOS 编排器：19 个 MCP 工具、10 个无环子包、linux-x86sim/linux-kvm-vm、零 C FFI SQLite3+WAL 与 bplist00 对比。">
   <meta property="og:url" content="https://lin-community.github.io/oakbox/">
   <meta property="og:image" content="https://lin-community.github.io/oakbox/assets/og-card.png">
   <meta property="og:image:width" content="1200">
@@ -154,11 +154,11 @@
             </button>
           </div>
           <p class="hero-meta-strip">
+            <span>10 个纯 Lin 子包</span>
+            <span class="meta-sep" aria-hidden="true">&middot;</span>
             <span>19 个 MCP 工具</span>
             <span class="meta-sep" aria-hidden="true">&middot;</span>
             <span>0 C FFI</span>
-            <span class="meta-sep" aria-hidden="true">&middot;</span>
-            <span>单文件静态部署</span>
           </p>
         </div>
 
@@ -260,14 +260,14 @@
           </article>
           <article class="cap-card">
             <div class="icon-badge emerald"><svg class="icon" aria-hidden="true"><use href="#i-cpu"></use></svg></div>
-            <h3>AI Agent 与多端协同</h3>
-            <p>开箱即用的 19 个 MCP 工具，统一覆盖本地、Android、macOS、鸿蒙（hdc）与 QEMU 驱动；支持 <code>oakbox.toml</code> 编排与出站 Mesh 同步。</p>
-            <div class="cap-tags">MCP · 多端驱动 · oakbox.toml · Mesh</div>
+            <h3>AI Agent 与 Linux 无 Mac 编排</h3>
+            <p>内置 19 个 MCP 工具与 <code>linux-x86sim</code> / <code>linux-kvm-vm</code> / <code>xtool</code> / <code>turbo</code> / <code>host tune</code> 编排栈（基于 <code>sysinfo/ssh/vmm@0.2.0</code>），同时支持 Android、macOS 与鸿蒙（<code>hdc</code>）。</p>
+            <div class="cap-tags">MCP · x86sim · KVM VM · TurboPool</div>
           </article>
         </div>
 
         <details class="arch-details">
-          <summary>查看 7 层无环子包依赖架构</summary>
+          <summary>查看 10 层无环子包依赖架构</summary>
           <div class="arch-details-body">
             <div class="dag-grid">
               <article class="dag-card">
@@ -299,8 +299,32 @@
                   <span class="dag-pkg">oakbox.drivers</span>
                   <span class="layer-badge teal">L2 · 驱动层</span>
                 </div>
-                <p>统一 <code>SandboxDriver</code> 契约与直传 argv 构造器，覆盖 <code>local</code>、<code>android</code>、<code>mac-native</code>、<code>harmony</code> 与 <code>qemu-vm</code>。</p>
+                <p>统一 <code>SandboxDriver</code> 契约与直传 argv 构造器，覆盖 <code>local</code>、<code>linux-x86sim</code>、<code>linux-kvm-vm</code>、<code>android</code>、<code>mac-native</code>、<code>harmony</code> 与 <code>qemu-vm</code>。</p>
                 <div class="dag-deps">依赖: kernel, world</div>
+              </article>
+              <article class="dag-card">
+                <div class="dag-head">
+                  <span class="dag-pkg">oakbox.engine</span>
+                  <span class="layer-badge teal">L3 · 引擎与调优</span>
+                </div>
+                <p>上游兼容基线、SHA-256 原子安装切换、动态库检查与 <code>sysinfo/vmm@0.2.0</code> 宿主机虚拟化审计与零 root 着色器缓存。</p>
+                <div class="dag-deps">依赖: kernel, world, drivers, sysinfo, vmm</div>
+              </article>
+              <article class="dag-card">
+                <div class="dag-head">
+                  <span class="dag-pkg">oakbox.x86sim</span>
+                  <span class="layer-badge emerald">L3 · 模拟器池</span>
+                </div>
+                <p>口语化设备预设、只读 dry-run 安装规划、真 PNG 非空白截图校验与 <code>TurboPool</code> cgroup v2 冻结/解冻 + Mach-O 预检。</p>
+                <div class="dag-deps">依赖: kernel, world, drivers, image, sysinfo, vmm</div>
+              </article>
+              <article class="dag-card">
+                <div class="dag-head">
+                  <span class="dag-pkg">oakbox.vm_dev</span>
+                  <span class="layer-badge emerald">L4 · VM 与开发流</span>
+                </div>
+                <p><code>vmm</code> QCOW2/QMP 控制、<code>ssh.MuxPool</code> 调度、<code>xtool</code> SwiftUI 脚手架、<code>physical-ios</code> 护栏与防篡改验收凭据。</p>
+                <div class="dag-deps">依赖: kernel, world, drivers, x86sim, ssh, vmm</div>
               </article>
               <article class="dag-card">
                 <div class="dag-head">
@@ -395,31 +419,43 @@
                 <td><code class="tool-code">local</code></td>
                 <td>快照 / 恢复 / Fork</td>
                 <td>Linux / macOS（内置）</td>
-                <td>纯 Lin 目录与回环世界隔离；Apache-2.0。</td>
+                <td><strong>实机已验证</strong>：纯 Lin 目录与回环世界隔离；Apache-2.0。</td>
+              </tr>
+              <tr>
+                <td><code class="tool-code">linux-x86sim</code></td>
+                <td>开发 / 构建 / 测试 / 截图</td>
+                <td>Linux x86_64（<code>x86sim</code> / <code>xtool</code>）</td>
+                <td><strong>离线/模拟已验证</strong>：无 Mac 执行开发/测试；用户自备运行时；不可签名/发布。</td>
+              </tr>
+              <tr>
+                <td><code class="tool-code">linux-kvm-vm</code></td>
+                <td>KVM VM / QMP / SSH 复用</td>
+                <td>Linux KVM（QEMU + QMP）</td>
+                <td><strong>离线/模拟已验证</strong>：QCOW2/QMP/SSH 编排；签名与发布仍需真实 Apple 硬件。</td>
               </tr>
               <tr>
                 <td><code class="tool-code">android</code></td>
                 <td>离线快照 / 恢复</td>
                 <td><code>adb</code> + AVD</td>
-                <td>数据导出需 debuggable 或 root 构建；Apache-2.0 / Android SDK 协议。</td>
+                <td><strong>离线/模拟已验证</strong>：实机需 debuggable/root 与 Android SDK。</td>
               </tr>
               <tr>
                 <td><code class="tool-code">mac-native</code></td>
                 <td>离线快照 / 恢复</td>
                 <td>macOS（<code>xcrun simctl</code>）</td>
-                <td><span class="cat-warn">需真实 Apple 硬件。</span>强制承载签名、归档与发布步骤。</td>
+                <td><span class="cat-warn">需真实 Apple 硬件。</span>强制承载签名、归档与发布步骤（离线单测已覆盖路由）。</td>
               </tr>
               <tr>
                 <td><code class="tool-code">harmony</code></td>
                 <td>离线快照 / 恢复</td>
                 <td><code>hdc</code>（OpenHarmony）</td>
-                <td>需启用开发者模式的目标设备；Apache-2.0（<code>developtools_hdc</code>）。</td>
+                <td><strong>离线/模拟已验证</strong>：实机需开启开发者模式；Apache-2.0（<code>developtools_hdc</code>）。</td>
               </tr>
               <tr>
                 <td><code class="tool-code">qemu-vm</code></td>
                 <td>离线快照 / QMP RR</td>
                 <td>QEMU + QMP socket</td>
-                <td>客户机运行依赖外部 QEMU；QMP 与 <code>icount</code> 账本为纯 Lin 内置。</td>
+                <td><strong>离线/模拟已验证</strong>：客户机依赖外部 QEMU；QMP 与 <code>icount</code> 账本纯 Lin 内置。</td>
               </tr>
             </tbody>
           </table>
@@ -427,7 +463,7 @@
         <div class="notice-banner" role="note">
           <svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg>
           <div>
-            <strong>Apple 硬件合规护栏：</strong>Oakbox 绝不尝试绕过 Apple 许可证。<code>sign</code>、<code>archive</code>、<code>release</code>、<code>kmp-link</code>、<code>xcode-asset</code> 五类步骤在内核层强制路由至真实 macOS 硬件，无法通过配置覆盖。
+            <strong>Apple 硬件合规与上游致谢：</strong>Oakbox 绝不捆绑或下载 Apple 软件，亦不绕过 Apple 许可证。<code>sign</code>、<code>archive</code>、<code>release</code>、<code>kmp-link</code>、<code>xcode-asset</code> 在内核层强制路由至真实 macOS 硬件，无法覆盖。详见 <a href="https://github.com/lin-community/oakbox/blob/main/NOTICE.md" target="_blank" rel="noopener noreferrer">NOTICE.md</a>。
           </div>
         </div>
       </div>
@@ -445,7 +481,7 @@
           <article class="resource-card">
             <div class="icon-badge amber"><svg class="icon" aria-hidden="true"><use href="#i-book"></use></svg></div>
             <h3>离线 API 参考</h3>
-            <p>由 <code>lin doc</code> 直接从源码生成的静态 HTML 文档，覆盖全部 7 个子包的公开类型与函数。</p>
+            <p>由 <code>lin doc</code> 直接从源码生成的静态 HTML 文档，覆盖全部 10 个子包的公开类型与函数。</p>
             <div class="resource-actions">
               <a class="text-link" href="api/"><span>浏览 API 文档</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></a>
             </div>

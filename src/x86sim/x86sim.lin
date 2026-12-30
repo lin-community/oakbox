@@ -1,0 +1,466 @@
+//! Pure-Lin `x86Sim` device presets, dry-run setup planning, safe direct-argv builders,
+//! and real PNG non-blank screenshot verification via `lin-community/image` (`oakbox.x86sim`).
+
+import image
+import oakbox.drivers
+import oakbox.world
+import std.fs
+import std.strings
+
+/// Supported Apple simulator device classes addressed by plain words.
+pub enum SimDeviceKind {
+	Iphone
+	Ipad
+	Watch
+	Tv
+	Vision
+	Duo
+}
+
+def SimDeviceKind {
+	/// Returns the canonical plain-word name of this simulator device kind.
+	pub fun Name(self) -> String {
+		match self {
+			.Iphone => "iphone"
+			.Ipad => "ipad"
+			.Watch => "watch"
+			.Tv => "tv"
+			.Vision => "vision"
+			.Duo => "duo"
+		}
+	}
+
+	/// Parses a plain device word into `SimDeviceKind`.
+	pub fun Parse(word: String) -> ?SimDeviceKind {
+		match word.Trim().ToAsciiLower() {
+			"iphone" => .Some(.Iphone)
+			"ipad" => .Some(.Ipad)
+			"watch" => .Some(.Watch)
+			"tv" => .Some(.Tv)
+			"vision" => .Some(.Vision)
+			"duo" => .Some(.Duo)
+			_ => .None
+		}
+	}
+
+	/// Returns all supported simulator device kinds in canonical order.
+	pub fun All() -> List[SimDeviceKind] {
+		[.Iphone, .Ipad, .Watch, .Tv, .Vision, .Duo]
+	}
+}
+
+def SimDeviceKind: Eq, ToString {
+	pub fun Eq(self, other: SimDeviceKind) -> Bool {
+		self.Name() == other.Name()
+	}
+
+	pub fun ToString(self) -> String {
+		self.Name()
+	}
+}
+
+/// Declarative simulator device preset resolved from a plain device word.
+pub struct SimDevicePreset {
+	pub kind: SimDeviceKind
+	pub word: String
+	pub displayName: String
+	pub deviceTypeId: String
+	pub runtimeFamily: String
+	pub widthPx: I64
+	pub heightPx: I64
+	pub scale: I64
+	pub pairedWatch: Bool
+}
+
+/// Persisted or discovered simulator device record.
+pub struct SimDeviceRecord {
+	pub id: String
+	pub name: String
+	pub kind: SimDeviceKind
+	pub state: String
+	pub dataDir: String
+	pub udid: String
+}
+
+/// Standard user-scoped directory layout for `x86Sim` orchestration.
+pub struct X86SimPaths {
+	pub rootDir: String
+	pub enginesDir: String
+	pub devicesDir: String
+	pub runtimesDir: String
+	pub cacheDir: String
+}
+
+/// Single step in a dry-run `x86Sim` setup plan.
+pub struct X86SimSetupStep {
+	pub order: I64
+	pub id: String
+	pub title: String
+	pub required: Bool
+	pub status: String
+	pub detail: String
+}
+
+/// Dry-run setup plan listing exact missing prerequisites without downloading Apple software.
+pub struct X86SimSetupPlan {
+	pub preset: SimDevicePreset
+	pub paths: X86SimPaths
+	pub dryRun: Bool
+	pub downloadsAppleSoftware: Bool
+	pub steps: List[X86SimSetupStep]
+}
+
+/// Result of decoding and analyzing a simulator screenshot PNG via `lin-community/image`.
+pub struct ScreenshotCheckResult {
+	pub validPng: Bool
+	pub nonBlank: Bool
+	pub width: I64
+	pub height: I64
+	pub totalPixels: I64
+	pub nonUniformPixels: I64
+	pub opaquePixels: I64
+	pub summary: String
+}
+
+/// Resolves a plain device word (`iphone`, `ipad`, `watch`, `tv`, `vision`, `duo`) to a `SimDevicePreset`.
+pub fun ResolveDeviceWord(word: String) -> SimDevicePreset ! world.OakError {
+	match SimDeviceKind.Parse(word) {
+		.Some(.Iphone) => .Ok(SimDevicePreset{
+			kind: .Iphone
+			word: "iphone"
+			displayName: "iPhone 16 Pro"
+			deviceTypeId: "com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro"
+			runtimeFamily: "iOS"
+			widthPx: 1206
+			heightPx: 2622
+			scale: 3
+			pairedWatch: false
+		})
+		.Some(.Ipad) => .Ok(SimDevicePreset{
+			kind: .Ipad
+			word: "ipad"
+			displayName: "iPad Pro 13-inch (M4)"
+			deviceTypeId: "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13-inch-M4-8GB"
+			runtimeFamily: "iPadOS"
+			widthPx: 2064
+			heightPx: 2752
+			scale: 2
+			pairedWatch: false
+		})
+		.Some(.Watch) => .Ok(SimDevicePreset{
+			kind: .Watch
+			word: "watch"
+			displayName: "Apple Watch Series 10 (46mm)"
+			deviceTypeId: "com.apple.CoreSimulator.SimDeviceType.Apple-Watch-Series-10-46mm"
+			runtimeFamily: "watchOS"
+			widthPx: 416
+			heightPx: 496
+			scale: 2
+			pairedWatch: false
+		})
+		.Some(.Tv) => .Ok(SimDevicePreset{
+			kind: .Tv
+			word: "tv"
+			displayName: "Apple TV 4K (3rd generation)"
+			deviceTypeId: "com.apple.CoreSimulator.SimDeviceType.Apple-TV-4K-3rd-generation-4K"
+			runtimeFamily: "tvOS"
+			widthPx: 1920
+			heightPx: 1080
+			scale: 1
+			pairedWatch: false
+		})
+		.Some(.Vision) => .Ok(SimDevicePreset{
+			kind: .Vision
+			word: "vision"
+			displayName: "Apple Vision Pro"
+			deviceTypeId: "com.apple.CoreSimulator.SimDeviceType.Apple-Vision-Pro"
+			runtimeFamily: "visionOS"
+			widthPx: 2560
+			heightPx: 1440
+			scale: 2
+			pairedWatch: false
+		})
+		.Some(.Duo) => .Ok(SimDevicePreset{
+			kind: .Duo
+			word: "duo"
+			displayName: "iPhone 16 Pro + Apple Watch Series 10 (Paired)"
+			deviceTypeId: "com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro"
+			runtimeFamily: "iOS+watchOS"
+			widthPx: 1206
+			heightPx: 2622
+			scale: 3
+			pairedWatch: true
+		})
+		.None => .Err(world.OakError.New(
+			.InvalidInput,
+			"x86sim: unknown device word '" + word + "' (expected iphone|ipad|watch|tv|vision|duo)",
+		))
+	}
+}
+
+/// Resolves validated user-local `x86Sim` paths under `homeDir/.oakbox/x86sim`.
+pub fun ResolveX86SimPaths(homeDir: String) -> X86SimPaths ! world.OakError {
+	let clean = TrimEndSlash(homeDir.Trim())
+	try ValidateSafePathArg(clean, "homeDir")
+	let root = clean + "/.oakbox/x86sim"
+	.Ok(X86SimPaths{
+		rootDir: root
+		enginesDir: root + "/engines"
+		devicesDir: root + "/devices"
+		runtimesDir: root + "/runtimes"
+		cacheDir: root + "/cache"
+	})
+}
+
+/// Builds a safe dry-run setup plan for `deviceWord` under `homeDir`.
+/// Never downloads Apple binaries, SDKs, or simulator runtimes.
+pub fun BuildSetupPlan(deviceWord: String, homeDir: String) -> X86SimSetupPlan ! world.OakError {
+	let preset = try ResolveDeviceWord(deviceWord)
+	let paths = try ResolveX86SimPaths(homeDir)
+
+	let engineBin = paths.enginesDir + "/x86sim/bin/x86sim"
+	let engineReady = fs.Exists(engineBin) || drivers.ProbeBinaryOnPath("x86sim") != .None
+	let vgpuReady = fs.Exists(paths.enginesDir + "/reims-vgpu/bin/reims-vgpu") ||
+		drivers.ProbeBinaryOnPath("reims-vgpu") != .None
+	let runtimeDir = paths.runtimesDir + "/" + preset.runtimeFamily.ToAsciiLower()
+	let runtimePresent = fs.Exists(runtimeDir)
+	let shaderEnvPresent = fs.Exists(paths.cacheDir + "/shader-cache/env.sh")
+
+	let steps: List[X86SimSetupStep] = [
+		X86SimSetupStep{
+			order: 1
+			id: "engine-x86sim"
+			title: "Install verified x86Sim engine binary"
+			required: true
+			status: if engineReady { "ready" } else { "missing" }
+			detail: if engineReady {
+				"x86sim binary detected"
+			} else {
+				"Run oakbox engine install plan with pinned SHA-256 into " + paths.enginesDir + "/x86sim"
+			}
+		},
+		X86SimSetupStep{
+			order: 2
+			id: "engine-reims-vgpu"
+			title: "Configure reims-vgpu Vulkan bridge & shader cache"
+			required: false
+			status: if vgpuReady && shaderEnvPresent {
+				"ready"
+			} else {
+				"missing"
+			}
+			detail: "Generate zero-root shader cache env.sh under " + paths.cacheDir +
+				"/shader-cache/env.sh"
+		},
+		X86SimSetupStep{
+			order: 3
+			id: "user-runtime-image"
+			title: "Provide user-supplied " + preset.runtimeFamily + " simulator runtime"
+			required: true
+			status: if runtimePresent {
+				"ready"
+			} else {
+				"manual-user-provided"
+			}
+			detail: "oakbox never downloads Apple software; place legally obtained " +
+				preset.runtimeFamily + " runtime assets in " + runtimeDir
+		},
+		X86SimSetupStep{
+			order: 4
+			id: "device-container"
+			title: "Create " + preset.displayName + " container (" + preset.word + ")"
+			required: true
+			status: "missing"
+			detail: "Initialize container under " + paths.devicesDir + " for " + preset.deviceTypeId
+		},
+	]
+	if preset.pairedWatch {
+		steps.Push(X86SimSetupStep{
+			order: 5
+			id: "pair-watch-companion"
+			title: "Pair watchOS companion container for duo preset"
+			required: true
+			status: "missing"
+			detail: "Bind watchOS companion container to primary iPhone container"
+		})
+	}
+
+	.Ok(X86SimSetupPlan{
+		preset: preset
+		paths: paths
+		dryRun: true
+		downloadsAppleSoftware: false
+		steps: steps
+	})
+}
+
+/// Builds a safe direct-argv command to create a native `x86Sim` device container.
+pub fun BuildNativeCreateArgv(
+	x86simBin: String,
+	name: String,
+	preset: SimDevicePreset,
+	dataDir: String,
+) -> List[String] ! world.OakError {
+	let bin = x86simBin.Trim()
+	try ValidateSafePathArg(bin, "x86simBin")
+	try drivers.ValidateSafeToken(name, "device name")
+	try ValidateSafePathArg(dataDir.Trim(), "dataDir")
+	let args: List[String] = [
+		"device", "create", "--name", name, "--device-type", preset.deviceTypeId, "--preset",
+		preset.word, "--data-dir", dataDir.Trim(),
+	]
+	if preset.pairedWatch {
+		args.Push("--pair-watch")
+	}
+	try drivers.ValidateSafeArgv(bin, args)
+	.Ok(PrependProgram(bin, args))
+}
+
+/// Builds a safe direct-argv command to boot a native `x86Sim` device.
+pub fun BuildNativeBootArgv(x86simBin: String, deviceId: String, headless: Bool) -> List[String] ! world.OakError {
+	let bin = x86simBin.Trim()
+	try ValidateSafePathArg(bin, "x86simBin")
+	try drivers.ValidateSafeToken(deviceId, "deviceId")
+	let args: List[String] = ["device", "boot", "--id", deviceId]
+	if headless {
+		args.Push("--headless")
+	}
+	try drivers.ValidateSafeArgv(bin, args)
+	.Ok(PrependProgram(bin, args))
+}
+
+/// Builds a safe direct-argv command to shut down a native `x86Sim` device.
+pub fun BuildNativeShutdownArgv(x86simBin: String, deviceId: String) -> List[String] ! world.OakError {
+	let bin = x86simBin.Trim()
+	try ValidateSafePathArg(bin, "x86simBin")
+	try drivers.ValidateSafeToken(deviceId, "deviceId")
+	let args: List[String] = ["device", "shutdown", "--id", deviceId]
+	try drivers.ValidateSafeArgv(bin, args)
+	.Ok(PrependProgram(bin, args))
+}
+
+/// Builds a safe direct-argv command to delete a native `x86Sim` device.
+pub fun BuildNativeDeleteArgv(x86simBin: String, deviceId: String) -> List[String] ! world.OakError {
+	let bin = x86simBin.Trim()
+	try ValidateSafePathArg(bin, "x86simBin")
+	try drivers.ValidateSafeToken(deviceId, "deviceId")
+	let args: List[String] = ["device", "delete", "--id", deviceId]
+	try drivers.ValidateSafeArgv(bin, args)
+	.Ok(PrependProgram(bin, args))
+}
+
+/// Builds a safe direct-argv command to capture a PNG screenshot from a native `x86Sim` device.
+pub fun BuildScreenshotArgv(
+	x86simBin: String,
+	deviceId: String,
+	outputPngPath: String,
+) -> List[String] ! world.OakError {
+	let bin = x86simBin.Trim()
+	let outPath = outputPngPath.Trim()
+	try ValidateSafePathArg(bin, "x86simBin")
+	try drivers.ValidateSafeToken(deviceId, "deviceId")
+	try ValidateSafePathArg(outPath, "outputPngPath")
+	if !outPath.ToAsciiLower().EndsWith(".png") {
+		return .Err(world.OakError.New(.InvalidPath, "x86sim screenshot output must end with .png"))
+	}
+	let args: List[String] = ["device", "screenshot", "--id", deviceId, "--out", outPath]
+	try drivers.ValidateSafeArgv(bin, args)
+	.Ok(PrependProgram(bin, args))
+}
+
+/// Decodes a PNG byte buffer with `lin-community/image` and verifies that it is valid and non-blank.
+/// Rejects invalid PNG data, zero-dimension images, all-transparent frames, and single-color frames.
+pub fun VerifyScreenshotPngBytes(bytes: List[U8]) -> ScreenshotCheckResult ! world.OakError {
+	if bytes.Len() < 8 {
+		return .Err(world.OakError.New(.InvalidInput, "x86sim screenshot: buffer too short to be PNG"))
+	}
+	let img = match image.DecodePng(bytes) {
+		.Ok(decoded) => decoded
+		.Err(e) => return .Err(world.OakError.New(.VerifyFailed, "x86sim screenshot: PNG decode failed: " + e))
+	}
+	if img.width <= 0 || img.height <= 0 {
+		return .Err(world.OakError.New(.VerifyFailed, "x86sim screenshot: decoded PNG has zero dimensions"))
+	}
+	let total = img.width * img.height
+	let firstR = img.pixels[0]
+	let firstG = img.pixels[1]
+	let firstB = img.pixels[2]
+	let firstA = img.pixels[3]
+
+	var nonUniform: I64 = 0
+	var opaqueCount: I64 = 0
+	var i: I64 = 0
+	for i < total {
+		let off = i * 4
+		let r = img.pixels[off]
+		let g = img.pixels[off + 1]
+		let b = img.pixels[off + 2]
+		let a = img.pixels[off + 3]
+		if a > 0u8 {
+			opaqueCount += 1
+		}
+		if r != firstR || g != firstG || b != firstB || a != firstA {
+			nonUniform += 1
+		}
+		i += 1
+	}
+
+	let nonBlank = opaqueCount > 0 && nonUniform > 0
+	let summary = if nonBlank {
+		"valid non-blank PNG " + img.width.ToString() + "x" + img.height.ToString() + " (" +
+			nonUniform.ToString() + "/" + total.ToString() + " non-uniform pixels)"
+	} else if opaqueCount == 0 {
+		"blank all-transparent PNG " + img.width.ToString() + "x" + img.height.ToString()
+	} else {
+		"blank uniform-color PNG " + img.width.ToString() + "x" + img.height.ToString()
+	}
+	.Ok(ScreenshotCheckResult{
+		validPng: true
+		nonBlank: nonBlank
+		width: img.width
+		height: img.height
+		totalPixels: total
+		nonUniformPixels: nonUniform
+		opaquePixels: opaqueCount
+		summary: summary
+	})
+}
+
+fun PrependProgram(program: String, args: List[String]) -> List[String] {
+	let out: List[String] = List[String].WithCapacity(args.Len() + 1)
+	out.Push(program)
+	for a in args {
+		out.Push(a)
+	}
+	out
+}
+
+fun ValidateSafePathArg(path: String, label: String) -> Unit ! world.OakError {
+	if path.Len() == 0 {
+		return .Err(world.OakError.New(.InvalidPath, label + " cannot be empty"))
+	}
+	if path.Contains("..") || path.Contains("\\") || path.Contains(";") ||
+			path.Contains("|") || path.Contains("&") || path.Contains("`") || path.Contains("$(") {
+		return .Err(world.OakError.New(.InvalidPath, label + " contains forbidden path or shell characters"))
+	}
+	var i: I64 = 0
+	for i < path.Len() {
+		let b = path.ByteAt(i)
+		if b == 0u8 || b < 0x20u8 || b == 0x7Fu8 {
+			return .Err(world.OakError.New(.InvalidPath, label + " contains NUL or control byte"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+fun TrimEndSlash(p: String) -> String {
+	var end = p.Len()
+	for end > 1 && p.ByteAt(end - 1) == b'/' {
+		end -= 1
+	}
+	if end == p.Len() {
+		return p
+	}
+	String.FromBytes(p.Bytes()[0..end])
+}

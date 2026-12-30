@@ -86,12 +86,18 @@ fun HandleDiscover(session: OakboxMcpSession, args: json.Value) -> mcp.ToolResul
 		po.Set("provenance", json.Value.Str(p.provenance.Name()))
 		probeArr.Push(json.Value.Obj(po))
 	}
+	let subpkgArr: List[json.Value] = []
+	for sp in OAKBOX_SUBPACKAGES {
+		subpkgArr.Push(json.Value.Str("oakbox." + sp))
+	}
 	let snap = session.state.WithRead { st =>
 		let out: Map[String, json.Value] = [:]
 		out.Set("ok", json.Value.Bool(true))
 		out.Set("name", json.Value.Str("oakbox"))
-		out.Set("version", json.Value.Str(world.VERSION))
+		out.Set("version", json.Value.Str(OAKBOX_VERSION))
 		out.Set("pure_lin", json.Value.Bool(true))
+		out.Set("subpackage_count", json.Value.Int(OAKBOX_SUBPACKAGES.Len()))
+		out.Set("subpackages", json.Value.Arr(subpkgArr))
 		out.Set("home_dir", json.Value.Str(homeDir))
 		out.Set("host_os", json.Value.Str(drivers.HostOsName()))
 		out.Set("tool_count", json.Value.Int(MCP_TOOL_NAMES.Len()))

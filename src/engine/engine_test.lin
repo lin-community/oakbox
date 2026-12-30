@@ -1,0 +1,211 @@
+//! Unit tests for `oakbox.engine` (`V3`): baselines, SHA-256 fail-closed install plan,
+//! atomic directory swap & rollback, shared-library argv inspection, `sysinfo` tuning,
+//! `vmm` profile audit, and user-space shader cache `env.sh` generation.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.crypto
+import std.encoding
+import std.fs
+import std.json
+import std.testing
+import sysinfo
+
+fun TestSha256Hex(s: String) -> String {
+	let d = crypto.Sha256(s.Bytes())
+	encoding.HexEncode(d.AsSlice())
+}
+
+@Test
+fun TestEngineBaselinesAndSha256Verification(t: ^testing.Test) {
+	let baselines = BuiltinEngineBaselines()
+	t.Assert(baselines.Len() == 4, "expected 4 engine baselines")
+	t.Assert(EngineKind.Parse("x86sim") == .Some(.X86Sim), "parse x86sim")
+	t.Assert(EngineKind.Parse("reims-vgpu") == .Some(.ReimsVgpu), "parse reims-vgpu")
+	t.Assert(EngineKind.Parse("xtool") == .Some(.Xtool), "parse xtool")
+	t.Assert(EngineKind.Parse("qemu") == .Some(.Qemu), "parse qemu")
+	t.Assert(EngineKind.Parse("unknown") == .None, "unknown engine kind must return None")
+
+	let payload = "oakbox-engine-artifact-v0.2.0"
+	let goodDigest = TestSha256Hex(payload)
+	let verified = match VerifyEngineArtifactSha256(payload.Bytes(), goodDigest) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail("VerifyEngineArtifactSha256 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(verified == goodDigest, "verified digest must match canonical lowercase hex")
+	t.Assert(VerifyEngineArtifactSha256("tampered".Bytes(), goodDigest).IsErr(), "tampered payload must fail closed")
+	t.Assert(VerifyEngineArtifactSha256(payload.Bytes(), "short").IsErr(), "short digest must fail closed")
+	t.Assert(
+		VerifyEngineArtifactSha256(payload.Bytes(), "0000000000000000000000000000000000000000000000000000000000000000").IsErr(),
+		"all-zero placeholder digest must fail closed",
+	)
+}
+
+@Test
+fun TestPlanEngineInstallAndAtomicDirSwap(t: ^testing.Test) {
+	let tmp = t.TempDir()
+	let digest = TestSha256Hex("engine-tarball")
+
+	// Reject insecure HTTP URL and bad SHA-256 fail-closed
+	t.Assert(
+		PlanEngineInstall(.X86Sim, "http://example.com/x86sim.tar.gz", digest, tmp, true).IsErr(),
+		"http:// URL must be rejected",
+	)
+	t.Assert(
+		PlanEngineInstall(.X86Sim, "https://user:pass@example.com/x86sim.tar.gz", digest, tmp, true).IsErr(),
+		"URL userinfo must be rejected",
+	)
+	t.Assert(
+		PlanEngineInstall(.X86Sim, "https://example.com/x86sim.tar.gz", "not-hex", tmp, true).IsErr(),
+		"invalid SHA-256 must be rejected",
+	)
+
+	let plan = match PlanEngineInstall(.X86Sim, "https://releases.example.org/x86sim-0.2.0.tar.gz", digest, tmp, true) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("PlanEngineInstall failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(plan.dryRun, "dryRun must be preserved")
+	t.Assert(plan.steps.Len() == 4, "expected 4 install steps")
+	t.Assert(plan.swapPlan.rollbackSteps.Len() == 2, "expected 2 rollback steps")
+
+	// Execute real atomic directory swap on disk (v1 -> v2)
+	let targetDir = tmp + "/x86sim"
+	t.Assert(fs.EnsureDir(targetDir).IsOk(), "mkdir targetDir v1")
+	t.Assert(fs.WriteText(targetDir + "/version.txt", "v1").IsOk(), "write v1 marker")
+
+	let swapPlan = match PlanAtomicDirSwap(targetDir, "nonce1234") {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("PlanAtomicDirSwap failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(fs.EnsureDir(swapPlan.stageDir).IsOk(), "mkdir stageDir v2")
+	t.Assert(fs.WriteText(swapPlan.stageDir + "/version.txt", "v2").IsOk(), "write v2 marker")
+	t.Assert(ExecuteAtomicDirSwap(swapPlan).IsOk(), "ExecuteAtomicDirSwap must succeed")
+
+	let after = match fs.ReadText(targetDir + "/version.txt") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("read swapped version failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(after == "v2", "swapped directory must contain v2 payload")
+	t.Assert(!fs.Exists(swapPlan.backupDir), "backup directory must be cleaned after swap")
+	t.Assert(PlanAtomicDirSwap(tmp + "/../escape", "nonce1234").IsErr(), "traversal targetDir must fail")
+}
+
+@Test
+fun TestCheckEngineLibsArgvAndStatusJson(t: ^testing.Test) {
+	let linuxArgv = match CheckEngineLibsArgv("linux", "/opt/oakbox/x86sim/bin/x86sim") {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("linux CheckEngineLibsArgv failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(linuxArgv.Len() == 2 && linuxArgv[0] == "ldd", "linux must use ldd")
+
+	let macArgv = match CheckEngineLibsArgv("macos", "/opt/oakbox/xtool/bin/xtool") {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("macos CheckEngineLibsArgv failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(macArgv.Len() == 3 && macArgv[0] == "otool" && macArgv[1] == "-L", "macos must use otool -L")
+	t.Assert(CheckEngineLibsArgv("linux", "/opt/bin;rm -rf /").IsErr(), "shell metacharacter must be rejected")
+
+	let tmp = t.TempDir()
+	let statuses = CheckAllEngineStatuses(tmp)
+	t.Assert(statuses.Len() == 4, "expected 4 engine statuses")
+	let rendered = RenderEnginesJson(statuses)
+	t.Assert(json.Parse(rendered).IsOk(), "RenderEnginesJson must emit valid JSON")
+	t.Assert(rendered.Contains(#""reims-vgpu""#), "JSON must include reims-vgpu")
+}
+
+@Test
+fun TestAuditHostForProfilesAndShaderCacheEnv(t: ^testing.Test) {
+	let baseDir = t.TempDir()
+
+	// 1. macOS arm64 host -> macos27-arm64 compatible, macos26-x64 incompatible
+	var macArmCaps = sysinfo.HostVirtCaps.Empty()
+	macArmCaps.os = "macos"
+	macArmCaps.arch = "arm64"
+	let emptyCgroup = sysinfo.CgroupV2Info.Empty()
+
+	let arm27 = match AuditHostForProfile("macos27-arm64", macArmCaps, emptyCgroup, 120u64, baseDir) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("AuditHostForProfile macos27-arm64 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(arm27.profileCompatible, "macos27-arm64 must be compatible on macos/arm64 with 120 GiB free")
+	t.Assert(arm27.profileNotes.Len() >= 1, "macos27-arm64 must include Apple hardware SLA note")
+
+	let x64OnArm = match AuditHostForProfile("macos26-x64", macArmCaps, emptyCgroup, 120u64, baseDir) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("AuditHostForProfile macos26-x64 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(!x64OnArm.profileCompatible, "macos26-x64 must fail arch check on macos/arm64")
+	t.Assert(x64OnArm.profileError.Len() > 0, "incompatible profile must populate profileError")
+
+	// 2. Linux KVM x86_64 host with cgroup v2 freeze
+	var linuxCaps = sysinfo.HostVirtCaps.Empty()
+	linuxCaps.os = "linux"
+	linuxCaps.arch = "x86_64"
+	linuxCaps.kvmPresent = true
+	linuxCaps.kvmReadable = true
+	linuxCaps.kvmWritable = true
+	linuxCaps.cpuVmx = true
+	linuxCaps.thpMode = "madvise"
+	linuxCaps.rootFsType = "btrfs"
+	linuxCaps.hasHardwareVulkan = true
+	let freezeCgroup = sysinfo.ParseCgroupV2Controllers("cpu memory pids freeze")
+
+	let kvmRes = match AuditHostForProfile("linux-kvm-x64", linuxCaps, freezeCgroup, 64u64, baseDir) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("AuditHostForProfile linux-kvm-x64 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(kvmRes.profileCompatible, "linux-kvm-x64 must be compatible on KVM-ready linux/x86_64")
+	t.Assert(kvmRes.tuning.kvmReady, "sysinfo EvaluateHostTuning must report kvmReady=true")
+	t.Assert(kvmRes.cgroupV2.hasFreeze, "cgroup v2 freeze must be true")
+	t.Assert(kvmRes.tuning.score >= 50, "tuning score should reflect healthy Linux host")
+
+	let rendered = RenderHostTuneJson(kvmRes)
+	t.Assert(json.Parse(rendered).IsOk(), "RenderHostTuneJson must emit valid JSON")
+	t.Assert(
+		AuditHostForProfile("does-not-exist", linuxCaps, freezeCgroup, 64u64, baseDir).IsErr(),
+		"unknown profile must fail",
+	)
+
+	// 3. Zero-root user-space shader cache env.sh
+	let envSh = match BuildUserShaderCacheEnvSh(baseDir) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("BuildUserShaderCacheEnvSh failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(envSh.Contains("MESA_SHADER_CACHE_DIR="), "env.sh must export MESA_SHADER_CACHE_DIR")
+	t.Assert(envSh.Contains("XDG_CACHE_HOME="), "env.sh must export XDG_CACHE_HOME")
+	t.Assert(BuildUserShaderCacheEnvSh("/tmp/bad'quote").IsErr(), "quote injection in baseDir must be rejected")
+
+	// 4. Live probe must never panic or fail on macOS/Linux/WASI
+	let live = AuditLiveHostForProfile("linux-tcg-rr", 32u64, baseDir)
+	t.Assert(live.IsOk(), "AuditLiveHostForProfile linux-tcg-rr must succeed")
+}

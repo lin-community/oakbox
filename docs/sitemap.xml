@@ -56,4 +56,16 @@
     <loc>https://lin-community.github.io/oakbox/api/oakbox.mcp_server.html</loc>
     <priority>0.7</priority>
   </url>
+  <url>
+    <loc>https://lin-community.github.io/oakbox/api/oakbox.engine.html</loc>
+    <priority>0.7</priority>
+  </url>
+  <url>
+    <loc>https://lin-community.github.io/oakbox/api/oakbox.x86sim.html</loc>
+    <priority>0.7</priority>
+  </url>
+  <url>
+    <loc>https://lin-community.github.io/oakbox/api/oakbox.vm_dev.html</loc>
+    <priority>0.7</priority>
+  </url>
 </urlset>

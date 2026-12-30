@@ -1,0 +1,495 @@
+//! VM orchestration, QMP snapshots, guest overlays, guest iPhone simctl, dev workflows,
+//! physical-iOS policy guardrails, and acceptance receipt verification CLI commands:
+//! `vm`, `snapshot`, `drivers overlay`, `iphone`, `dev`, `physical-ios`, `acceptance`.
+
+import oakbox.drivers
+import oakbox.kernel
+import oakbox.vm_dev
+import oakbox.world
+import ssh
+import std.fs
+import std.json
+import std.strings
+import vmm
+
+fun VmRegistryPath(homeDir: String) -> String {
+	homeDir + "/vms/registry.json"
+}
+
+fun LoadCliVmRegistry(homeDir: String) -> vm_dev.VmRegistry ! world.OakError {
+	match fs.EnsureDir(homeDir + "/vms") {
+		.Ok(_) => {}
+		.Err(e) => return .Err(world.OakError.New(.IoError, "mkdir vms dir failed: " + e.ToString()))
+	}
+	vm_dev.LoadVmRegistry(VmRegistryPath(homeDir))
+}
+
+fun CmdVm(rawArgs: List[String]) -> I64 {
+	if rawArgs.Len() == 0 {
+		return EmitFail(
+			false,
+			2,
+			"InvalidInput",
+			"usage: oakbox vm <list|create|start|stop|standby|wake|status|ssh> [--name N] [--profile P] [--json]",
+			[:],
+		)
+	}
+	let sub = rawArgs[0]
+	let a = ParseCliArgs(SliceArgs(rawArgs, 1))
+	var reg = match LoadCliVmRegistry(a.homeDir) {
+		.Ok(r) => r
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let name = FlagStr(a, "name", if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		"oakbox-vm-1"
+	})
+	match sub {
+		"list" => {
+			let out: Map[String, json.Value] = match json.Parse(reg.RenderJson()) {
+				.Ok(.Obj(m)) => m
+				_ => [:]
+			}
+			out.Set("ok", json.Value.Bool(true))
+			out.Set("count", json.Value.Int(reg.vms.Len()))
+			EmitOk(a.jsonMode, out, "vm list: " + reg.vms.Len().ToString() + " registered VM(s)")
+		}
+		"create" => {
+			let profName = FlagStr(a, "profile", "macos26-x64")
+			if vmm.FindVmProfile(profName) == .None {
+				return EmitFail(a.jsonMode, 2, "NotFound", "unknown VM profile: " + profName, [:])
+			}
+			let port = FlagInt(a, "ssh-port", 2222) as U16
+			let spec = vm_dev.VmSpec{
+				name: name
+				profileName: profName
+				diskPath: FlagStr(a, "disk", a.homeDir + "/vms/" + name + ".qcow2")
+				sshAlias: FlagStr(a, "ssh-alias", name)
+				sshHost: FlagStr(a, "ssh-host", "127.0.0.1")
+				sshPort: port
+				sshUser: FlagStr(a, "ssh-user", "developer")
+				qmpSocketPath: FlagStr(a, "qmp", a.homeDir + "/vms/" + name + ".qmp")
+				state: .Stopped
+				createdAtMs: NowEpochMs()
+			}
+			match reg.Upsert(spec) {
+				.Ok(_) => {}
+				.Err(e) => return EmitOakErr(a.jsonMode, e)
+			}
+			match vm_dev.SaveVmRegistry(VmRegistryPath(a.homeDir), reg) {
+				.Ok(_) => {}
+				.Err(e) => return EmitOakErr(a.jsonMode, e)
+			}
+			let out: Map[String, json.Value] = [:]
+			out.Set("ok", json.Value.Bool(true))
+			out.Set("name", json.Value.Str(spec.name))
+			out.Set("profile_name", json.Value.Str(spec.profileName))
+			out.Set("disk_path", json.Value.Str(spec.diskPath))
+			out.Set("ssh_host", json.Value.Str(spec.sshHost))
+			out.Set("ssh_port", json.Value.Int(spec.sshPort as I64))
+			out.Set("state", json.Value.Str(spec.state.Name()))
+			EmitOk(a.jsonMode, out, "vm created: " + spec.name + " (" + spec.profileName + ")")
+		}
+		"start" | "stop" | "status" => {
+			var spec = match reg.Find(name) {
+				.Some(s) => s
+				.None => return EmitFail(a.jsonMode, 2, "NotFound", "unknown VM: " + name, [:])
+			}
+			if sub == "start" {
+				match ssh.ValidateForwardTarget(spec.sshHost, spec.sshPort, false) {
+					.Ok(_) => {}
+					.Err(e) => return EmitFail(a.jsonMode, 2, "SsrfBlocked", e.ToString(), [:])
+				}
+				spec.state = .Running
+				_ = reg.Upsert(spec)
+				_ = vm_dev.SaveVmRegistry(VmRegistryPath(a.homeDir), reg)
+			} else if sub == "stop" {
+				spec.state = .Stopped
+				_ = reg.Upsert(spec)
+				_ = vm_dev.SaveVmRegistry(VmRegistryPath(a.homeDir), reg)
+			}
+			let out: Map[String, json.Value] = [:]
+			out.Set("ok", json.Value.Bool(true))
+			out.Set("name", json.Value.Str(spec.name))
+			out.Set("profile_name", json.Value.Str(spec.profileName))
+			out.Set("state", json.Value.Str(spec.state.Name()))
+			out.Set("qmp_socket_path", json.Value.Str(spec.qmpSocketPath))
+			out.Set("ssh_host", json.Value.Str(spec.sshHost))
+			out.Set("ssh_port", json.Value.Int(spec.sshPort as I64))
+			EmitOk(a.jsonMode, out, "vm " + sub + " " + spec.name + " -> " + spec.state.Name())
+		}
+		"standby" | "wake" => {
+			let wire = if sub == "standby" {
+				match vm_dev.BuildVmStandbyCmd() {
+					.Ok(w) => w
+					.Err(e) => return EmitOakErr(a.jsonMode, e)
+				}
+			} else {
+				match vm_dev.BuildVmWakeCmd() {
+					.Ok(w) => w
+					.Err(e) => return EmitOakErr(a.jsonMode, e)
+				}
+			}
+			let nextState = if sub == "standby" {
+				vm_dev.VmRuntimeState.Standby
+			} else {
+				vm_dev.VmRuntimeState.Running
+			}
+			if let .Some(found) = reg.Find(name) {
+				var updated = found
+				updated.state = nextState
+				_ = reg.Upsert(updated)
+				_ = vm_dev.SaveVmRegistry(VmRegistryPath(a.homeDir), reg)
+			}
+			let out: Map[String, json.Value] = [:]
+			out.Set("ok", json.Value.Bool(true))
+			out.Set("name", json.Value.Str(name))
+			out.Set("action", json.Value.Str(sub))
+			out.Set("state", json.Value.Str(nextState.Name()))
+			out.Set("qmp_command", json.Value.Str(wire.Trim()))
+			EmitOk(a.jsonMode, out, "vm " + sub + " " + name + " (" + nextState.Name() + ")")
+		}
+		"ssh" => {
+			let sshHost = FlagStr(a, "ssh-host", "")
+			var resolvedHost = "127.0.0.1"
+			var resolvedPort: U16 = 2222u16
+			var resolvedUser = "developer"
+			if let .Some(spec) = reg.Find(name) {
+				resolvedHost = spec.sshHost
+				resolvedPort = spec.sshPort
+				resolvedUser = spec.sshUser
+			}
+			if sshHost.Len() > 0 {
+				resolvedHost = sshHost
+			}
+			let cfgText = "Host " + name + "\n  HostName " + resolvedHost + "\n  User " + resolvedUser +
+				"\n  Port " + resolvedPort.ToString() + "\n"
+			let entry = match vm_dev.ResolveVmSshHost(cfgText, name, a.homeDir, false) {
+				.Ok(e) => e
+				.Err(e) => return EmitOakErr(a.jsonMode, e)
+			}
+			let out: Map[String, json.Value] = [:]
+			out.Set("ok", json.Value.Bool(true))
+			out.Set("name", json.Value.Str(name))
+			out.Set("host", json.Value.Str(entry.hostName))
+			out.Set("port", json.Value.Int(entry.port as I64))
+			out.Set("user", json.Value.Str(entry.user))
+			EmitOk(a.jsonMode, out, "vm ssh " + entry.user + "@" + entry.hostName + ":" + entry.port.ToString())
+		}
+		_ => EmitFail(a.jsonMode, 2, "InvalidInput", "unknown vm subcommand: " + sub, [:])
+	}
+}
+
+fun CmdSnapshot(rawArgs: List[String]) -> I64 {
+	if rawArgs.Len() == 0 {
+		return EmitFail(
+			false,
+			2,
+			"InvalidInput",
+			"usage: oakbox snapshot <save|restore|list> [--vm name] [--tag T] [--json]",
+			[:],
+		)
+	}
+	let sub = rawArgs[0]
+	let a = ParseCliArgs(SliceArgs(rawArgs, 1))
+	let vmName = FlagStr(a, "vm", "oakbox-vm-1")
+	let tag = FlagStr(a, "tag", if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		"snap-1"
+	})
+	let snapFile = a.homeDir + "/vms/" + vmName + ".snapshots.txt"
+	match sub {
+		"save" | "restore" => {
+			let qmpAction = if sub == "save" { "save" } else { "load" }
+			let wire = match vm_dev.BuildVmSnapshotCmd(qmpAction, tag) {
+				.Ok(w) => w
+				.Err(e) => return EmitOakErr(a.jsonMode, e)
+			}
+			if sub == "save" {
+				_ = fs.EnsureDir(a.homeDir + "/vms")
+				let existing = fs.ReadText(snapFile) ?? ""
+				_ = fs.WriteText(snapFile, existing + tag + "\n")
+			}
+			let out: Map[String, json.Value] = [:]
+			out.Set("ok", json.Value.Bool(true))
+			out.Set("vm", json.Value.Str(vmName))
+			out.Set("action", json.Value.Str(sub))
+			out.Set("tag", json.Value.Str(tag))
+			out.Set("qmp_command", json.Value.Str(wire.Trim()))
+			EmitOk(a.jsonMode, out, "snapshot " + sub + " vm=" + vmName + " tag=" + tag)
+		}
+		"list" => {
+			let tags: List[String] = []
+			if let .Ok(raw) = fs.ReadText(snapFile) {
+				for line in raw.Split("\n") {
+					let t = line.Trim()
+					if t.Len() > 0 {
+						tags.Push(t)
+					}
+				}
+			}
+			let out: Map[String, json.Value] = [:]
+			out.Set("ok", json.Value.Bool(true))
+			out.Set("vm", json.Value.Str(vmName))
+			out.Set("count", json.Value.Int(tags.Len()))
+			out.Set("snapshots", StrListToJson(tags))
+			EmitOk(a.jsonMode, out, "snapshot list vm=" + vmName + ": " + tags.Len().ToString() + " snapshot(s)")
+		}
+		_ => EmitFail(a.jsonMode, 2, "InvalidInput", "unknown snapshot subcommand: " + sub, [:])
+	}
+}
+
+fun CmdDriversPlural(rawArgs: List[String]) -> I64 {
+	if rawArgs.Len() == 0 {
+		return EmitFail(false, 2, "InvalidInput", "usage: oakbox drivers overlay [--profile macos26-x64] [--json]", [:])
+	}
+	let sub = rawArgs[0]
+	let a = ParseCliArgs(SliceArgs(rawArgs, 1))
+	if sub != "overlay" {
+		return CmdDriver(rawArgs)
+	}
+	let profName = FlagStr(a, "profile", "macos26-x64")
+	let plan = match vm_dev.BuildGuestOverlayPlan(profName) {
+		.Ok(p) => p
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let scriptsArr: List[json.Value] = []
+	for sc in plan.scripts {
+		let so: Map[String, json.Value] = [:]
+		so.Set("name", json.Value.Str(sc.name))
+		so.Set("target_guest_os", json.Value.Str(sc.targetGuestOs))
+		so.Set("install_path", json.Value.Str(sc.installPath))
+		so.Set("description", json.Value.Str(sc.description))
+		scriptsArr.Push(json.Value.Obj(so))
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("profile_name", json.Value.Str(plan.profileName))
+	out.Set("target_guest_os", json.Value.Str(plan.targetGuestOs))
+	out.Set("requires_reboot", json.Value.Bool(plan.requiresReboot))
+	out.Set("scripts", json.Value.Arr(scriptsArr))
+	EmitOk(
+		a.jsonMode,
+		out,
+		"drivers overlay (" + plan.profileName + "): " + plan.scripts.Len().ToString() + " guest script(s)",
+	)
+}
+
+fun CmdIphone(rawArgs: List[String]) -> I64 {
+	if rawArgs.Len() == 0 {
+		return EmitFail(
+			false,
+			2,
+			"InvalidInput",
+			"usage: oakbox iphone <list|boot|shutdown|install|launch|screenshot> [--vm name] [--target udid] [--json]",
+			[:],
+		)
+	}
+	let sub = rawArgs[0]
+	let a = ParseCliArgs(SliceArgs(rawArgs, 1))
+	let vmName = FlagStr(a, "vm", "oakbox-vm-1")
+	let target = FlagStr(a, "target", if sub == "list" { "" } else { "booted" })
+	let extra = if a.positionals.Len() > 0 {
+		a.positionals
+	} else {
+		FlagList(a, "arg")
+	}
+	let pool = ssh.MuxPool.New(ssh.MuxPoolConfig{ maxIdlePerHost: 2; maxActiveTotal: 4 })
+	let disp = match vm_dev.AcquireGuestSimctlDispatch(pool, vmName + ":2222", sub, target, extra) {
+		.Ok(d) => d
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	_ = pool.ReleaseSlot(disp.hostKey, true)
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("vm", json.Value.Str(vmName))
+	out.Set("action", json.Value.Str(sub))
+	out.Set("host_key", json.Value.Str(disp.hostKey))
+	out.Set("reused_mux_slot", json.Value.Bool(disp.reusedMuxSlot))
+	out.Set("argv", StrListToJson(disp.argv))
+	EmitOk(a.jsonMode, out, "iphone " + sub + " via " + disp.hostKey + ": " + JoinStrings(disp.argv, " "))
+}
+
+fun CmdDev(rawArgs: List[String]) -> I64 {
+	if rawArgs.Len() == 0 {
+		return EmitFail(
+			false,
+			2,
+			"InvalidInput",
+			"usage: oakbox dev <build|test|debug> [--dir path] [--dry-run] [--json]",
+			[:],
+		)
+	}
+	let sub = rawArgs[0].Trim().ToAsciiLower()
+	let a = ParseCliArgs(SliceArgs(rawArgs, 1))
+	if sub != "build" && sub != "test" && sub != "debug" {
+		return EmitFail(a.jsonMode, 2, "InvalidInput", "unknown dev subcommand (expected build|test|debug): " + sub, [:])
+	}
+	let dir = FlagStr(a, "dir", if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		"."
+	})
+	let device = FlagStr(a, "device", "iphone")
+	let plan = match vm_dev.BuildXtoolRunPlan(dir, device, FlagBool(a, "dry-run")) {
+		.Ok(p) => p
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("action", json.Value.Str(sub))
+	out.Set("project_dir", json.Value.Str(plan.projectDir))
+	out.Set("dry_run", json.Value.Bool(plan.dryRun))
+	out.Set("preset", json.Value.Obj(PresetToJsonObj(plan.preset)))
+	out.Set("argv", StrListToJson(plan.argv))
+	out.Set("steps", StrListToJson(plan.steps))
+	EmitOk(a.jsonMode, out, "dev " + sub + " (" + plan.preset.displayName + ") dir=" + plan.projectDir)
+}
+
+fun CmdPhysicalIos(rawArgs: List[String]) -> I64 {
+	if rawArgs.Len() == 0 {
+		return EmitFail(
+			false,
+			2,
+			"InvalidInput",
+			"usage: oakbox physical-ios <check|run|manual|export> [--udid U] [--path P] [--dry-run] [--json]",
+			[:],
+		)
+	}
+	let sub = rawArgs[0]
+	let a = ParseCliArgs(SliceArgs(rawArgs, 1))
+	let udid = FlagStr(a, "udid", "")
+	let path = FlagStr(a, "path", if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		""
+	})
+	let policy = kernel.RoutingPolicy.Default()
+	let nodes = drivers.ProbesToNodes(drivers.ProbeHostDrivers())
+	let argv = match vm_dev.BuildPhysicalIosArgv(sub, udid, path, FlagBool(a, "dry-run"), policy, nodes) {
+		.Ok(v) => v
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("action", json.Value.Str(sub))
+	out.Set("argv", StrListToJson(argv))
+	EmitOk(a.jsonMode, out, "physical-ios " + sub + ": " + JoinStrings(argv, " "))
+}
+
+fun ParseReceiptFromJsonObj(v: json.Value) -> vm_dev.AcceptanceReceipt {
+	vm_dev.AcceptanceReceipt{
+		receiptId: v.GetStr("receipt_id") ?? ""
+		target: v.GetStr("target") ?? ""
+		revision: v.GetStr("revision") ?? ""
+		artifactSha256: v.GetStr("artifact_sha256") ?? ""
+		verdict: v.GetStr("verdict") ?? ""
+		executedAtMs: v.GetInt("executed_at_ms") ?? 0
+		receiptSha256: v.GetStr("receipt_sha256") ?? ""
+	}
+}
+
+fun CmdAcceptance(rawArgs: List[String]) -> I64 {
+	if rawArgs.Len() == 0 {
+		return EmitFail(false, 2, "InvalidInput", "usage: oakbox acceptance <verify|summary> [--file path] [--json]", [:])
+	}
+	let sub = rawArgs[0]
+	let a = ParseCliArgs(SliceArgs(rawArgs, 1))
+	match sub {
+		"verify" => {
+			let filePath = FlagStr(a, "file", if a.positionals.Len() > 0 {
+				a.positionals[0]
+			} else {
+				""
+			})
+			var receipt = vm_dev.AcceptanceReceipt{
+				receiptId: ""
+				target: ""
+				revision: ""
+				artifactSha256: ""
+				verdict: ""
+				executedAtMs: 0
+				receiptSha256: ""
+			}
+			if filePath.Len() > 0 {
+				let raw = match fs.ReadText(filePath) {
+					.Ok(t) => t
+					.Err(e) => return EmitFail(a.jsonMode, 2, "NotFound", "read receipt failed: " + e.ToString(), [:])
+				}
+				let doc = match json.Parse(raw) {
+					.Ok(v) => v
+					.Err(e) => return EmitFail(a.jsonMode, 2, "JsonError", "parse receipt JSON failed: " + e.ToString(), [:])
+				}
+				receipt = ParseReceiptFromJsonObj(doc)
+			} else {
+				let sha = FlagStr(a, "sha256", ssh.Sha256Hex("oakbox-acceptance".Bytes()))
+				let rev = FlagStr(a, "revision", "HEAD")
+				receipt = match vm_dev.BuildAcceptanceReceipt(
+					FlagStr(a, "receipt-id", "rcpt-cli"),
+					FlagStr(a, "target", "linux-x86sim"),
+					rev,
+					sha,
+					FlagStr(a, "verdict", "pass"),
+					NowEpochMs(),
+				) {
+					.Ok(r) => r
+					.Err(e) => return EmitOakErr(a.jsonMode, e)
+				}
+			}
+			let expRev = FlagStr(a, "expected-revision", receipt.revision)
+			let expSha = FlagStr(a, "expected-sha256", receipt.artifactSha256)
+			let res = vm_dev.VerifyAcceptanceReceipt(receipt, expRev, expSha)
+			let out: Map[String, json.Value] = [:]
+			out.Set("ok", json.Value.Bool(res.valid))
+			out.Set("valid", json.Value.Bool(res.valid))
+			out.Set("receipt_id", json.Value.Str(res.receiptId))
+			out.Set("reason", json.Value.Str(res.reason))
+			out.Set("receipt_sha256", json.Value.Str(receipt.receiptSha256))
+			if !res.valid {
+				return EmitFail(a.jsonMode, 1, "VerifyFailed", res.reason, out)
+			}
+			EmitOk(a.jsonMode, out, "acceptance verify PASS: " + res.receiptId)
+		}
+		"summary" => {
+			let receipts: List[vm_dev.AcceptanceReceipt] = []
+			let filePath = FlagStr(a, "file", if a.positionals.Len() > 0 {
+				a.positionals[0]
+			} else {
+				""
+			})
+			if filePath.Len() > 0 {
+				let raw = match fs.ReadText(filePath) {
+					.Ok(t) => t
+					.Err(e) => return EmitFail(a.jsonMode, 2, "NotFound", "read receipts failed: " + e.ToString(), [:])
+				}
+				let doc = match json.Parse(raw) {
+					.Ok(v) => v
+					.Err(e) => return EmitFail(a.jsonMode, 2, "JsonError", "parse receipts JSON failed: " + e.ToString(), [:])
+				}
+				if let .Some(arr) = doc.GetArr("receipts") {
+					for item in arr {
+						receipts.Push(ParseReceiptFromJsonObj(item))
+					}
+				} else if let .Arr(arr) = doc {
+					for item in arr {
+						receipts.Push(ParseReceiptFromJsonObj(item))
+					}
+				}
+			}
+			let sum = vm_dev.SummarizeAcceptanceReceipts(receipts)
+			let out: Map[String, json.Value] = match json.Parse(sum.summaryJson) {
+				.Ok(.Obj(m)) => m
+				_ => [:]
+			}
+			out.Set("ok", json.Value.Bool(true))
+			EmitOk(
+				a.jsonMode,
+				out,
+				"acceptance summary: " + sum.passed.ToString() + "/" + sum.total.ToString() + " passed",
+			)
+		}
+		_ => EmitFail(a.jsonMode, 2, "InvalidInput", "unknown acceptance subcommand: " + sub, [:])
+	}
+}

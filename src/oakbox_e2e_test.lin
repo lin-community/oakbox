@@ -27,118 +27,6 @@ import std.sync
 import std.testing
 import std.time
 
-fun E2eW16(b: List[U8], o: I64, v: I64) {
-	b.Set(o, ((v >> 8) & 0xFF) as U8)
-	b.Set(o + 1, (v & 0xFF) as U8)
-}
-
-fun E2eW32s(b: List[U8], off: I64, vals: List[U32]) {
-	var o = off
-	for v in vals {
-		b.Set(o, ((v >> 24u32) & 0xFFu32) as U8)
-		b.Set(o + 1, ((v >> 16u32) & 0xFFu32) as U8)
-		b.Set(o + 2, ((v >> 8u32) & 0xFFu32) as U8)
-		b.Set(o + 3, (v & 0xFFu32) as U8)
-		o += 4
-	}
-}
-
-fun E2ePutVarint(out: List[U8], v: I64) {
-	if v <= 127 {
-		out.Push(v as U8)
-	} else {
-		out.Push((((v >> 7) & 0x7F) | 0x80) as U8)
-		out.Push((v & 0x7F) as U8)
-	}
-}
-
-fun E2eChargeRec(cents: I64, key: String) -> List[U8] {
-	let ks = key.Bytes()
-	let rec: List[U8] = [
-		4u8, 0u8, 2u8, (ks.Len() * 2 + 13) as U8, ((cents >> 8) & 0xFF) as U8, (cents & 0xFF) as U8,
-	]
-	rec.AppendSlice(ks)
-	rec
-}
-
-fun E2eLeaf(isPage1: Bool, rowids: List[I64], recs: List[List[U8]]) -> List[U8] {
-	let page: List[U8] = List[U8].WithCapacity(512)
-	var z: I64 = 0
-	for z < 512 {
-		page.Push(0u8)
-		z += 1
-	}
-	let off = if isPage1 { 100 } else { 0 }
-	page.Set(off, 0x0Du8)
-	E2eW16(page, off + 3, recs.Len())
-	var pos: I64 = 512
-	var i: I64 = 0
-	for i < recs.Len() {
-		let cell: List[U8] = []
-		E2ePutVarint(cell, recs[i].Len())
-		E2ePutVarint(cell, rowids[i])
-		cell.AppendSlice(recs[i].AsSlice())
-		pos -= cell.Len()
-		var k: I64 = 0
-		for k < cell.Len() {
-			page.Set(pos + k, cell[k])
-			k += 1
-		}
-		E2eW16(page, off + 8 + i * 2, pos)
-		i += 1
-	}
-	E2eW16(page, off + 5, pos)
-	page
-}
-
-fun E2eBuildBaseChargesDb() -> List[U8] {
-	let ddl = "CREATE TABLE charges (seq INTEGER PRIMARY KEY, cents INTEGER, key TEXT)".Bytes()
-	let schema: List[U8] = [7u8, 23u8, 27u8, 27u8, 1u8]
-	E2ePutVarint(schema, ddl.Len() * 2 + 13)
-	schema.AppendSlice("tablechargescharges".Bytes())
-	schema.Push(2u8)
-	schema.AppendSlice(ddl)
-	let p1 = E2eLeaf(true, [1], [schema])
-	let magic = "SQLite format 3\0"
-	var i: I64 = 0
-	for i < 16 {
-		p1.Set(i, magic.ByteAt(i))
-		i += 1
-	}
-	E2eW16(p1, 16, 512)
-	p1.Set(18, 2u8)
-	p1.Set(19, 2u8)
-	p1.Set(21, 64u8)
-	p1.Set(22, 32u8)
-	p1.Set(23, 32u8)
-	E2eW32s(p1, 28, [2u32])
-	E2eW32s(p1, 56, [1u32])
-	let db: List[U8] = List[U8].WithCapacity(1024)
-	db.AppendSlice(p1.AsSlice())
-	db.AppendSlice(E2eLeaf(false, [1], [E2eChargeRec(1299, "exp-1")]).AsSlice())
-	db
-}
-
-fun E2eBuildDuplicateChargeWal() -> List[U8] {
-	let p2 = E2eLeaf(false, [1, 2], [E2eChargeRec(1299, "exp-1"), E2eChargeRec(1299, "exp-1-dup")])
-	let out: List[U8] = List[U8].WithCapacity(568)
-	var i: I64 = 0
-	for i < 56 {
-		out.Push(0u8)
-		i += 1
-	}
-	let s1: U32 = 0x11223344u32
-	let s2: U32 = 0x55667788u32
-	E2eW32s(out, 0, [verify.SQLITE_WAL_MAGIC_BE, verify.SQLITE_WAL_FORMAT_VERSION, 512u32, 1u32, s1, s2])
-	let hc = verify.SqliteWalChecksum(out[0..24], 0u32, 0u32, true)
-	E2eW32s(out, 24, [hc.s0, hc.s1, 2u32, 2u32, s1, s2])
-	let c1 = verify.SqliteWalChecksum(out[32..40], hc.s0, hc.s1, true)
-	let c2 = verify.SqliteWalChecksum(p2.AsSlice(), c1.s0, c1.s1, true)
-	E2eW32s(out, 48, [c2.s0, c2.s1])
-	out.AppendSlice(p2.AsSlice())
-	out
-}
-
 fun E2eJsonStr(s: String) -> String {
 	let sb = StringBuilder.New()
 	sb.AppendByte(b'"')
@@ -399,38 +287,54 @@ fun TestE2eNightlyGateOfflineExpenseDuplicateChargeAndMcp19(t: ^testing.Test) {
 	// 6. Drive the same world through McpServer.HandleMessage (all 19 tools)
 	let mh = t.AssertOk(mcp_server.NewOakboxMcpHandle(mcp_server.OakboxMcpConfig{ homeDir: root + "/mcp-home" }))
 	defer mh.Close()
-	_ = mh.server.HandleMessage(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"e2e","version":"0.1.0"}}}"#)
+	_ = mh.server.HandleMessage(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"e2e","version":"0.2.0"}}}"#)
 	_ = mh.server.HandleMessage(#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
 	let listDoc = t.AssertOk(json.Parse(mh.server.HandleMessage(#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#) ?? ""))
 	t.Equal((json.Value.Obj(listDoc.GetObj("result") ?? [:]).GetArr("tools") ?? []).Len(), 19)
-
 	let s = mh.server
 	_ = E2eMcpOk(t, s, 3, "oakbox_discover", "{}")
 	let snapDigest = E2eMcpOk(t, s, 4, "world_snap", #"{"dir":"# + E2eJsonStr(baseDir) + #","epoch_ms":1000}"#).GetStr("digest") ?? ""
 	t.Equal(snapDigest.Len(), 64)
 	_ = E2eMcpOk(t, s, 5, "world_fork", #"{"digest":"# + E2eJsonStr(snapDigest) + #","label":"mcp-f1"}"#)
 	_ = E2eMcpOk(t, s, 6, "clock_advance", #"{"set_ms":2000}"#)
-	let stale = E2eMcpCall(t, s, 7, "clock_advance", #"{"expected_ms":1999,"delta_ms":50}"#)
-	t.Equal(stale.GetBool("isError") ?? false, true)
+	t.Equal(
+		E2eMcpCall(t, s, 7, "clock_advance", #"{"expected_ms":1999,"delta_ms":50}"#).GetBool("isError") ?? false,
+		true,
+	)
 	t.Equal(mh.session.Clock().NowMs(), 2000)
 	_ = E2eMcpOk(t, s, 8, "clock_advance", #"{"expected_ms":2000,"delta_ms":500}"#)
 	t.Equal(mh.session.Clock().NowMs(), 2500)
-	let armArgs = #"{"upstream_port":"# + upPort.ToString() + #","rules":[{"id":"r1","action":"pass"}]}"#
-	_ = E2eMcpOk(t, s, 9, "fault_arm", armArgs)
+	_ = E2eMcpOk(
+		t,
+		s,
+		9,
+		"fault_arm",
+		#"{"upstream_port":"# + upPort.ToString() + #","rules":[{"id":"r1","action":"pass"}]}"#,
+	)
 	_ = E2eMcpOk(t, s, 10, "fault_events", "{}")
 	_ = E2eMcpOk(t, s, 11, "fault_replay", #"{"cassette_path":"# + E2eJsonStr(baseDir + "/http.json") + "}")
 	_ = E2eMcpOk(t, s, 12, "fault_stop", "{}")
-	let diffSc = E2eMcpOk(
-		t,
-		s,
-		13,
-		"oakbox_diff",
-		#"{"world_a":"# + E2eJsonStr(baseDir) + #","world_b":"# + E2eJsonStr(buggyDir) + "}",
+	t.Equal(
+		E2eMcpOk(
+			t,
+			s,
+			13,
+			"oakbox_diff",
+			#"{"world_a":"# + E2eJsonStr(baseDir) + #","world_b":"# + E2eJsonStr(buggyDir) + "}",
+		).GetBool("identical") ?? true,
+		false,
 	)
-	t.Equal(diffSc.GetBool("identical") ?? true, false)
-	let verArgs = #"{"spec_path":"# + E2eJsonStr(specPath) + #","actual_world":"# + E2eJsonStr(fixedDir) +
-		#","baseline_world":"# + E2eJsonStr(baseDir) + "}"
-	t.Equal(E2eMcpOk(t, s, 14, "oakbox_verify", verArgs).GetBool("passed") ?? false, true)
+	t.Equal(
+		E2eMcpOk(
+			t,
+			s,
+			14,
+			"oakbox_verify",
+			#"{"spec_path":"# + E2eJsonStr(specPath) + #","actual_world":"# +
+				E2eJsonStr(fixedDir) + #","baseline_world":"# + E2eJsonStr(baseDir) + "}",
+		).GetBool("passed") ?? false,
+		true,
+	)
 	_ = E2eMcpOk(t, s, 15, "driver_route", #"{"step":"verify"}"#)
 	_ = E2eMcpOk(t, s, 16, "driver_devices", "{}")
 }

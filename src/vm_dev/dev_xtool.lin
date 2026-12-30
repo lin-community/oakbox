@@ -1,0 +1,462 @@
+//! SwiftUI-on-Linux project scaffolder (`xtool`), physical-iOS policy-guarded argv
+//! builder, and tamper-evident acceptance receipt verification (`oakbox.vm_dev`).
+
+import oakbox.drivers
+import oakbox.kernel
+import oakbox.world
+import oakbox.x86sim
+import ssh
+import std.fs
+import std.json
+import std.strings
+
+/// Result of scaffolding a clean SwiftUI SwiftPM app directory.
+pub struct ScaffoldResult {
+	pub appName: String
+	pub projectDir: String
+	pub createdFiles: List[String]
+}
+
+/// Structured dry-run/apply plan for running a SwiftUI project via `xtool`.
+pub struct XtoolRunPlan {
+	pub projectDir: String
+	pub preset: x86sim.SimDevicePreset
+	pub dryRun: Bool
+	pub argv: List[String]
+	pub steps: List[String]
+}
+
+/// Tamper-evident verification receipt binding a target, VCS revision, and artifact SHA-256.
+pub struct AcceptanceReceipt {
+	pub receiptId: String
+	pub target: String
+	pub revision: String
+	pub artifactSha256: String
+	pub verdict: String
+	pub executedAtMs: I64
+	pub receiptSha256: String
+}
+
+/// Outcome of verifying an `AcceptanceReceipt` against expected revision and SHA-256.
+pub struct ReceiptVerifyResult {
+	pub valid: Bool
+	pub receiptId: String
+	pub reason: String
+}
+
+/// Aggregated pass/fail summary across a batch of `AcceptanceReceipt` records.
+pub struct AcceptanceSummary {
+	pub total: I64
+	pub passed: I64
+	pub failed: I64
+	pub allPassed: Bool
+	pub summaryJson: String
+}
+
+/// Scaffolds a clean SwiftUI app under `<parentDir>/<appName>` containing `Package.swift`,
+/// `Sources/<AppName>App.swift`, and `Info.plist`.
+/// Fail-closed: rejects path traversal, invalid Swift identifiers, symlinks, and overwriting
+/// existing directories or files.
+pub fun ScaffoldSwiftUiApp(parentDir: String, appName: String) -> ScaffoldResult ! world.OakError {
+	let parent = TrimEndSlash(parentDir.Trim())
+	try ValidateSafeDirArg(parent, "parentDir")
+	try ValidateSwiftAppName(appName)
+
+	match fs.Lstat(parent) {
+		.Ok(meta) => {
+			if meta.isSymlink {
+				return .Err(world.OakError.New(.SymlinkRejected, "scaffold: parentDir cannot be a symlink"))
+			}
+			if !meta.isDir {
+				return .Err(world.OakError.New(.InvalidPath, "scaffold: parentDir is not a directory"))
+			}
+		}
+		.Err(e) => return .Err(world.OakError.New(.NotFound, "scaffold: parentDir missing: " + e.ToString()))
+	}
+
+	let projectDir = parent + "/" + appName
+	if fs.Exists(projectDir) {
+		return .Err(world.OakError.New(.AlreadyExists, "scaffold: refusing to overwrite existing project dir: " + projectDir))
+	}
+
+	let sourcesDir = projectDir + "/Sources"
+	match fs.EnsureDir(sourcesDir) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(world.OakError.New(.IoError, "scaffold: create Sources dir failed: " + e.ToString()))
+	}
+
+	let pkgPath = projectDir + "/Package.swift"
+	let appPath = sourcesDir + "/" + appName + "App.swift"
+	let plistPath = projectDir + "/Info.plist"
+
+	let pkgContent = "// swift-tools-version: 5.10\n" + "import PackageDescription\n\n" +
+		"let package = Package(\n" + "    name: \"" + appName + "\",\n" +
+		"    platforms: [.iOS(.v17)],\n" + "    products: [\n" + "        .executable(name: \"" +
+		appName + #"", targets: [""# + appName + "\"])\n" + "    ],\n" + "    targets: [\n" +
+		"        .executableTarget(\n" + "            name: \"" + appName + "\",\n" +
+		#"            path: "Sources"\#n"# + "        )\n" + "    ]\n" + ")\n"
+
+	let appContent = "import SwiftUI\n\n" + "@main\n" + "struct " + appName + "App: App {\n" +
+		"    var body: some Scene {\n" + "        WindowGroup {\n" +
+		"            VStack(spacing: 12) {\n" + "                Text(\"" + appName + "\")\n" +
+		"                    .font(.title)\n" +
+		#"                Text("Built with oakbox + xtool")\#n"# +
+		"                    .font(.subheadline)\n" + "            }\n" +
+		"            .padding()\n" + "        }\n" + "    }\n" + "}\n"
+
+	let bundleId = "dev.oakbox." + appName.ToAsciiLower()
+	let plistContent = #"<?xml version="1.0" encoding="UTF-8"?>\#n"# +
+		#"<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\#n"# +
+		#"<plist version="1.0">\#n"# + "<dict>\n" + "    <key>CFBundleDevelopmentRegion</key>\n" +
+		"    <string>en</string>\n" + "    <key>CFBundleExecutable</key>\n" + "    <string>" +
+		appName + "</string>\n" + "    <key>CFBundleIdentifier</key>\n" + "    <string>" +
+		bundleId + "</string>\n" + "    <key>CFBundleInfoDictionaryVersion</key>\n" +
+		"    <string>6.0</string>\n" + "    <key>CFBundleName</key>\n" + "    <string>" + appName +
+		"</string>\n" + "    <key>CFBundlePackageType</key>\n" + "    <string>APPL</string>\n" +
+		"    <key>CFBundleShortVersionString</key>\n" + "    <string>0.1.0</string>\n" +
+		"    <key>CFBundleVersion</key>\n" + "    <string>1</string>\n" + "</dict>\n" + "</plist>\n"
+
+	match fs.WriteText(pkgPath, pkgContent) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(world.OakError.New(.IoError, "scaffold: write Package.swift failed: " + e.ToString()))
+	}
+	match fs.WriteText(appPath, appContent) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(world.OakError.New(.IoError, "scaffold: write App.swift failed: " + e.ToString()))
+	}
+	match fs.WriteText(plistPath, plistContent) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(world.OakError.New(.IoError, "scaffold: write Info.plist failed: " + e.ToString()))
+	}
+
+	.Ok(ScaffoldResult{
+		appName: appName
+		projectDir: projectDir
+		createdFiles: ["Package.swift", "Sources/" + appName + "App.swift", "Info.plist"]
+	})
+}
+
+/// Builds a validated `xtool` run plan for `projectDir` targeting a plain `deviceWord`.
+pub fun BuildXtoolRunPlan(projectDir: String, deviceWord: String, dryRun: Bool) -> XtoolRunPlan ! world.OakError {
+	let dir = TrimEndSlash(projectDir.Trim())
+	try ValidateSafeDirArg(dir, "projectDir")
+	let preset = try x86sim.ResolveDeviceWord(deviceWord)
+
+	let args: List[String] = ["dev", "--project", dir, "--device", preset.word]
+	if dryRun {
+		args.Push("--dry-run")
+	}
+	try drivers.ValidateSafeArgv("xtool", args)
+
+	let argv: List[String] = List[String].WithCapacity(args.Len() + 1)
+	argv.Push("xtool")
+	for a in args {
+		argv.Push(a)
+	}
+	let mode = if dryRun { "dry-run" } else { "execute" }
+	let steps: List[String] = [
+		"[" + mode + "] validate Package.swift under " + dir,
+		"[" + mode + "] target simulator preset " + preset.displayName + " (" + preset.word +
+			")",
+		"[" + mode + "] invoke xtool direct argv without shell wrapper",
+	]
+	.Ok(XtoolRunPlan{
+		projectDir: dir
+		preset: preset
+		dryRun: dryRun
+		argv: argv
+		steps: steps
+	})
+}
+
+/// Builds safe direct-argv commands for physical iOS workflows (`check`, `run`, `manual`, `export`).
+/// Enforces immutable Apple-hardware provenance (`kernel.RouteStep(..., .Sign / .Archive)`) for `export`.
+pub fun BuildPhysicalIosArgv(
+	action: String,
+	udid: String,
+	artifactOrProjectPath: String,
+	dryRun: Bool,
+	policy: kernel.RoutingPolicy,
+	nodes: List[kernel.NodeDescriptor],
+) -> List[String] ! world.OakError {
+	let act = action.Trim().ToAsciiLower()
+	if act != "check" && act != "run" && act != "manual" && act != "export" {
+		return .Err(world.OakError.New(
+			.InvalidInput,
+			"physical-ios: unsupported action '" + action + "' (expected check|run|manual|export)",
+		))
+	}
+
+	if act == "export" {
+		match kernel.RouteStep(policy, .Sign, nodes) {
+			.Selected(node) => {
+				if node.provenance != .AppleHardware {
+					return .Err(world.OakError.New(
+						.Unsupported,
+						"physical-ios export refused: signing requires genuine AppleHardware provenance",
+					))
+				}
+			}
+			.Denied(reason) => return .Err(world.OakError.New(.Unsupported, "physical-ios export denied: " + reason))
+			.Unavailable(reason) => return .Err(world.OakError.New(.Unsupported, "physical-ios export unavailable: " + reason))
+			.ProvenanceRefused(reason) => return .Err(world.OakError.New(.Unsupported, "physical-ios export refused: " + reason))
+		}
+		match kernel.RouteStep(policy, .Archive, nodes) {
+			.Selected(node) => {
+				if node.provenance != .AppleHardware {
+					return .Err(world.OakError.New(
+						.Unsupported,
+						"physical-ios export refused: archive requires genuine AppleHardware provenance",
+					))
+				}
+			}
+			.Denied(reason) => return .Err(world.OakError.New(.Unsupported, "physical-ios export denied: " + reason))
+			.Unavailable(reason) => return .Err(world.OakError.New(.Unsupported, "physical-ios export unavailable: " + reason))
+			.ProvenanceRefused(reason) => return .Err(world.OakError.New(.Unsupported, "physical-ios export refused: " + reason))
+		}
+	}
+
+	let args: List[String] = ["physical-ios", act]
+	let cleanUdid = udid.Trim()
+	if cleanUdid.Len() > 0 {
+		try drivers.ValidateSafeToken(cleanUdid, "physical-ios udid")
+		args.Push("--udid")
+		args.Push(cleanUdid)
+	}
+	let cleanPath = artifactOrProjectPath.Trim()
+	if cleanPath.Len() > 0 {
+		try ValidateSafeDirArg(cleanPath, "artifactOrProjectPath")
+		args.Push("--path")
+		args.Push(cleanPath)
+	} else if act == "run" || act == "export" {
+		return .Err(world.OakError.New(.InvalidInput, "physical-ios " + act + " requires --path"))
+	}
+	if dryRun {
+		args.Push("--dry-run")
+	}
+
+	try drivers.ValidateSafeArgv("oakbox-ios", args)
+	let argv: List[String] = List[String].WithCapacity(args.Len() + 1)
+	argv.Push("oakbox-ios")
+	for a in args {
+		argv.Push(a)
+	}
+	.Ok(argv)
+}
+
+/// Computes the canonical SHA-256 digest sealing an `AcceptanceReceipt` payload.
+pub fun ComputeAcceptanceReceiptSha256(
+	receiptId: String,
+	target: String,
+	revision: String,
+	artifactSha256: String,
+	verdict: String,
+	executedAtMs: I64,
+) -> String {
+	let payload = CanonicalReceiptPayload(receiptId, target, revision, artifactSha256, verdict, executedAtMs)
+	ssh.Sha256Hex(payload.Bytes())
+}
+
+/// Constructs a sealed `AcceptanceReceipt` after validating inputs and SHA-256 formatting.
+pub fun BuildAcceptanceReceipt(
+	receiptId: String,
+	target: String,
+	revision: String,
+	artifactSha256: String,
+	verdict: String,
+	executedAtMs: I64,
+) -> AcceptanceReceipt ! world.OakError {
+	try world.ValidateLabel(receiptId)
+	if target.Trim().Len() == 0 || revision.Trim().Len() == 0 {
+		return .Err(world.OakError.New(.InvalidInput, "acceptance receipt: target and revision must be non-empty"))
+	}
+	let normSha = artifactSha256.Trim().ToAsciiLower()
+	if !kernel.IsValidHex64(normSha) {
+		return .Err(world.OakError.New(.InvalidInput, "acceptance receipt: artifactSha256 must be 64-char hex"))
+	}
+	let normVerdict = verdict.Trim().ToAsciiLower()
+	if normVerdict != "pass" && normVerdict != "fail" {
+		return .Err(world.OakError.New(.InvalidInput, "acceptance receipt: verdict must be 'pass' or 'fail'"))
+	}
+	let seal = ComputeAcceptanceReceiptSha256(
+		receiptId,
+		target.Trim(),
+		revision.Trim(),
+		normSha,
+		normVerdict,
+		executedAtMs,
+	)
+	.Ok(AcceptanceReceipt{
+		receiptId: receiptId
+		target: target.Trim()
+		revision: revision.Trim()
+		artifactSha256: normSha
+		verdict: normVerdict
+		executedAtMs: executedAtMs
+		receiptSha256: seal
+	})
+}
+
+/// Verifies an `AcceptanceReceipt`'s integrity seal (constant-time via `ssh.VerifyTransferSha256`),
+/// expected revision, expected artifact SHA-256, and `"pass"` verdict.
+pub fun VerifyAcceptanceReceipt(
+	receipt: AcceptanceReceipt,
+	expectedRevision: String,
+	expectedSha256: String,
+) -> ReceiptVerifyResult {
+	let payload = CanonicalReceiptPayload(
+		receipt.receiptId,
+		receipt.target,
+		receipt.revision,
+		receipt.artifactSha256,
+		receipt.verdict,
+		receipt.executedAtMs,
+	)
+	match ssh.VerifyTransferSha256(payload.Bytes(), receipt.receiptSha256) {
+		.Ok(_) => {}
+		.Err(_) => {
+			return ReceiptVerifyResult{
+				valid: false
+				receiptId: receipt.receiptId
+				reason: "receipt integrity seal mismatch (tampered payload or digest)"
+			}
+		}
+	}
+	if receipt.revision != expectedRevision.Trim() {
+		return ReceiptVerifyResult{
+			valid: false
+			receiptId: receipt.receiptId
+			reason: "revision mismatch: got '" + receipt.revision + "', expected '" + expectedRevision.Trim() + "'"
+		}
+	}
+	let normExpected = expectedSha256.Trim().ToAsciiLower()
+	if !kernel.IsValidHex64(normExpected) || receipt.artifactSha256.ToAsciiLower() != normExpected {
+		return ReceiptVerifyResult{
+			valid: false
+			receiptId: receipt.receiptId
+			reason: "artifact SHA-256 mismatch"
+		}
+	}
+	if receipt.verdict != "pass" {
+		return ReceiptVerifyResult{
+			valid: false
+			receiptId: receipt.receiptId
+			reason: "receipt verdict is '" + receipt.verdict + "' (expected 'pass')"
+		}
+	}
+	ReceiptVerifyResult{ valid: true; receiptId: receipt.receiptId; reason: "verified" }
+}
+
+/// Summarizes a list of `AcceptanceReceipt` entries into counts and canonical RFC 8259 JSON.
+pub fun SummarizeAcceptanceReceipts(receipts: List[AcceptanceReceipt]) -> AcceptanceSummary {
+	var passed: I64 = 0
+	var failed: I64 = 0
+	let arr: List[json.Value] = List[json.Value].WithCapacity(receipts.Len())
+	for r in receipts {
+		let sealOk = match ssh.VerifyTransferSha256(
+			CanonicalReceiptPayload(r.receiptId, r.target, r.revision, r.artifactSha256, r.verdict, r.executedAtMs).Bytes(),
+			r.receiptSha256,
+		) {
+			.Ok(_) => true
+			.Err(_) => false
+		}
+		let isPass = sealOk && r.verdict == "pass"
+		if isPass {
+			passed += 1
+		} else {
+			failed += 1
+		}
+		let ro: Map[String, json.Value] = [:]
+		ro.Set("receipt_id", json.Value.Str(r.receiptId))
+		ro.Set("target", json.Value.Str(r.target))
+		ro.Set("revision", json.Value.Str(r.revision))
+		ro.Set("verdict", json.Value.Str(r.verdict))
+		ro.Set("seal_valid", json.Value.Bool(sealOk))
+		arr.Push(json.Value.Obj(ro))
+	}
+	let total = receipts.Len()
+	let allPassed = total > 0 && failed == 0
+	let root: Map[String, json.Value] = [:]
+	root.Set("total", json.Value.Int(total))
+	root.Set("passed", json.Value.Int(passed))
+	root.Set("failed", json.Value.Int(failed))
+	root.Set("all_passed", json.Value.Bool(allPassed))
+	root.Set("receipts", json.Value.Arr(arr))
+	AcceptanceSummary{
+		total: total
+		passed: passed
+		failed: failed
+		allPassed: allPassed
+		summaryJson: kernel.CanonicalJsonString(json.Value.Obj(root))
+	}
+}
+
+fun CanonicalReceiptPayload(
+	receiptId: String,
+	target: String,
+	revision: String,
+	artifactSha256: String,
+	verdict: String,
+	executedAtMs: I64,
+) -> String {
+	let obj: Map[String, json.Value] = [:]
+	obj.Set("receipt_id", json.Value.Str(receiptId))
+	obj.Set("target", json.Value.Str(target))
+	obj.Set("revision", json.Value.Str(revision))
+	obj.Set("artifact_sha256", json.Value.Str(artifactSha256))
+	obj.Set("verdict", json.Value.Str(verdict))
+	obj.Set("executed_at_ms", json.Value.Int(executedAtMs))
+	kernel.CanonicalJsonString(json.Value.Obj(obj))
+}
+
+fun ValidateSwiftAppName(name: String) -> Unit ! world.OakError {
+	let n = name.Len()
+	if n < 1 || n > 48 {
+		return .Err(world.OakError.New(.InvalidInput, "scaffold: appName must be 1..=48 ASCII identifier characters"))
+	}
+	let first = name.ByteAt(0)
+	let firstAlpha = (first >= b'A' && first <= b'Z') || (first >= b'a' && first <= b'z')
+	if !firstAlpha {
+		return .Err(world.OakError.New(.InvalidInput, "scaffold: appName must start with an ASCII letter"))
+	}
+	var i: I64 = 1
+	for i < n {
+		let b = name.ByteAt(i)
+		let ok = (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'_'
+		if !ok {
+			return .Err(world.OakError.New(.InvalidInput, "scaffold: appName contains invalid character"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+fun ValidateSafeDirArg(path: String, label: String) -> Unit ! world.OakError {
+	if path.Len() == 0 {
+		return .Err(world.OakError.New(.InvalidPath, label + " cannot be empty"))
+	}
+	if path.Contains("..") || path.Contains("\\") || path.Contains(";") ||
+			path.Contains("|") || path.Contains("&") || path.Contains("`") || path.Contains("$(") {
+		return .Err(world.OakError.New(.InvalidPath, label + " contains forbidden traversal or shell metacharacters"))
+	}
+	var i: I64 = 0
+	for i < path.Len() {
+		let b = path.ByteAt(i)
+		if b == 0u8 || b < 0x20u8 || b == 0x7Fu8 {
+			return .Err(world.OakError.New(.InvalidPath, label + " contains NUL or control byte"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+fun TrimEndSlash(p: String) -> String {
+	var end = p.Len()
+	for end > 1 && p.ByteAt(end - 1) == b'/' {
+		end -= 1
+	}
+	if end == p.Len() {
+		return p
+	}
+	String.FromBytes(p.Bytes()[0..end])
+}

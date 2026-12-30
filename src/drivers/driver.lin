@@ -12,6 +12,8 @@ pub enum DriverKind {
 	MacNative
 	Harmony
 	QemuVm
+	LinuxX86Sim
+	LinuxKvmVm
 }
 
 def DriverKind {
@@ -23,6 +25,8 @@ def DriverKind {
 			.MacNative => "mac-native"
 			.Harmony => "harmony"
 			.QemuVm => "qemu-vm"
+			.LinuxX86Sim => "linux-x86sim"
+			.LinuxKvmVm => "linux-kvm-vm"
 		}
 	}
 
@@ -34,6 +38,8 @@ def DriverKind {
 			"mac-native" | "ios-sim" | "macos" => .Some(.MacNative)
 			"harmony" | "ohos" => .Some(.Harmony)
 			"qemu" | "qemu-vm" | "vm" => .Some(.QemuVm)
+			"linux-x86sim" | "x86sim" => .Some(.LinuxX86Sim)
+			"linux-kvm-vm" | "kvm-vm" | "kvm" => .Some(.LinuxKvmVm)
 			_ => .None
 		}
 	}
@@ -46,12 +52,14 @@ def DriverKind {
 			.MacNative => .AppleHardware
 			.Harmony => .HarmonyDevice
 			.QemuVm => .LinuxKvm
+			.LinuxX86Sim => .LinuxEmulated
+			.LinuxKvmVm => .LinuxKvm
 		}
 	}
 
 	/// Returns all supported driver kinds in canonical order.
 	pub fun All() -> List[DriverKind] {
-		[.Local, .Android, .MacNative, .Harmony, .QemuVm]
+		[.Local, .Android, .MacNative, .Harmony, .QemuVm, .LinuxX86Sim, .LinuxKvmVm]
 	}
 }
 
@@ -169,6 +177,8 @@ def SandboxDriver {
 			.MacNative => MobileCapture(self, sourceDir, epochMs)
 			.Harmony => MobileCapture(self, sourceDir, epochMs)
 			.QemuVm => VmCapture(self, sourceDir, epochMs)
+			.LinuxX86Sim => LinuxX86SimCapture(self, sourceDir, epochMs)
+			.LinuxKvmVm => VmCapture(self, sourceDir, epochMs)
 		}
 	}
 
@@ -196,6 +206,8 @@ def SandboxDriver {
 			.MacNative => MobileRestore(self, snap, targetDir)
 			.Harmony => MobileRestore(self, snap, targetDir)
 			.QemuVm => VmRestore(self, snap, targetDir)
+			.LinuxX86Sim => LinuxX86SimRestore(self, snap, targetDir)
+			.LinuxKvmVm => VmRestore(self, snap, targetDir)
 		}
 		_ = try res
 		.Ok(DriverLeaseHandle{
@@ -267,6 +279,9 @@ pub fun ProbeHostDrivers() -> List[DriverProbeResult] {
 		if s.requiresMacOs && os != "macos" {
 			avail = false
 		}
+		if s.requiresLinux && os != "linux" {
+			avail = false
+		}
 		out.Push(DriverProbeResult{
 			tool: s.tool
 			driverKind: s.kind
@@ -327,6 +342,7 @@ struct ProbeSpec {
 	licensing: String
 	limits: String
 	requiresMacOs: Bool
+	requiresLinux: Bool = false
 }
 
 fun BuildProbeSpecs(os: String) -> List[ProbeSpec] {
@@ -410,6 +426,38 @@ fun BuildProbeSpecs(os: String) -> List[ProbeSpec] {
 			licensing: "GPL-2.0-or-later (QEMU)"
 			limits: "Deterministic icount replay uses TCG; HVF/KVM accelerate non-RR execution."
 			requiresMacOs: false
+		},
+		ProbeSpec{
+			tool: "x86sim"
+			binary: "x86sim"
+			kind: .LinuxX86Sim
+			provenance: .LinuxEmulated
+			versionHint: "x86Sim Linux iOS Simulator"
+			licensing: "Apache-2.0 (x86Sim); user-supplied simulator runtime subject to Apple SLA"
+			limits: "Linux x86_64 dev-run/build/test/verify/boot only; sign, archive, release, kmp-link, and xcode-asset require genuine Apple hardware."
+			requiresMacOs: false
+			requiresLinux: true
+		},
+		ProbeSpec{
+			tool: "xtool"
+			binary: "xtool"
+			kind: .LinuxX86Sim
+			provenance: .LinuxEmulated
+			versionHint: "xtool SwiftPM iOS Builder"
+			licensing: "MIT (xtool)"
+			limits: "Cross-platform SwiftUI dev/build/test without a Mac; signing and release still require genuine Apple hardware."
+			requiresMacOs: false
+		},
+		ProbeSpec{
+			tool: "linux-kvm-vm"
+			binary: "qemu-system-x86_64"
+			kind: .LinuxKvmVm
+			provenance: qemuProv
+			versionHint: "Linux KVM VM (QEMU/QMP)"
+			licensing: "GPL-2.0-or-later (QEMU); guest OS subject to respective EULA"
+			limits: "Linux KVM VM for dev-run/build/test/verify/boot; mandatory Apple-hardware guardrail still blocks sign/archive/release/kmp-link/xcode-asset."
+			requiresMacOs: false
+			requiresLinux: true
 		},
 		ProbeSpec{
 			tool: "sqlite3"

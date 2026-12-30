@@ -1,20 +1,23 @@
-# oakbox（橡盒）
+# oakbox（橡盒）`v0.2.0`
 
-**100% 纯 Lin（`[pure]`）确定性验证沙盒库、完整 CLI 与 19 工具 MCP 服务器**（完整对标 `simbox`）—— 零 C FFI、零外部运行时依赖、零 CDN 外链。
+**100% 纯 Lin（`[pure]`）确定性验证沙盒库、完整 CLI、19 工具 MCP 服务器与 Linux 无 Mac iOS/macOS 编排器**（完整对标 `simbox`）—— 10 个无环子包、零 C FFI、零外部运行时依赖、零 CDN 外链。
 
-`oakbox` 为 AI 编程 Agent 与 CI 流水线提供内容寻址世界快照、确定性虚拟时钟、仅限回环的故障注入代理、多格式语义 Diff（含纯 Lin 二进制 SQLite3 + WAL 读取）、SHA-256 锁定不变量预言机、1-极小 `ddmin` 轨迹最小化、单调历史二分定位、跨平台沙盒驱动、声明式 `oakbox.toml` 编排与纯出站轮询 Mesh。
+`oakbox` 为 AI 编程 Agent 与 CI 流水线提供内容寻址世界快照、确定性虚拟时钟、仅限回环的故障注入代理、多格式语义 Diff（含纯 Lin 二进制 SQLite3 + WAL 读取）、SHA-256 锁定不变量预言机、1-极小 `ddmin` 轨迹最小化、单调历史二分定位、跨平台沙盒驱动、声明式 `oakbox.toml` 编排、纯出站轮询 Mesh，以及基于 `sysinfo@0.2.0`、`ssh@0.2.0`、`vmm@0.2.0` 的纯 Lin Linux 无 Mac iOS/macOS 编排能力（`linux-x86sim`、`linux-kvm-vm`、`xtool`、`turbo` cgroup v2 预热池、`host tune`）。
 
-## 架构概览（严格无环包依赖 DAG，零 FFI）
+## 架构概览（10 个严格无环子包 DAG，零 FFI）
 
 | 子包 | 核心能力 |
 | --- | --- |
 | `oakbox.kernel` | 13 种 `StepKind` 路由策略与不可变 Apple 硬件护栏、CRC32+SHA-256 追加式 `FileJournal` 设备租约（revision/generation 围栏）、常量时间仅摘要 `GrantStore`、安全归档预检与规范 JSON 双哈希（`BLAKE3` + `SHA-256`）。 |
 | `oakbox.world` | `OakError`、`.oaktrace` NDJSON 编解码、`VirtualClock`（含原子 CAS `AdvanceIfExpected`）、`Redactor` 敏感信息脱敏与不透明载荷分类、`<digest>.oakworld` `WorldStore`、`MultiWorld` 多参与者原子切分、SplitMix64 SQLite WAL `CrashPlan`、`FaultEngine`（4,096 环形缓冲与游标断层检测）、`CassetteRecorder` / `CassetteMatcher`、回环 HTTP/TCP `FaultProxy` / `TcpRelay` / `ReplayServer`，以及 QMP JSON + `icount` RR `IcountLedger`。 |
 | `oakbox.verify` | 纯 Lin SQLite3 + WAL 读取器与只读查询求值器、XML 与 `bplist00` Plist 解析、统一语义 `DiffWorlds` / `DiffPngBytes`、SHA-256 锁定 `.oakspec` 预言机（10 类不变量）、差分等价验证 `RunEquiv`、1-极小 `ddmin` `ShrinkTrace`、单调历史二分 `BisectHistory`。 |
-| `oakbox.drivers` | 统一 `SandboxDriver` 契约（`local`、`android`、`mac-native`、`harmony`、`qemu-vm`）、宿主机工具链探测 `ProbeHostDrivers`、内核委托 `DriverRoute` 与 `PlayMotion` 传感器回放。 |
+| `oakbox.drivers` | 统一 `SandboxDriver` 契约（`local`、`android`、`mac-native`、`harmony`、`qemu-vm`、`linux-x86sim`、`linux-kvm-vm`）、宿主机工具链探测 `ProbeHostDrivers`、内核委托 `DriverRoute` 与 `PlayMotion` 传感器回放。 |
 | `oakbox.fabric` | `oakbox.toml` v1 解析与 `FabricInit`、`FabricNodes`/`Route`/`Plan`/`Up`/`Status`/`Down`、`WorkflowList`/`Run`、双哈希 `ArtifactStore`、`EvaluateSweep` + 零 CDN `RenderSweepHtml`、防篡改 `.oakstate` 夹具包，以及 `simlock`/`maestro`/`agent-device` 互操作助手。 |
 | `oakbox.mesh` | 默认拒绝（fail-closed）`smart-http` `MeshBroker`、零入站端口出站轮询 `MeshWorkerClient`、`0600` 仅摘要节点存储、一次性 join code，以及 RFC 9110 `ETag` / `304 Not Modified` 帧同步。 |
 | `oakbox.mcp_server` | 基于 `lin-community/mcp` 的行分隔 JSON-RPC 2.0 MCP stdio 服务器（1 MiB 最大行长），暴露全部 19 个工具，统一返回 `content` + `structuredContent` + `isError` 并自动经 `Redactor` 脱敏。 |
+| `oakbox.engine` | 上游引擎兼容基线（`x86sim`、`reims-vgpu`、`xtool`、`qemu`）、SHA-256 fail-closed 安装计划、原子目录切换与回滚、动态库检查（`ldd`/`otool -L`），以及基于 `sysinfo@0.2.0` + `vmm@0.2.0` 的宿主机虚拟化审计与零 root 着色器缓存调优。 |
+| `oakbox.x86sim` | 口语化设备预设（`iphone`、`ipad`、`watch`、`tv`、`vision`、`duo`）、只读 dry-run 安装规划（绝不下载 Apple 软件）、安全直传 `argv` 构造器、`lin-community/image` 真 PNG 非空白截图校验，以及 `TurboPool` cgroup v2 冻结/解冻与 `vmm` Mach-O 64 位预检。 |
+| `oakbox.vm_dev` | `vmm@0.2.0` VM 规格注册与 QCOW2 后备链校验、QMP `standby`/`wake`/`snapshot` 会话控制、`ssh@0.2.0` 配置解析与 `MuxPool` `xcrun simctl` 调度、`xtool` SwiftUI 脚手架、受策略护栏保护的 `physical-ios` 与防篡改 SHA-256 `acceptance` 验收凭据。 |
 
 ## CLI 快速上手
 
@@ -28,7 +31,29 @@ lin build --opt speed -o oakbox ./cmd/oakbox
 
 ```bash
 ./oakbox demo --json
-./oakbox doctor --json
+./oakbox doctor --profile macos26-x64 --json
+./oakbox profiles --json
+./oakbox host tune --profile macos26-x64 --json
+./oakbox setup iphone --dry-run --json
+```
+
+Linux 无 Mac iOS/macOS 编排示例（`v0.2.0`）：
+
+```bash
+# 引擎基线检查、宿主机虚拟化审计与零 root 着色器缓存调优
+./oakbox engine status --json
+./oakbox engine install --backend x86sim --dry-run --json
+./oakbox host tune --profile macos26-x64 --apply --dir .oakbox --json
+
+# 口语化模拟器规划、SwiftUI 脚手架（xtool）、TurboPool 与 VM 生命周期
+./oakbox new HelloOak --dir /tmp --json
+./oakbox run /tmp/HelloOak --device iphone --dry-run --json
+./oakbox turbo status --json
+./oakbox vm create --name mac26 --profile macos26-x64 --json
+./oakbox vm standby --name mac26 --json
+./oakbox vm wake --name mac26 --json
+./oakbox drivers overlay --profile macos27-arm64 --json
+./oakbox acceptance verify --revision rev-020 --json
 ```
 
 常用命令示例：
@@ -102,19 +127,21 @@ lin build --opt speed -o oakbox ./cmd/oakbox
 | 驱动 | `driver_teardown` | 使用 revision + generation 围栏释放设备租约 |
 | 驱动 | `driver_reconcile` | 清理过期租约与冷却期状态 |
 
-## 诚实驱动能力矩阵与运行限制
+## 诚实驱动能力矩阵与验证状态
 
-| 驱动 | 宿主机工具链 | 来源（Provenance） | 快照 / 恢复 / 分叉 | 说明与限制 |
+| 驱动 | 宿主机工具链 | 来源（Provenance） | 验证级别 | 说明与限制 |
 | --- | --- | --- | --- | --- |
-| `local` | 内置纯 Lin（`WorldStore`） | `local-host` | 完整支持（原生 + `wasm32-wasi`） | 始终可用，无需外部工具 |
-| `android` | `adb`、`emulator` | `linux-emulated` / `physical-device` | 直接 `argv` 调用（无 shell 拼接） | 需本机 `PATH` 具备 Android SDK 与运行中模拟器/设备 |
-| `mac-native` | `xcrun simctl`、`xcodebuild` | `apple-hardware` | 直接 `argv` 调用（无 shell 拼接） | **仅限 genuine Apple 硬件上的 macOS**（见下方许可声明） |
-| `harmony` | `hdc` | `harmony-device` | 直接 `argv` 调用（无 shell 拼接） | 需本机 `PATH` 具备 HarmonyOS SDK `hdc` |
-| `qemu-vm` | `qemu-system-x86_64` / `aarch64` | `linux-kvm` / `linux-emulated` | QMP JSON + `icount` RR 账本 | 确定性指令计数回放需 TCG `icount` 与单 vCPU |
+| `local` | 内置纯 Lin（`WorldStore`） | `local-host` | **实机已验证**（原生 + `wasm32-wasi`） | 始终可用，无需外部工具 |
+| `linux-x86sim` | `x86sim`、`reims-vgpu`、`xtool` | `linux-emulated` | **离线/模拟已验证**（argv、PNG、`TurboPool`、Mach-O） | Linux x86_64 无需 Mac 即可执行 `dev-run`/`build`/`test`/`verify`/`boot`；运行时由用户自备；**不可**签名/发布 |
+| `linux-kvm-vm` | `qemu-system-x86_64` + KVM + QMP + SSH | `linux-kvm` | **离线/模拟已验证**（QCOW2、QMP、`ssh.MuxPool`） | Linux KVM VM 编排 `dev-run`/`build`/`test`/`verify`/`boot`；签名/归档/发布仍强制要求真实 Apple 硬件 |
+| `android` | `adb`、`emulator` | `linux-emulated` / `physical-device` | **离线/模拟已验证**（直传 `argv` 与输出解析） | 实机捕获/恢复需本机 `PATH` 具备 Android SDK 与运行中模拟器/设备 |
+| `mac-native` | `xcrun simctl`、`xcodebuild` | `apple-hardware` | **离线/模拟已验证**（实机需 macOS 硬件） | **仅限真实 Apple 硬件**；强制承载 `sign`、`archive`、`release`、`kmp-link`、`xcode-asset` |
+| `harmony` | `hdc` | `harmony-device` | **离线/模拟已验证**（直传 `argv` 与输出解析） | 实机执行需本机 `PATH` 具备 HarmonyOS SDK `hdc` |
+| `qemu-vm` | `qemu-system-x86_64` / `aarch64` | `linux-kvm` / `linux-emulated` | **离线/模拟已验证**（QMP JSON + `icount` RR 账本） | 确定性指令计数回放需 TCG `icount` 与单 vCPU |
 
-### Apple 硬件与软件许可提醒
+### Apple 硬件合规、上游致谢与零捆绑资产策略
 
-依据 Apple macOS 与 Xcode 软件许可协议，macOS / iOS 模拟器、构建签名与发布工作流仅可在 Apple 品牌硬件上运行。`oakbox.kernel` 在内核路由层实施**不可变护栏**：`sign`、`archive`、`release`、`kmp-link`、`xcode-asset` 5 个步骤始终强制要求 `Provenance.AppleHardware`，在非 Apple 节点上即使策略覆盖也会以 `RouteDecision.ProvenanceRefused` 拒绝执行。
+依据 Apple macOS 与 Xcode 软件许可协议，`oakbox` **绝不捆绑或自动下载**任何 Apple 软件、SDK 或模拟器运行时。`oakbox.kernel` 在内核路由层实施**不可变护栏**：`sign`、`archive`、`release`、`kmp-link`、`xcode-asset` 5 个步骤始终强制要求 `Provenance.AppleHardware`，在 `linux-x86sim`、`linux-kvm-vm` 或任何非 Apple 节点上即使策略覆盖也会以 `RouteDecision.ProvenanceRefused` 拒绝执行。上游项目致谢（`x86Sim`、`reims-vgpu`、`xtool`、`QEMU`）与许可边界详见 [NOTICE.md](NOTICE.md)。
 
 ## 安全与纯净度保障
 

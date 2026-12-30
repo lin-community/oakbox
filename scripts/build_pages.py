@@ -24,6 +24,9 @@ CANONICAL_SUBPACKAGE_ORDER = [
     "fabric",
     "mesh",
     "mcp_server",
+    "engine",
+    "x86sim",
+    "vm_dev",
 ]
 
 HOME_URL = "https://lin-community.github.io/oakbox/"
@@ -31,6 +34,7 @@ ALLOWED_EXTERNAL_URLS = {
     "https://linlang-dev.github.io/packages/",
     "https://github.com/linlang-dev/lin",
     "https://github.com/lin-community/oakbox",
+    "https://github.com/lin-community/oakbox/blob/main/NOTICE.md",
     "https://lin-community.github.io/oakbox/",
     "https://github.com/lin-community/grove",
     "https://lin-community.github.io/grove/",

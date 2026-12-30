@@ -1,0 +1,443 @@
+//! Warm-pool state machine (`TurboPool`) for instant simulator freeze/thaw/lease
+//! orchestration (`oakbox.x86sim`).
+//!
+//! Integrates:
+//! - `lin-community/sysinfo` (`ProbeCgroupV2`, `CgroupV2Info`) for `cgroup.freeze` eligibility
+//! - `oakbox.kernel` (`FileJournal`, `DeviceRuntimeState`) for fenced lease acquisition/release
+//! - `lin-community/vmm` (`ParseMachoHeader`) for Mach-O architecture & `LC_CODE_SIGNATURE` preflight
+
+import oakbox.drivers
+import oakbox.kernel
+import oakbox.world
+import std.fs
+import std.json
+import std.strings
+import sysinfo
+import vmm
+
+const CGROUP_V2_ROOT_PREFIX: String = "/sys/fs/cgroup/"
+
+/// Lifecycle state of an entry in `TurboPool`.
+pub enum TurboPoolState {
+	Cold
+	Warm
+	Frozen
+	Leased
+	Cooldown
+}
+
+def TurboPoolState {
+	/// Returns the canonical lowercase name of this warm-pool state.
+	pub fun Name(self) -> String {
+		match self {
+			.Cold => "cold"
+			.Warm => "warm"
+			.Frozen => "frozen"
+			.Leased => "leased"
+			.Cooldown => "cooldown"
+		}
+	}
+
+	/// Parses a canonical warm-pool state name.
+	pub fun Parse(s: String) -> ?TurboPoolState {
+		match s.Trim().ToAsciiLower() {
+			"cold" => .Some(.Cold)
+			"warm" => .Some(.Warm)
+			"frozen" => .Some(.Frozen)
+			"leased" => .Some(.Leased)
+			"cooldown" => .Some(.Cooldown)
+			_ => .None
+		}
+	}
+}
+
+def TurboPoolState: Eq, ToString {
+	pub fun Eq(self, other: TurboPoolState) -> Bool {
+		self.Name() == other.Name()
+	}
+
+	pub fun ToString(self) -> String {
+		self.Name()
+	}
+}
+
+/// State record for a single managed simulator container in `TurboPool`.
+pub struct TurboPoolEntry {
+	pub deviceId: String
+	pub kind: SimDeviceKind
+	pub state: TurboPoolState
+	pub holder: String
+	pub leaseRevision: I64
+	pub leaseGeneration: I64
+	pub cgroupDir: String
+	pub machoVerified: Bool
+	pub machoArch: String
+	pub machoSigned: Bool
+	pub updatedAtMs: I64
+	pub cooldownUntilMs: I64
+}
+
+/// Validated write instruction targeting a Linux cgroup v2 `cgroup.freeze` control file.
+pub struct CgroupFreezeWritePlan {
+	pub controlFile: String
+	pub value: String
+	pub freeze: Bool
+}
+
+/// Result of preflighting a simulator Mach-O binary via `vmm.ParseMachoHeader`.
+pub struct MachoPreflightResult {
+	pub ok: Bool
+	pub isFat: Bool
+	pub arch: String
+	pub hasCodeSignature: Bool
+	pub sliceCount: I64
+	pub summary: String
+}
+
+/// Validates `cgroupDir` strictly under `/sys/fs/cgroup/<subtree>` (rejecting `..`,
+/// symlinks syntax, root cgroup writes, control bytes, and non-cgroup paths) and
+/// constructs a `cgroup.freeze` write plan (`"1"` to freeze, `"0"` to thaw).
+pub fun BuildCgroupFreezeWrite(cgroupDir: String, freeze: Bool) -> CgroupFreezeWritePlan ! world.OakError {
+	let raw = cgroupDir.Trim()
+	if raw.Len() <= CGROUP_V2_ROOT_PREFIX.Len() || !raw.StartsWith(CGROUP_V2_ROOT_PREFIX) {
+		return .Err(world.OakError.New(.InvalidPath, "turbo cgroup: path must be a dedicated subtree under /sys/fs/cgroup/"))
+	}
+	let clean = TrimEndSlash(raw)
+	if clean == "/sys/fs/cgroup" || !clean.StartsWith(CGROUP_V2_ROOT_PREFIX) {
+		return .Err(world.OakError.New(.InvalidPath, "turbo cgroup: refusing to freeze root /sys/fs/cgroup"))
+	}
+	let rel = clean.Slice(CGROUP_V2_ROOT_PREFIX.Len(), clean.Len())
+	_ = try world.ValidateRelPath(rel, 512)
+	var i: I64 = 0
+	for i < rel.Len() {
+		let b = rel.ByteAt(i)
+		let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') ||
+			b == b'/' || b == b'-' || b == b'_' || b == b'.'
+		if !ok {
+			return .Err(world.OakError.New(.InvalidPath, "turbo cgroup: disallowed character in cgroup subtree"))
+		}
+		i += 1
+	}
+	.Ok(CgroupFreezeWritePlan{
+		controlFile: clean + "/cgroup.freeze"
+		value: if freeze { "1" } else { "0" }
+		freeze: freeze
+	})
+}
+
+/// Inspects simulator Mach-O binary headers using `vmm.ParseMachoHeader` before launch.
+/// Rejects malformed headers, non-64-bit binaries, and (when `requireCodeSig` is true) unsigned images.
+pub fun PreflightSimulatorBinary(
+	binaryBytes: Slice[U8],
+	requireCodeSig: Bool,
+) -> MachoPreflightResult ! world.OakError {
+	let info = match vmm.ParseMachoHeader(binaryBytes) {
+		.Ok(m) => m
+		.Err(e) => return .Err(world.OakError.New(.VerifyFailed, "turbo macho preflight failed: " + e.ToString()))
+	}
+	if !info.is64Bit {
+		return .Err(world.OakError.New(.VerifyFailed, "turbo macho preflight: simulator binary must be 64-bit Mach-O"))
+	}
+	if requireCodeSig && !info.hasCodeSignature {
+		return .Err(world.OakError.New(.VerifyFailed, "turbo macho preflight: missing required LC_CODE_SIGNATURE"))
+	}
+	let archName = info.arch.ToString()
+	let sigLabel = if info.hasCodeSignature {
+		"signed"
+	} else {
+		"unsigned"
+	}
+	.Ok(MachoPreflightResult{
+		ok: true
+		isFat: info.isFat
+		arch: archName
+		hasCodeSignature: info.hasCodeSignature
+		sliceCount: info.slices.Len()
+		summary: "Mach-O 64-bit " + archName + " (" + sigLabel + ", slices=" + info.slices.Len().ToString() + ")"
+	})
+}
+
+/// Managed warm-pool controller coordinating cgroup v2 freeze/thaw, Mach-O preflight,
+/// and `oakbox.kernel.FileJournal` device leases.
+pub struct TurboPool {
+	pub leaseDir: String
+	pub maxWarm: I64
+	pub cgroup: sysinfo.CgroupV2Info
+	entries: Map[String, TurboPoolEntry]
+}
+
+def TurboPool {
+	/// Creates a `TurboPool` backed by `leaseDir` with explicit `sysinfo.CgroupV2Info`.
+	pub fun New(leaseDir: String, maxWarm: I64, cgroup: sysinfo.CgroupV2Info) -> TurboPool ! world.OakError {
+		let dir = TrimEndSlash(leaseDir.Trim())
+		try ValidateSafePathArg(dir, "leaseDir")
+		if maxWarm <= 0 {
+			return .Err(world.OakError.New(.InvalidInput, "turbo pool: maxWarm must be > 0"))
+		}
+		match fs.EnsureDir(dir) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(world.OakError.New(.IoError, "turbo pool: create leaseDir failed: " + e.ToString()))
+		}
+		.Ok(TurboPool{
+			leaseDir: dir
+			maxWarm: maxWarm
+			cgroup: cgroup
+			entries: [:]
+		})
+	}
+
+	/// Creates a `TurboPool` by probing the live host via `sysinfo.ProbeCgroupV2()`.
+	pub fun NewLive(leaseDir: String, maxWarm: I64) -> TurboPool ! world.OakError {
+		let cg = sysinfo.ProbeCgroupV2()
+		TurboPool.New(leaseDir, maxWarm, cg)
+	}
+
+	/// Returns `true` when the host has cgroup v2 mounted with `cgroup.freeze` support.
+	pub fun CanFreeze(self) -> Bool {
+		self.cgroup.mounted && self.cgroup.hasFreeze
+	}
+
+	/// Registers a simulator device into `Cold` state after Mach-O preflight and cgroup path validation.
+	pub fun Register(
+		var self,
+		deviceId: String,
+		kind: SimDeviceKind,
+		cgroupDir: String,
+		binaryBytes: Slice[U8],
+		requireCodeSig: Bool,
+		nowMs: I64,
+	) -> TurboPoolEntry ! world.OakError {
+		try drivers.ValidateSafeToken(deviceId, "deviceId")
+		if self.entries.Get(deviceId) != .None {
+			return .Err(world.OakError.New(.AlreadyExists, "turbo pool: device already registered: " + deviceId))
+		}
+		let cleanCg = cgroupDir.Trim()
+		if cleanCg.Len() > 0 {
+			_ = try BuildCgroupFreezeWrite(cleanCg, true)
+		}
+		let preflight = try PreflightSimulatorBinary(binaryBytes, requireCodeSig)
+		let entry = TurboPoolEntry{
+			deviceId: deviceId
+			kind: kind
+			state: .Cold
+			holder: ""
+			leaseRevision: 0
+			leaseGeneration: 0
+			cgroupDir: cleanCg
+			machoVerified: preflight.ok
+			machoArch: preflight.arch
+			machoSigned: preflight.hasCodeSignature
+			updatedAtMs: nowMs
+			cooldownUntilMs: 0
+		}
+		self.entries.Set(deviceId, entry)
+		.Ok(entry)
+	}
+
+	/// Transitions a `Cold` or elapsed `Cooldown` device into `Warm` state (enforcing `maxWarm`).
+	pub fun WarmUp(var self, deviceId: String, nowMs: I64) -> TurboPoolEntry ! world.OakError {
+		var entry = try self.MustGet(deviceId)
+		if entry.state == .Cooldown {
+			if nowMs < entry.cooldownUntilMs {
+				return .Err(world.OakError.New(.InvalidInput, "turbo pool: device still in cooldown"))
+			}
+		} else if entry.state != .Cold {
+			return .Err(world.OakError.New(.InvalidInput, "turbo pool: WarmUp requires Cold or Cooldown state"))
+		}
+		if self.CountWarmOrFrozen() >= self.maxWarm {
+			return .Err(world.OakError.New(.LimitExceeded, "turbo pool: maxWarm capacity reached"))
+		}
+		entry.state = .Warm
+		entry.cooldownUntilMs = 0
+		entry.updatedAtMs = nowMs
+		self.entries.Set(deviceId, entry)
+		.Ok(entry)
+	}
+
+	/// Transitions a `Warm` device into `Frozen` state and returns its validated `cgroup.freeze` write plan.
+	pub fun Freeze(var self, deviceId: String, nowMs: I64) -> CgroupFreezeWritePlan ! world.OakError {
+		if !self.CanFreeze() {
+			return .Err(world.OakError.New(.Unsupported, "turbo pool: host cgroup v2 freeze is unavailable"))
+		}
+		var entry = try self.MustGet(deviceId)
+		if entry.state != .Warm {
+			return .Err(world.OakError.New(.InvalidInput, "turbo pool: Freeze requires Warm state"))
+		}
+		let plan = try BuildCgroupFreezeWrite(entry.cgroupDir, true)
+		entry.state = .Frozen
+		entry.updatedAtMs = nowMs
+		self.entries.Set(deviceId, entry)
+		.Ok(plan)
+	}
+
+	/// Transitions a `Frozen` device back into `Warm` state and returns its validated thaw write plan.
+	pub fun Thaw(var self, deviceId: String, nowMs: I64) -> CgroupFreezeWritePlan ! world.OakError {
+		var entry = try self.MustGet(deviceId)
+		if entry.state != .Frozen {
+			return .Err(world.OakError.New(.InvalidInput, "turbo pool: Thaw requires Frozen state"))
+		}
+		let plan = try BuildCgroupFreezeWrite(entry.cgroupDir, false)
+		entry.state = .Warm
+		entry.updatedAtMs = nowMs
+		self.entries.Set(deviceId, entry)
+		.Ok(plan)
+	}
+
+	/// Acquires a fenced `oakbox.kernel.FileJournal` lease on a `Warm` or `Frozen` device.
+	/// Frozen devices are automatically thawed prior to lease acquisition.
+	pub fun Acquire(
+		var self,
+		deviceId: String,
+		holder: String,
+		nowMs: I64,
+		ttlMs: I64,
+	) -> TurboPoolEntry ! world.OakError {
+		var entry = try self.MustGet(deviceId)
+		if entry.state == .Frozen {
+			_ = try BuildCgroupFreezeWrite(entry.cgroupDir, false)
+			entry.state = .Warm
+		}
+		if entry.state != .Warm {
+			return .Err(world.OakError.New(
+				.InvalidInput,
+				"turbo pool: Acquire requires Warm or Frozen state (got " + entry.state.Name() + ")",
+			))
+		}
+		var journal = try self.OpenJournal(deviceId)
+		_ = match journal.Reconcile(nowMs) {
+			.Ok(r) => r
+			.Err(e) => return .Err(world.OakError.FromKernel(e))
+		}
+		let runtime = kernel.DeviceRuntimeState{ running: true; frozen: false; allEffectsCleared: false }
+		let rec = match journal.Acquire(holder, runtime, nowMs, ttlMs) {
+			.Ok(r) => r
+			.Err(e) => return .Err(world.OakError.FromKernel(e))
+		}
+		entry.state = .Leased
+		entry.holder = rec.holder
+		entry.leaseRevision = rec.revision
+		entry.leaseGeneration = rec.generation
+		entry.updatedAtMs = nowMs
+		self.entries.Set(deviceId, entry)
+		.Ok(entry)
+	}
+
+	/// Releases an active `Leased` device through `oakbox.kernel.FileJournal`, entering
+	/// `Cooldown` (if `cooldownMs > 0`) or returning to `Warm`.
+	pub fun Release(
+		var self,
+		deviceId: String,
+		holder: String,
+		nowMs: I64,
+		cooldownMs: I64,
+	) -> TurboPoolEntry ! world.OakError {
+		var entry = try self.MustGet(deviceId)
+		if entry.state != .Leased {
+			return .Err(world.OakError.New(.InvalidInput, "turbo pool: Release requires Leased state"))
+		}
+		var journal = try self.OpenJournal(deviceId)
+		let relRec = match journal.Release(holder, entry.leaseRevision, entry.leaseGeneration, nowMs) {
+			.Ok(r) => r
+			.Err(e) => return .Err(world.OakError.FromKernel(e))
+		}
+		entry.holder = ""
+		entry.leaseRevision = relRec.revision
+		entry.leaseGeneration = relRec.generation
+		entry.updatedAtMs = nowMs
+		if cooldownMs > 0 {
+			let cdRec = match journal.ReserveCooldown(relRec.revision, relRec.generation, nowMs, cooldownMs) {
+				.Ok(r) => r
+				.Err(e) => return .Err(world.OakError.FromKernel(e))
+			}
+			entry.state = .Cooldown
+			entry.leaseRevision = cdRec.revision
+			entry.cooldownUntilMs = cdRec.cooldownUntilMs
+		} else {
+			entry.state = .Warm
+			entry.cooldownUntilMs = 0
+		}
+		self.entries.Set(deviceId, entry)
+		.Ok(entry)
+	}
+
+	/// Removes an unleased device from `TurboPool`. Fails closed if the device is currently `Leased`.
+	pub fun Evict(var self, deviceId: String) -> Unit ! world.OakError {
+		let entry = try self.MustGet(deviceId)
+		if entry.state == .Leased {
+			return .Err(world.OakError.New(.InvalidInput, "turbo pool: cannot evict actively leased device"))
+		}
+		_ = self.entries.Delete(deviceId)
+		.Ok(.())
+	}
+
+	/// Looks up a registered device entry by `deviceId`.
+	pub fun Get(self, deviceId: String) -> ?TurboPoolEntry {
+		self.entries.Get(deviceId)
+	}
+
+	/// Returns the number of registered devices in the pool.
+	pub fun Count(self) -> I64 {
+		self.entries.Len()
+	}
+
+	/// Renders the pool status and cgroup v2 capability metadata as canonical RFC 8259 JSON.
+	pub fun RenderStatusJson(self) -> String {
+		var keys: List[String] = []
+		for k, _ in self.entries {
+			keys.Push(k)
+		}
+		world.SortStrings(var keys)
+
+		let items: List[json.Value] = List[json.Value].WithCapacity(keys.Len())
+		for k in keys {
+			if let .Some(e) = self.entries.Get(k) {
+				let eo: Map[String, json.Value] = [:]
+				eo.Set("device_id", json.Value.Str(e.deviceId))
+				eo.Set("kind", json.Value.Str(e.kind.Name()))
+				eo.Set("state", json.Value.Str(e.state.Name()))
+				eo.Set("holder", json.Value.Str(e.holder))
+				eo.Set("lease_revision", json.Value.Int(e.leaseRevision))
+				eo.Set("lease_generation", json.Value.Int(e.leaseGeneration))
+				eo.Set("cgroup_dir", json.Value.Str(e.cgroupDir))
+				eo.Set("macho_verified", json.Value.Bool(e.machoVerified))
+				eo.Set("macho_arch", json.Value.Str(e.machoArch))
+				eo.Set("macho_signed", json.Value.Bool(e.machoSigned))
+				items.Push(json.Value.Obj(eo))
+			}
+		}
+
+		let root: Map[String, json.Value] = [:]
+		root.Set("max_warm", json.Value.Int(self.maxWarm))
+		root.Set("cgroup_v2_mounted", json.Value.Bool(self.cgroup.mounted))
+		root.Set("cgroup_v2_freeze", json.Value.Bool(self.cgroup.hasFreeze))
+		root.Set("can_freeze", json.Value.Bool(self.CanFreeze()))
+		root.Set("entries", json.Value.Arr(items))
+		kernel.CanonicalJsonString(json.Value.Obj(root))
+	}
+
+	fun MustGet(self, deviceId: String) -> TurboPoolEntry ! world.OakError {
+		match self.entries.Get(deviceId) {
+			.Some(e) => .Ok(e)
+			.None => .Err(world.OakError.New(.NotFound, "turbo pool: unknown deviceId: " + deviceId))
+		}
+	}
+
+	fun CountWarmOrFrozen(self) -> I64 {
+		var count: I64 = 0
+		for _, e in self.entries {
+			if e.state == .Warm || e.state == .Frozen {
+				count += 1
+			}
+		}
+		count
+	}
+
+	fun OpenJournal(self, deviceId: String) -> kernel.FileJournal ! world.OakError {
+		let safeFile = deviceId.Replace(":", "_").Replace("/", "_") + ".lease.jsonl"
+		let path = self.leaseDir + "/" + safeFile
+		match kernel.FileJournal.Open(path, deviceId) {
+			.Ok(j) => .Ok(j)
+			.Err(e) => .Err(world.OakError.FromKernel(e))
+		}
+	}
+}

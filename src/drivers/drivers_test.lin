@@ -71,6 +71,45 @@ fun TestDriverProbeAndRoutingGuardrails(t: ^testing.Test) {
 		_ => t.Fail("expected AppleHardware selection for release")
 	}
 	t.Equal(releaseDecision.selectedDriver ?? .Local, DriverKind.MacNative)
+
+	// v0.2.0: linux-x86sim and linux-kvm-vm route dev/build/test/verify/sweep/boot without Mac,
+	// while mandatory Apple-hardware steps remain ProvenanceRefused.
+	let linuxSimNodes = [
+		kernel.NodeDescriptor{
+			id: "x86sim-0"
+			provenance: .LinuxEmulated
+			available: true
+			priority: 40
+			labels: ["driver": "linux-x86sim"]
+		},
+	]
+	for step in [kernel.StepKind.DevRun, .Build, .Test, .Verify, .Sweep, .Boot] {
+		let dec = DriverRoute(policy, step, linuxSimNodes)
+		t.Equal(dec.selectedDriver ?? .Local, DriverKind.LinuxX86Sim)
+	}
+	for appleStep in [kernel.StepKind.Sign, .Archive, .Release, .KmpLink, .XcodeAsset] {
+		match DriverRoute(policy, appleStep, linuxSimNodes).decision {
+			.ProvenanceRefused(_) => {}
+			_ => t.Fail("linux-x86sim must refuse mandatory Apple step: " + appleStep.Name())
+		}
+	}
+
+	let kvmNodes = [
+		kernel.NodeDescriptor{
+			id: "kvm-0"
+			provenance: .LinuxKvm
+			available: true
+			priority: 60
+			labels: ["driver": "linux-kvm-vm"]
+		},
+	]
+	t.Equal(DriverRoute(policy, .DevRun, kvmNodes).selectedDriver ?? .Local, DriverKind.LinuxKvmVm)
+	match DriverRoute(policy, .Sign, kvmNodes).decision {
+		.ProvenanceRefused(_) => {}
+		_ => t.Fail("linux-kvm-vm must refuse sign without AppleHardware")
+	}
+	t.Equal(DriverKind.Parse("linux-x86sim") ?? .Local, DriverKind.LinuxX86Sim)
+	t.Equal(DriverKind.Parse("linux-kvm-vm") ?? .Local, DriverKind.LinuxKvmVm)
 }
 
 @Test

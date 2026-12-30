@@ -96,7 +96,8 @@ fun TestMcpServerListsExact19ToolsAndRedactsOutputs(t: ^testing.Test) {
 	t.Equal(disc.GetBool("isError") ?? true, false)
 	let sc = json.Value.Obj(disc.GetObj("structuredContent") ?? [:])
 	t.Equal(sc.GetInt("tool_count") ?? 0, 19)
-	t.Equal(sc.GetStr("version") ?? "", world.VERSION)
+	t.Equal(sc.GetStr("version") ?? "", "0.2.0")
+	t.Equal(sc.GetInt("subpackage_count") ?? 0, 10)
 	t.Equal(sc.GetBool("pure_lin") ?? false, true)
 
 	// Redactor scrubs sensitive fields automatically.
@@ -183,16 +184,32 @@ fun TestMcpWorldClockDiffVerifyAndDriverLifecycle(t: ^testing.Test) {
 		McpJsonStr(worldA) + #","spec_sha256":"# + McpJsonStr(pinned.sha256) + "}"
 	t.Equal(CallTool(t, handle.server, 17, "oakbox_verify", verArgs).GetBool("isError") ?? true, false)
 
-	// driver_devices, driver_route (mandatory Apple guardrail), capture, teardown, reconcile, restore.
-	t.Equal(CallTool(t, handle.server, 18, "driver_devices", "{}").GetBool("isError") ?? true, false)
+	// driver_devices, driver_route (linux-x86sim, linux-kvm-vm, & mandatory Apple guardrail), capture, teardown, reconcile, restore.
+	let devRes = CallTool(t, handle.server, 18, "driver_devices", "{}")
+	t.Equal(devRes.GetBool("isError") ?? true, false)
+	let devSc = json.Value.Obj(devRes.GetObj("structuredContent") ?? [:])
+	t.Assert(
+		devSc.GetInt("count") ?? 0 >= 10,
+		"expected >= 10 probed driver tools including linux-x86sim and linux-kvm-vm",
+	)
 	let routeSign = CallTool(
 		t,
 		handle.server,
 		19,
 		"driver_route",
-		#"{"step":"sign","nodes":[{"id":"linux-1","provenance":"linux-kvm","available":true}]}"#,
+		#"{"step":"sign","nodes":[{"id":"linux-1","provenance":"linux-kvm","driver":"linux-kvm-vm","available":true}]}"#,
 	)
 	t.Equal(json.Value.Obj(routeSign.GetObj("structuredContent") ?? [:]).GetStr("status") ?? "", "provenance-refused")
+	let routeSim = CallTool(
+		t,
+		handle.server,
+		190,
+		"driver_route",
+		#"{"step":"dev-run","nodes":[{"id":"x86sim-1","provenance":"linux-emulated","driver":"linux-x86sim","available":true}]}"#,
+	)
+	let routeSimSc = json.Value.Obj(routeSim.GetObj("structuredContent") ?? [:])
+	t.Equal(routeSimSc.GetStr("status") ?? "", "selected")
+	t.Equal(routeSimSc.GetStr("selected_driver") ?? "", "linux-x86sim")
 
 	let capRes = CallTool(
 		t,

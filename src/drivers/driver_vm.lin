@@ -211,7 +211,7 @@ pub fun VmCapture(driver: SandboxDriver, _sourceDir: String, epochMs: I64) -> Dr
 	}
 	let snapId = "qmp-" + epochMs.ToString()
 	.Ok(DriverSnapshotRef{
-		driver: .QemuVm
+		driver: driver.kind
 		deviceId: driver.deviceId
 		snapshotId: snapId
 		worldDigest: ""
@@ -228,6 +228,105 @@ pub fun VmRestore(driver: SandboxDriver, snap: DriverSnapshotRef, _targetDir: St
 	}
 	if snap.snapshotId.Trim().Len() == 0 {
 		return .Err(world.OakError.New(.InvalidInput, "VM snapshotId cannot be empty"))
+	}
+	.Ok(.())
+}
+
+/// Creates a `linux-x86sim` driver handle for Linux x86_64 simulator orchestration without a Mac.
+/// Note: mandatory Apple-hardware steps (`sign`, `archive`, `release`, `kmp-link`, `xcode-asset`)
+/// remain blocked by `oakbox.kernel.RouteStep`.
+pub fun NewLinuxX86SimDriver(deviceId: String, target: String, workspaceDir: String) -> SandboxDriver {
+	let avail = HostOsName() == "linux" && ProbeBinaryOnPath("x86sim") != .None
+	SandboxDriver{
+		kind: .LinuxX86Sim
+		deviceId: deviceId
+		provenance: .LinuxEmulated
+		available: avail
+		capabilities: DriverCapabilities{
+			supportsSnapshot: true
+			supportsRestore: true
+			supportsFork: false
+			supportsMotion: false
+			supportsQmp: false
+			supportsOfflineRestore: true
+		}
+		licensingNotice: "Apache-2.0 (x86Sim); user-supplied simulator runtime subject to Apple SLA"
+		limitsNotice: "Linux x86_64 dev/test/verify/boot only; sign/archive/release require genuine Apple hardware."
+		workspaceDir: workspaceDir
+		store: .None
+		activeTarget: target
+	}
+}
+
+/// Creates a `linux-kvm-vm` driver wrapping `QemuVmDriver` for KVM-backed VM orchestration on Linux.
+pub fun NewLinuxKvmVmDriver(deviceId: String, workspaceDir: String, cfg: VmLaunchConfig, seed: U64) -> QemuVmDriver {
+	let os = HostOsName()
+	let bin = match QemuBinaryForArch(cfg.arch) {
+		.Ok(b) => b
+		.Err(_) => "qemu-system-x86_64"
+	}
+	let prov = if os == "linux" {
+		kernel.Provenance.LinuxKvm
+	} else {
+		kernel.Provenance.LinuxEmulated
+	}
+	let d = SandboxDriver{
+		kind: .LinuxKvmVm
+		deviceId: deviceId
+		provenance: prov
+		available: os == "linux" && ProbeBinaryOnPath(bin) != .None
+		capabilities: DriverCapabilities{
+			supportsSnapshot: true
+			supportsRestore: true
+			supportsFork: false
+			supportsMotion: false
+			supportsQmp: true
+			supportsOfflineRestore: true
+		}
+		licensingNotice: "GPL-2.0-or-later (QEMU); guest OS subject to respective EULA"
+		limitsNotice: "Linux KVM VM for dev/test/verify/boot; genuine Apple hardware required for sign/archive/release."
+		workspaceDir: workspaceDir
+		store: .None
+		activeTarget: "127.0.0.1:" + cfg.qmpPort.ToString()
+	}
+	QemuVmDriver{
+		driver: d
+		config: cfg
+		ledger: world.IcountLedger.New(deviceId, seed)
+	}
+}
+
+/// Captures a `linux-x86sim` container snapshot reference (fails closed when `x86sim` is unavailable).
+pub fun LinuxX86SimCapture(
+	driver: SandboxDriver,
+	_sourceDir: String,
+	epochMs: I64,
+) -> DriverSnapshotRef ! world.OakError {
+	if !driver.available {
+		return .Err(world.OakError.New(.Unsupported, "x86sim binary unavailable on host"))
+	}
+	.Ok(DriverSnapshotRef{
+		driver: .LinuxX86Sim
+		deviceId: driver.deviceId
+		snapshotId: "x86sim-" + epochMs.ToString()
+		worldDigest: ""
+		epochMs: epochMs
+		bytes: 0
+		metadata: ["target": driver.activeTarget]
+	})
+}
+
+/// Restores a `linux-x86sim` container snapshot reference.
+pub fun LinuxX86SimRestore(
+	driver: SandboxDriver,
+	snap: DriverSnapshotRef,
+	_targetDir: String,
+) -> Unit ! world.OakError {
+	if !driver.available {
+		return .Err(world.OakError.New(.Unsupported, "x86sim binary unavailable on host"))
+	}
+	if snap.snapshotId.Trim().Len() == 0 {
+		return .Err(world.OakError.New(.InvalidInput, "x86sim snapshotId cannot be empty"))
 	}
 	.Ok(.())
 }

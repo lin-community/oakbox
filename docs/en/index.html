@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Oakbox __OAKBOX_VERSION__ · Pure-Lin Deterministic Verification Sandbox for Lin Programming Language</title>
-  <meta name="description" content="Oakbox __OAKBOX_VERSION__ for the Lin Programming Language (Lin Lang): 100% pure-Lin (0 C FFI) deterministic verification sandbox with 7 acyclic subpackages, 19 MCP tools over stdio JSON-RPC, BLAKE3+SHA-256 world snapshots, SQLite3+WAL and bplist00 structural diff, HTTP/TCP fault proxy, delta-debug shrinking, and bisect.">
+  <meta name="description" content="Oakbox __OAKBOX_VERSION__ for the Lin Programming Language (Lin Lang): 100% pure-Lin (0 C FFI) deterministic verification sandbox &amp; Linux-without-Mac iOS/macOS orchestrator with 10 acyclic subpackages, 19 MCP tools, sysinfo/ssh/vmm@0.2.0, SQLite3+WAL and bplist00 diff, fault proxy, shrink, and bisect.">
   <link rel="canonical" href="https://lin-community.github.io/oakbox/en/">
   <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/oakbox/">
   <link rel="alternate" hreflang="en" href="https://lin-community.github.io/oakbox/en/">
@@ -13,7 +13,7 @@
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Oakbox · Lin Programming Language">
   <meta property="og:title" content="Oakbox __OAKBOX_VERSION__ · Pure-Lin Deterministic Verification Sandbox for Lin Lang">
-  <meta property="og:description" content="100% pure-Lin deterministic verification sandbox: 19 MCP tools, 7 subpackages, zero C FFI SQLite3+WAL &amp; bplist00 diff, HTTP/TCP fault proxy, shrink, bisect, and honest multi-driver routing.">
+  <meta property="og:description" content="100% pure-Lin deterministic verification sandbox &amp; Linux-without-Mac iOS/macOS orchestrator: 19 MCP tools, 10 subpackages, linux-x86sim/linux-kvm-vm, zero C FFI SQLite3+WAL &amp; bplist00 diff, fault proxy, shrink, and bisect.">
   <meta property="og:url" content="https://lin-community.github.io/oakbox/en/">
   <meta property="og:image" content="https://lin-community.github.io/oakbox/assets/og-card.png">
   <meta property="og:image:width" content="1200">
@@ -154,11 +154,11 @@
             </button>
           </div>
           <p class="hero-meta-strip">
+            <span>10 pure-Lin subpackages</span>
+            <span class="meta-sep" aria-hidden="true">&middot;</span>
             <span>19 MCP tools</span>
             <span class="meta-sep" aria-hidden="true">&middot;</span>
             <span>0 C FFI</span>
-            <span class="meta-sep" aria-hidden="true">&middot;</span>
-            <span>Single static binary</span>
           </p>
         </div>
 
@@ -260,14 +260,14 @@
           </article>
           <article class="cap-card">
             <div class="icon-badge emerald"><svg class="icon" aria-hidden="true"><use href="#i-cpu"></use></svg></div>
-            <h3>AI Agents &amp; Multi-Target Routing</h3>
-            <p>19 stdio MCP tools across local, Android, macOS, HarmonyOS (hdc), and QEMU drivers, orchestrated via <code>oakbox.toml</code> and outbound Mesh sync.</p>
-            <div class="cap-tags">MCP · Drivers · oakbox.toml · Mesh</div>
+            <h3>AI Agents &amp; Linux-without-Mac</h3>
+            <p>19 stdio MCP tools paired with <code>linux-x86sim</code>, <code>linux-kvm-vm</code>, <code>xtool</code>, <code>turbo</code>, and <code>host tune</code> (on <code>sysinfo/ssh/vmm@0.2.0</code>), plus Android, macOS, and HarmonyOS (<code>hdc</code>).</p>
+            <div class="cap-tags">MCP · x86sim · KVM VM · TurboPool</div>
           </article>
         </div>
 
         <details class="arch-details">
-          <summary>View 7-subpackage acyclic architecture DAG</summary>
+          <summary>View 10-subpackage acyclic architecture DAG</summary>
           <div class="arch-details-body">
             <div class="dag-grid">
               <article class="dag-card">
@@ -299,8 +299,32 @@
                   <span class="dag-pkg">oakbox.drivers</span>
                   <span class="layer-badge teal">L2 · Drivers</span>
                 </div>
-                <p>Unified <code>SandboxDriver</code> contract and direct-argv builders for <code>local</code>, <code>android</code>, <code>mac-native</code>, <code>harmony</code>, and <code>qemu-vm</code>.</p>
+                <p>Unified <code>SandboxDriver</code> contract and direct-argv builders for <code>local</code>, <code>linux-x86sim</code>, <code>linux-kvm-vm</code>, <code>android</code>, <code>mac-native</code>, <code>harmony</code>, and <code>qemu-vm</code>.</p>
                 <div class="dag-deps">depends on: kernel, world</div>
+              </article>
+              <article class="dag-card">
+                <div class="dag-head">
+                  <span class="dag-pkg">oakbox.engine</span>
+                  <span class="layer-badge teal">L3 · Engine &amp; Host</span>
+                </div>
+                <p>Engine baselines, SHA-256 atomic dir swaps, library inspection, and <code>sysinfo/vmm@0.2.0</code> host virtualization audits &amp; zero-root shader cache.</p>
+                <div class="dag-deps">depends on: kernel, world, drivers, sysinfo, vmm</div>
+              </article>
+              <article class="dag-card">
+                <div class="dag-head">
+                  <span class="dag-pkg">oakbox.x86sim</span>
+                  <span class="layer-badge emerald">L3 · Sim Pool</span>
+                </div>
+                <p>Plain-word device presets, dry-run setup plans, PNG non-blank verification, and <code>TurboPool</code> cgroup v2 freeze/thaw + Mach-O preflight.</p>
+                <div class="dag-deps">depends on: kernel, world, drivers, image, sysinfo, vmm</div>
+              </article>
+              <article class="dag-card">
+                <div class="dag-head">
+                  <span class="dag-pkg">oakbox.vm_dev</span>
+                  <span class="layer-badge emerald">L4 · VM &amp; Dev</span>
+                </div>
+                <p><code>vmm</code> QCOW2/QMP control, <code>ssh.MuxPool</code> dispatch, <code>xtool</code> SwiftUI scaffolding, <code>physical-ios</code> guardrails, and acceptance receipts.</p>
+                <div class="dag-deps">depends on: kernel, world, drivers, x86sim, ssh, vmm</div>
               </article>
               <article class="dag-card">
                 <div class="dag-head">
@@ -395,31 +419,43 @@
                 <td><code class="tool-code">local</code></td>
                 <td>Snapshot / Restore / Fork</td>
                 <td>Linux / macOS (built-in)</td>
-                <td>Pure-Lin directory &amp; loopback world isolation; Apache-2.0.</td>
+                <td><strong>Live-verified:</strong> Pure-Lin directory &amp; loopback world isolation; Apache-2.0.</td>
+              </tr>
+              <tr>
+                <td><code class="tool-code">linux-x86sim</code></td>
+                <td>Dev / Build / Test / Screenshot</td>
+                <td>Linux x86_64 (<code>x86sim</code> / <code>xtool</code>)</td>
+                <td><strong>Offline/mock-verified:</strong> Dev/test without a Mac; user-supplied runtime; cannot sign/release.</td>
+              </tr>
+              <tr>
+                <td><code class="tool-code">linux-kvm-vm</code></td>
+                <td>KVM VM / QMP / SSH Mux</td>
+                <td>Linux KVM (QEMU + QMP)</td>
+                <td><strong>Offline/mock-verified:</strong> QCOW2/QMP/SSH orchestration; sign/release still requires genuine Apple hardware.</td>
               </tr>
               <tr>
                 <td><code class="tool-code">android</code></td>
                 <td>Offline Snapshot / Restore</td>
                 <td><code>adb</code> + AVD</td>
-                <td>App data export needs debuggable or root build; Apache-2.0 / Android SDK License.</td>
+                <td><strong>Offline/mock-verified:</strong> Live export needs debuggable/root build &amp; Android SDK.</td>
               </tr>
               <tr>
                 <td><code class="tool-code">mac-native</code></td>
                 <td>Offline Snapshot / Restore</td>
                 <td>macOS (<code>xcrun simctl</code>)</td>
-                <td><span class="cat-warn">Genuine Apple hardware required.</span> Mandatory for sign, archive, and release steps.</td>
+                <td><span class="cat-warn">Genuine Apple hardware required.</span> Mandatory for sign, archive, and release steps (routing offline-tested).</td>
               </tr>
               <tr>
                 <td><code class="tool-code">harmony</code></td>
                 <td>Offline Snapshot / Restore</td>
                 <td><code>hdc</code> (OpenHarmony)</td>
-                <td>Requires target with developer mode enabled; Apache-2.0 (<code>developtools_hdc</code>).</td>
+                <td><strong>Offline/mock-verified:</strong> Live target needs developer mode; Apache-2.0 (<code>developtools_hdc</code>).</td>
               </tr>
               <tr>
                 <td><code class="tool-code">qemu-vm</code></td>
                 <td>Offline Snapshot / QMP RR</td>
                 <td>QEMU + QMP socket</td>
-                <td>Guest execution requires external QEMU; QMP &amp; <code>icount</code> ledger built in pure Lin.</td>
+                <td><strong>Offline/mock-verified:</strong> Guest runs in external QEMU; QMP &amp; <code>icount</code> ledger built in pure Lin.</td>
               </tr>
             </tbody>
           </table>
@@ -427,7 +463,7 @@
         <div class="notice-banner" role="note">
           <svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg>
           <div>
-            <strong>Apple-Hardware Compliance:</strong> Oakbox never bypasses Apple licensing. Steps <code>sign</code>, <code>archive</code>, <code>release</code>, <code>kmp-link</code>, and <code>xcode-asset</code> are enforced inside the kernel routing policy and cannot be overridden.
+            <strong>Apple-Hardware Compliance &amp; Attributions:</strong> Oakbox never bundles or downloads Apple software and never bypasses Apple licensing. Steps <code>sign</code>, <code>archive</code>, <code>release</code>, <code>kmp-link</code>, and <code>xcode-asset</code> are enforced inside the kernel routing policy and cannot be overridden. See <a href="https://github.com/lin-community/oakbox/blob/main/NOTICE.md" target="_blank" rel="noopener noreferrer">NOTICE.md</a>.
           </div>
         </div>
       </div>
@@ -445,7 +481,7 @@
           <article class="resource-card">
             <div class="icon-badge amber"><svg class="icon" aria-hidden="true"><use href="#i-book"></use></svg></div>
             <h3>Offline API Reference</h3>
-            <p>Source-generated HTML docs covering public types and functions across all 7 subpackages via <code>lin doc</code>.</p>
+            <p>Source-generated HTML docs covering public types and functions across all 10 subpackages via <code>lin doc</code>.</p>
             <div class="resource-actions">
               <a class="text-link" href="../api/"><span>Browse API Docs</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></a>
             </div>

@@ -1,0 +1,490 @@
+//! Pure-Lin VM registry, start-plan validation, QMP standby/wake/snapshot commands,
+//! guest overlay planning, and safe `xcrun simctl` dispatch over SSH (`oakbox.vm_dev`).
+//!
+//! Directly consumes `lin-community/vmm` (`BuiltinVmProfiles`, `FindVmProfile`,
+//! `RenderProfilesJson`, `ValidateProfileHost`, `ParseQcow2Header`, `ValidateBackingChain`,
+//! `QmpSession`, `EncodeQmpCommand`, `ParseQmpResponse`) and `lin-community/ssh`
+//! (`ParseSshConfig`, `ResolveHost`, `MuxPool`, `ValidateForwardTarget`, `VerifyTransferSha256`).
+
+import oakbox.drivers
+import oakbox.kernel
+import oakbox.world
+import ssh
+import std.fs
+import std.json
+import std.strings
+import vmm
+
+/// Lifecycle state of a managed VM entry in `VmRegistry`.
+pub enum VmRuntimeState {
+	Stopped
+	Starting
+	Running
+	Standby
+	Error
+}
+
+def VmRuntimeState {
+	/// Returns the canonical lowercase name of this VM runtime state.
+	pub fun Name(self) -> String {
+		match self {
+			.Stopped => "stopped"
+			.Starting => "starting"
+			.Running => "running"
+			.Standby => "standby"
+			.Error => "error"
+		}
+	}
+
+	/// Parses a canonical VM runtime state name.
+	pub fun Parse(s: String) -> ?VmRuntimeState {
+		match s.Trim().ToAsciiLower() {
+			"stopped" => .Some(.Stopped)
+			"starting" => .Some(.Starting)
+			"running" => .Some(.Running)
+			"standby" => .Some(.Standby)
+			"error" => .Some(.Error)
+			_ => .None
+		}
+	}
+}
+
+def VmRuntimeState: Eq, ToString {
+	pub fun Eq(self, other: VmRuntimeState) -> Bool {
+		self.Name() == other.Name()
+	}
+
+	pub fun ToString(self) -> String {
+		self.Name()
+	}
+}
+
+/// Persisted VM definition and connection metadata.
+pub struct VmSpec {
+	pub name: String
+	pub profileName: String
+	pub diskPath: String
+	pub sshAlias: String
+	pub sshHost: String
+	pub sshPort: U16 = 22u16
+	pub sshUser: String
+	pub qmpSocketPath: String
+	pub state: VmRuntimeState = .Stopped
+	pub createdAtMs: I64 = 0
+}
+
+/// Registry of managed VM specs serialized as canonical JSON.
+pub struct VmRegistry {
+	pub schemaVersion: I64 = 1
+	pub vms: List[VmSpec] = []
+}
+
+def VmRegistry {
+	/// Returns an empty `VmRegistry`.
+	pub fun Empty() -> VmRegistry {
+		VmRegistry{ schemaVersion: 1; vms: [] }
+	}
+
+	/// Inserts or replaces a VM entry by exact `spec.name`.
+	pub fun Upsert(var self, spec: VmSpec) -> Unit ! world.OakError {
+		try world.ValidateLabel(spec.name)
+		var i: I64 = 0
+		for i < self.vms.Len() {
+			if self.vms[i].name == spec.name {
+				self.vms[i] = spec
+				return .Ok(.())
+			}
+			i += 1
+		}
+		self.vms.Push(spec)
+		.Ok(.())
+	}
+
+	/// Finds a registered VM by `name`.
+	pub fun Find(self, name: String) -> ?VmSpec {
+		for vm in self.vms {
+			if vm.name == name {
+				return .Some(vm)
+			}
+		}
+		.None
+	}
+
+	/// Removes a VM entry by `name`, returning `true` if removed.
+	pub fun Remove(var self, name: String) -> Bool {
+		let next: List[VmSpec] = []
+		var removed = false
+		for vm in self.vms {
+			if vm.name == name {
+				removed = true
+			} else {
+				next.Push(vm)
+			}
+		}
+		self.vms = next
+		removed
+	}
+
+	/// Serializes this registry as canonical RFC 8259 JSON.
+	pub fun RenderJson(self) -> String {
+		let arr: List[json.Value] = List[json.Value].WithCapacity(self.vms.Len())
+		for vm in self.vms {
+			let vo: Map[String, json.Value] = [:]
+			vo.Set("name", json.Value.Str(vm.name))
+			vo.Set("profile_name", json.Value.Str(vm.profileName))
+			vo.Set("disk_path", json.Value.Str(vm.diskPath))
+			vo.Set("ssh_alias", json.Value.Str(vm.sshAlias))
+			vo.Set("ssh_host", json.Value.Str(vm.sshHost))
+			vo.Set("ssh_port", json.Value.Int(vm.sshPort as I64))
+			vo.Set("ssh_user", json.Value.Str(vm.sshUser))
+			vo.Set("qmp_socket_path", json.Value.Str(vm.qmpSocketPath))
+			vo.Set("state", json.Value.Str(vm.state.Name()))
+			vo.Set("created_at_ms", json.Value.Int(vm.createdAtMs))
+			arr.Push(json.Value.Obj(vo))
+		}
+		let root: Map[String, json.Value] = [:]
+		root.Set("schema_version", json.Value.Int(self.schemaVersion))
+		root.Set("vms", json.Value.Arr(arr))
+		kernel.CanonicalJsonString(json.Value.Obj(root))
+	}
+}
+
+/// Validated start plan produced after checking `vmm` profile host constraints,
+/// QCOW2 backing-chain integrity, and SSH forward target safety.
+pub struct VmStartPlan {
+	pub vmName: String
+	pub profile: vmm.VmProfile
+	pub hostNotes: List[String]
+	pub backingChainDepth: I64
+	pub topHeader: vmm.Qcow2Header
+	pub sshHost: String
+	pub sshPort: U16
+	pub qmpSocketPath: String
+}
+
+/// Metadata entry for a macOS guest driver/agent overlay script.
+pub struct GuestOverlayScript {
+	pub name: String
+	pub targetGuestOs: String
+	pub installPath: String
+	pub description: String
+}
+
+/// Structured plan describing macOS guest driver/helper overlay scripts for a VM profile.
+pub struct GuestOverlayPlan {
+	pub profileName: String
+	pub targetGuestOs: String
+	pub requiresReboot: Bool
+	pub scripts: List[GuestOverlayScript]
+}
+
+/// Multiplexed SSH dispatch handle and safe `xcrun simctl` argv for guest execution.
+pub struct GuestSimctlDispatch {
+	pub hostKey: String
+	pub reusedMuxSlot: Bool
+	pub argv: List[String]
+}
+
+/// Returns the JSON catalog of built-in VM profiles directly from `lin-community/vmm`.
+pub fun ListVmProfilesJson() -> String {
+	_ = vmm.BuiltinVmProfiles()
+	vmm.RenderProfilesJson()
+}
+
+/// Loads a `VmRegistry` JSON file from `path` (returns empty registry if file does not exist).
+pub fun LoadVmRegistry(path: String) -> VmRegistry ! world.OakError {
+	let clean = path.Trim()
+	if clean.Len() == 0 {
+		return .Err(world.OakError.New(.InvalidPath, "vm_ctl: registry path cannot be empty"))
+	}
+	match fs.Lstat(clean) {
+		.Ok(meta) => {
+			if meta.isSymlink {
+				return .Err(world.OakError.New(.SymlinkRejected, "vm_ctl: registry path cannot be a symlink"))
+			}
+		}
+		.Err(_) => return .Ok(VmRegistry.Empty())
+	}
+	let raw = match fs.ReadText(clean) {
+		.Ok(t) => t
+		.Err(e) => return .Err(world.OakError.New(.IoError, "vm_ctl: read registry failed: " + e.ToString()))
+	}
+	let root = match json.Parse(raw) {
+		.Ok(v) => v
+		.Err(e) => return .Err(world.OakError.New(.JsonError, "vm_ctl: invalid registry JSON: " + e.ToString()))
+	}
+	let schemaVer = root.GetInt("schema_version") ?? 1
+	let vms: List[VmSpec] = []
+	if let .Some(arr) = root.GetArr("vms") {
+		for item in arr {
+			let st = VmRuntimeState.Parse(item.GetStr("state") ?? "stopped") ?? .Stopped
+			let portRaw = item.GetInt("ssh_port") ?? 22
+			let port = if portRaw >= 1 && portRaw <= 65535 {
+				portRaw as U16
+			} else {
+				22u16
+			}
+			vms.Push(VmSpec{
+				name: item.GetStr("name") ?? ""
+				profileName: item.GetStr("profile_name") ?? ""
+				diskPath: item.GetStr("disk_path") ?? ""
+				sshAlias: item.GetStr("ssh_alias") ?? ""
+				sshHost: item.GetStr("ssh_host") ?? ""
+				sshPort: port
+				sshUser: item.GetStr("ssh_user") ?? ""
+				qmpSocketPath: item.GetStr("qmp_socket_path") ?? ""
+				state: st
+				createdAtMs: item.GetInt("created_at_ms") ?? 0
+			})
+		}
+	}
+	.Ok(VmRegistry{ schemaVersion: schemaVer; vms: vms })
+}
+
+/// Saves `reg` to `path` as canonical JSON (rejects symlinks).
+pub fun SaveVmRegistry(path: String, reg: VmRegistry) -> Unit ! world.OakError {
+	let clean = path.Trim()
+	if clean.Len() == 0 {
+		return .Err(world.OakError.New(.InvalidPath, "vm_ctl: registry path cannot be empty"))
+	}
+	match fs.Lstat(clean) {
+		.Ok(meta) => {
+			if meta.isSymlink {
+				return .Err(world.OakError.New(.SymlinkRejected, "vm_ctl: registry path cannot be a symlink"))
+			}
+		}
+		.Err(_) => {}
+	}
+	match fs.WriteText(clean, reg.RenderJson() + "\n") {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(world.OakError.New(.IoError, "vm_ctl: write registry failed: " + e.ToString()))
+	}
+}
+
+/// Validates VM profile host constraints (`vmm.ValidateProfileHost`), QCOW2 backing chain
+/// (`vmm.ValidateBackingChain`), and SSH target safety (`ssh.ValidateForwardTarget`) to build `VmStartPlan`.
+pub fun BuildVmStartPlan(
+	spec: VmSpec,
+	hostOs: String,
+	hostArch: String,
+	kvmReady: Bool,
+	freeDiskGiB: U64,
+	readHeaderFn: (String) -> List[U8] ! vmm.VmmError,
+	maxBackingDepth: I64,
+) -> VmStartPlan ! world.OakError {
+	try world.ValidateLabel(spec.name)
+	let profile = match vmm.FindVmProfile(spec.profileName) {
+		.Some(p) => p
+		.None => return .Err(world.OakError.New(.NotFound, "vm_ctl: unknown VM profile: " + spec.profileName))
+	}
+	let notes = match vmm.ValidateProfileHost(profile, hostOs, hostArch, kvmReady, freeDiskGiB) {
+		.Ok(n) => n
+		.Err(e) => return .Err(world.OakError.New(.Unsupported, "vm_ctl: profile validation failed: " + e.ToString()))
+	}
+	let chain = match vmm.ValidateBackingChain(spec.diskPath, readHeaderFn, maxBackingDepth) {
+		.Ok(c) => c
+		.Err(e) => return .Err(world.OakError.New(.VerifyFailed, "vm_ctl: QCOW2 chain invalid: " + e.ToString()))
+	}
+	if chain.Len() == 0 {
+		return .Err(world.OakError.New(.VerifyFailed, "vm_ctl: empty QCOW2 header chain"))
+	}
+	match ssh.ValidateForwardTarget(spec.sshHost, spec.sshPort, false) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(world.OakError.New(.SsrfBlocked, "vm_ctl: SSH endpoint rejected: " + e.ToString()))
+	}
+	.Ok(VmStartPlan{
+		vmName: spec.name
+		profile: profile
+		hostNotes: notes
+		backingChainDepth: chain.Len()
+		topHeader: chain[0]
+		sshHost: spec.sshHost
+		sshPort: spec.sshPort
+		qmpSocketPath: spec.qmpSocketPath
+	})
+}
+
+/// Encodes a QMP standby (`stop`) wire command using `vmm.EncodeQmpCommand`.
+pub fun BuildVmStandbyCmd() -> String ! world.OakError {
+	match vmm.EncodeQmpCommand(.Stop) {
+		.Ok(wire) => .Ok(wire)
+		.Err(e) => .Err(world.OakError.New(.Internal, e.ToString()))
+	}
+}
+
+/// Encodes a QMP wake (`cont`) wire command using `vmm.EncodeQmpCommand`.
+pub fun BuildVmWakeCmd() -> String ! world.OakError {
+	match vmm.EncodeQmpCommand(.Cont) {
+		.Ok(wire) => .Ok(wire)
+		.Err(e) => .Err(world.OakError.New(.Internal, e.ToString()))
+	}
+}
+
+/// Encodes a QMP snapshot (`save`, `load`, or `delete`) wire command via `vmm.EncodeQmpCommand`.
+pub fun BuildVmSnapshotCmd(action: String, tag: String) -> String ! world.OakError {
+	let cmd = match action.Trim().ToAsciiLower() {
+		"save" => vmm.QmpCommand.SaveVm(tag)
+		"load" => vmm.QmpCommand.LoadVm(tag)
+		"delete" => vmm.QmpCommand.DelVm(tag)
+		_ => return .Err(world.OakError.New(.InvalidInput, "vm_ctl: unsupported snapshot action: " + action))
+	}
+	match vmm.EncodeQmpCommand(cmd) {
+		.Ok(wire) => .Ok(wire)
+		.Err(e) => .Err(world.OakError.New(.InvalidInput, e.ToString()))
+	}
+}
+
+/// Advances a `vmm.QmpSession` through greeting + capabilities negotiation using incoming lines.
+pub fun NegotiateQmpSession(greetingLine: String, capsReplyLine: String) -> vmm.QmpSession ! world.OakError {
+	var sess = vmm.QmpSession.New()
+	_ = match sess.OnGreeting(greetingLine) {
+		.Ok(g) => g
+		.Err(e) => return .Err(world.OakError.New(.InvalidInput, e.ToString()))
+	}
+	_ = match sess.BeginCommand(.QmpCapabilities) {
+		.Ok(w) => w
+		.Err(e) => return .Err(world.OakError.New(.Internal, e.ToString()))
+	}
+	let resp = match sess.OnResponse(capsReplyLine) {
+		.Ok(r) => r
+		.Err(e) => return .Err(world.OakError.New(.InvalidInput, e.ToString()))
+	}
+	if !resp.IsReturn() {
+		return .Err(world.OakError.New(.VerifyFailed, "vm_ctl: QMP capabilities negotiation rejected"))
+	}
+	.Ok(sess)
+}
+
+/// Parses OpenSSH config text via `ssh.ParseSshConfig`, resolves `alias`, and applies
+/// fail-closed SSRF validation (`ssh.ValidateForwardTarget`).
+pub fun ResolveVmSshHost(
+	sshConfigText: String,
+	alias: String,
+	homeDir: String,
+	loopbackOnly: Bool,
+) -> ssh.SshHostEntry ! world.OakError {
+	if alias.Trim().Len() == 0 {
+		return .Err(world.OakError.New(.InvalidInput, "vm_ctl: SSH alias cannot be empty"))
+	}
+	let cfg = ssh.ParseSshConfig(sshConfigText)
+	let entry = if homeDir.Trim().Len() > 0 {
+		cfg.ResolveHostWithHome(alias.Trim(), homeDir.Trim())
+	} else {
+		cfg.ResolveHost(alias.Trim())
+	}
+	match ssh.ValidateForwardTarget(entry.hostName, entry.port, loopbackOnly) {
+		.Ok(_) => .Ok(entry)
+		.Err(e) => .Err(world.OakError.New(.SsrfBlocked, "vm_ctl: resolved SSH target blocked: " + e.ToString()))
+	}
+}
+
+/// Verifies a VM-transferred artifact's SHA-256 digest in constant time via `ssh.VerifyTransferSha256`.
+pub fun VerifyVmArtifactSha256(bytes: Slice[U8], expectedSha256: String) -> String ! world.OakError {
+	match ssh.VerifyTransferSha256(bytes, expectedSha256) {
+		.Ok(hex) => .Ok(hex)
+		.Err(e) => .Err(world.OakError.New(.VerifyFailed, e.ToString()))
+	}
+}
+
+/// Inspects a single QCOW2 header buffer directly via `vmm.ParseQcow2Header`.
+pub fun InspectQcow2DiskHeader(headerBytes: Slice[U8]) -> vmm.Qcow2Header ! world.OakError {
+	match vmm.ParseQcow2Header(headerBytes) {
+		.Ok(h) => .Ok(h)
+		.Err(e) => .Err(world.OakError.New(.VerifyFailed, e.ToString()))
+	}
+}
+
+/// Returns guest driver overlay script metadata for macOS VM profiles (`macos27-arm64`, `macos26-x64`).
+pub fun BuildGuestOverlayPlan(profileName: String) -> GuestOverlayPlan ! world.OakError {
+	let profile = match vmm.FindVmProfile(profileName.Trim()) {
+		.Some(p) => p
+		.None => return .Err(world.OakError.New(.NotFound, "vm_ctl: unknown profile for overlay: " + profileName))
+	}
+	if profile.osFamily != "macos" {
+		return .Err(world.OakError.New(.Unsupported, "vm_ctl: guest overlay applies only to macOS VM profiles"))
+	}
+	let targetOs = if profile.name == "macos27-arm64" {
+		"macOS 27 (arm64)"
+	} else {
+		"macOS 26 (x86_64)"
+	}
+	let scripts: List[GuestOverlayScript] = [
+		GuestOverlayScript{
+			name: "01-virtio-display-hidpi.sh"
+			targetGuestOs: targetOs
+			installPath: "/usr/local/libexec/oakbox-guest/01-virtio-display-hidpi.sh"
+			description: "Configure VirtIO display mode and headless framebuffer defaults"
+		},
+		GuestOverlayScript{
+			name: "02-virtio-net-ssh-ready.sh"
+			targetGuestOs: targetOs
+			installPath: "/usr/local/libexec/oakbox-guest/02-virtio-net-ssh-ready.sh"
+			description: "Verify Remote Login SSH daemon readiness on guest loopback/bridge"
+		},
+		GuestOverlayScript{
+			name: "03-simctl-agent-health.sh"
+			targetGuestOs: targetOs
+			installPath: "/usr/local/libexec/oakbox-guest/03-simctl-agent-health.sh"
+			description: "Register CoreSimulator readiness probe for host-driven xcrun simctl calls"
+		},
+	]
+	.Ok(GuestOverlayPlan{
+		profileName: profile.name
+		targetGuestOs: targetOs
+		requiresReboot: true
+		scripts: scripts
+	})
+}
+
+/// Builds a strictly allowlisted safe direct-argv slice for `xcrun simctl` executed inside a guest VM.
+/// Allowlisted actions: `boot`, `shutdown`, `list`, `install`, `launch`, `screenshot`, `get_app_container`.
+pub fun BuildGuestSimctlArgv(action: String, target: String, extraArgs: List[String]) -> List[String] ! world.OakError {
+	let act = action.Trim().ToAsciiLower()
+	let allowed = act == "boot" || act == "shutdown" || act == "list" || act == "install" ||
+		act == "launch" || act == "screenshot" || act == "get_app_container"
+	if !allowed {
+		return .Err(world.OakError.New(.InvalidInput, "vm_ctl: disallowed simctl action: " + action))
+	}
+	let args: List[String] = ["simctl", act]
+	if target.Trim().Len() > 0 {
+		try drivers.ValidateSafeToken(target.Trim(), "simctl target")
+		args.Push(target.Trim())
+	} else if act != "list" {
+		return .Err(world.OakError.New(.InvalidInput, "vm_ctl: simctl " + act + " requires target UDID or 'booted'"))
+	}
+	for rawArg in extraArgs {
+		let a = rawArg.Trim()
+		if a.Len() == 0 {
+			return .Err(world.OakError.New(.InvalidInput, "vm_ctl: empty simctl argument rejected"))
+		}
+		if a.Contains(";") || a.Contains("|") || a.Contains("&") || a.Contains("`") ||
+				a.Contains("$(") || a.Contains("..") {
+			return .Err(world.OakError.New(.InvalidInput, "vm_ctl: unsafe simctl argument rejected: " + a))
+		}
+		args.Push(a)
+	}
+	try drivers.ValidateSafeArgv("xcrun", args)
+	let argv: List[String] = List[String].WithCapacity(args.Len() + 1)
+	argv.Push("xcrun")
+	for a in args {
+		argv.Push(a)
+	}
+	.Ok(argv)
+}
+
+/// Acquires a multiplexed SSH slot from `pool` (`ssh.MuxPool`) and prepares a safe
+/// `xcrun simctl` direct-argv dispatch for `hostKey`.
+pub fun AcquireGuestSimctlDispatch(
+	pool: ssh.MuxPool,
+	hostKey: String,
+	action: String,
+	target: String,
+	extraArgs: List[String],
+) -> GuestSimctlDispatch ! world.OakError {
+	let argv = try BuildGuestSimctlArgv(action, target, extraArgs)
+	let reused = match pool.AcquireSlot(hostKey) {
+		.Ok(r) => r
+		.Err(e) => return .Err(world.OakError.New(.LimitExceeded, "vm_ctl: SSH mux slot acquire failed: " + e.ToString()))
+	}
+	.Ok(GuestSimctlDispatch{ hostKey: hostKey; reusedMuxSlot: reused; argv: argv })
+}

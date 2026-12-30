@@ -156,6 +156,16 @@ fun MakeCliDriver(
 			)
 			.Ok(q.driver)
 		}
+		.LinuxX86Sim => .Ok(drivers.NewLinuxX86SimDriver(deviceId, target, homeDir))
+		.LinuxKvmVm => {
+			let q = drivers.NewLinuxKvmVmDriver(
+				deviceId,
+				homeDir,
+				drivers.VmLaunchConfig{ arch: "x86_64"; accel: .Kvm; diskImage: "disk.qcow2" },
+				1u64,
+			)
+			.Ok(q.driver)
+		}
 	}
 }
 

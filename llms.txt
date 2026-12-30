@@ -1,13 +1,14 @@
-# oakbox 0.1.0 — AI Reference (llms.txt)
+# oakbox 0.2.0 — AI Reference (llms.txt)
 
-> 100% Pure-Lin deterministic verification sandbox library for the Lin Programming Language (7 subpackages discovered, zero C FFI, Apache-2.0). Generated from source by `lin doc --format llms`.
+> 100% Pure-Lin deterministic verification sandbox library for the Lin Programming Language (10 subpackages discovered, zero C FFI, Apache-2.0). Generated from source by `lin doc --format llms`.
 
 ## Overview
 
 - Package: `oakbox` (`https://github.com/lin-community/oakbox`)
 - Website: `https://lin-community.github.io/oakbox/`
-- Subpackages: `oakbox.kernel`, `oakbox.world`, `oakbox.verify`, `oakbox.drivers`, `oakbox.fabric`, `oakbox.mesh`, `oakbox.mcp_server`
+- Subpackages: `oakbox.kernel`, `oakbox.world`, `oakbox.verify`, `oakbox.drivers`, `oakbox.fabric`, `oakbox.mesh`, `oakbox.mcp_server`, `oakbox.engine`, `oakbox.x86sim`, `oakbox.vm_dev`
 - MCP server: `oakbox mcp` (19 deterministic sandbox tools over newline-delimited JSON-RPC 2.0 stdio)
+- Linux-without-Mac iOS/macOS orchestration: `oakbox.engine` (`sysinfo@0.2.0` + `vmm@0.2.0` host tune & SHA-256 engine installs), `oakbox.x86sim` (`linux-x86sim` presets, PNG checks & `TurboPool` cgroup v2 freeze/thaw), `oakbox.vm_dev` (`linux-kvm-vm`, QCOW2/QMP/SSH mux, `xtool` SwiftUI scaffolding & tamper-evident acceptance receipts)
 - Verification loop: `world_snap` -> `fault_arm (drop_after_commit)` -> `oakbox_diff` -> `oakbox_shrink` -> `oakbox_bisect` -> `oakbox_verify`
 
 # Lin Programming Language — LLM Reference (lin 0.22.0-rc.2)
@@ -26,43 +27,44 @@
 - **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
 
 ## Module `oakbox`
-`oakbox` (橡盒): 100% Pure-Lin deterministic verification sandbox library (`simbox` parity).
-- `pub import oakbox.kernel { ArchiveBudget }`
-- `pub import oakbox.kernel { ArchiveEntryPreflight }`
-- `pub import oakbox.kernel { Blake3Hex }`
-- `pub import oakbox.kernel { CanonicalJsonString }`
-- `pub import oakbox.kernel { DEFAULT_MAX_ARCHIVE_ENTRIES }`
-- `pub import oakbox.kernel { DEFAULT_MAX_ARCHIVE_FILE_BYTES }`
-- `pub import oakbox.kernel { DEFAULT_MAX_ARCHIVE_PATH_LEN }`
-- `pub import oakbox.kernel { DEFAULT_MAX_ARCHIVE_TOTAL_BYTES }`
-- `pub import oakbox.kernel { DeviceRuntimeState }`
-- `pub import oakbox.kernel { Digest32ToHex }`
-- `pub import oakbox.kernel { DualDigest }`
-- `pub import oakbox.kernel { FileJournal }`
-- `pub import oakbox.kernel { GrantRecord }`
-- `pub import oakbox.kernel { GrantScope }`
-- `pub import oakbox.kernel { GrantStore }`
-- `pub import oakbox.kernel { GrantVerification }`
-- `pub import oakbox.kernel { HashCanonicalJson }`
-- `pub import oakbox.kernel { HashCanonicalJsonString }`
-- `pub import oakbox.kernel { HashDual }`
-- `pub import oakbox.kernel { HashGrantToken }`
-- `pub import oakbox.kernel { IsValidArchiveSegment }`
-- `pub import oakbox.kernel { IsValidHex64 }`
-- `pub import oakbox.kernel { JournalEntry }`
-- `pub import oakbox.kernel { KernelError }`
-- `pub import oakbox.kernel { KernelErrorKind }`
-- `pub import oakbox.kernel { LeaseRecord }`
-- `pub import oakbox.kernel { LeaseState }`
-- `pub import oakbox.kernel { NodeDescriptor }`
-- `pub import oakbox.kernel { PreflightArchiveEntries }`
-- `pub import oakbox.kernel { Provenance }`
-- `pub import oakbox.kernel { RouteDecision }`
-- `pub import oakbox.kernel { RouteStep }`
-- `pub import oakbox.kernel { RoutingPolicy }`
-- `pub import oakbox.kernel { Sha256Hex }`
-- `pub import oakbox.kernel { StepKind }`
-- `pub import oakbox.kernel { ValidateArchivePath }`
+`oakbox` (橡盒): 100% Pure-Lin deterministic verification sandbox library (`simbox` parity)
+- `pub const VERSION: String` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { ArchiveBudget }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { ArchiveEntryPreflight }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { Blake3Hex }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { CanonicalJsonString }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { DEFAULT_MAX_ARCHIVE_ENTRIES }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { DEFAULT_MAX_ARCHIVE_FILE_BYTES }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { DEFAULT_MAX_ARCHIVE_PATH_LEN }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { DEFAULT_MAX_ARCHIVE_TOTAL_BYTES }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { DeviceRuntimeState }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { Digest32ToHex }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { DualDigest }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { FileJournal }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { GrantRecord }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { GrantScope }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { GrantStore }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { GrantVerification }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { HashCanonicalJson }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { HashCanonicalJsonString }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { HashDual }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { HashGrantToken }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { IsValidArchiveSegment }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { IsValidHex64 }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { JournalEntry }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { KernelError }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { KernelErrorKind }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { LeaseRecord }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { LeaseState }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { NodeDescriptor }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { PreflightArchiveEntries }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { Provenance }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { RouteDecision }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { RouteStep }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { RoutingPolicy }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { Sha256Hex }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { StepKind }` — Current `oakbox` library semantic version.
+- `pub import oakbox.kernel { ValidateArchivePath }` — Current `oakbox` library semantic version.
 - `pub import oakbox.world { BuildHttpResponseBytes }`
 - `pub import oakbox.world { BuildQmpCapabilitiesCmd }`
 - `pub import oakbox.world { BuildQmpQueryStatusCmd }`
@@ -136,7 +138,6 @@
 - `pub import oakbox.world { TcpRelayConfig }`
 - `pub import oakbox.world { TraceEvent }`
 - `pub import oakbox.world { TruncateBodyBytes }`
-- `pub import oakbox.world { VERSION }`
 - `pub import oakbox.world { ValidateLabel }`
 - `pub import oakbox.world { ValidateLoopbackHost }`
 - `pub import oakbox.world { ValidateLoopbackTarget }`
@@ -255,6 +256,8 @@
 - `pub import oakbox.drivers { DriverSnapshotRef }`
 - `pub import oakbox.drivers { HostCommandOutput }`
 - `pub import oakbox.drivers { HostOsName }`
+- `pub import oakbox.drivers { LinuxX86SimCapture }`
+- `pub import oakbox.drivers { LinuxX86SimRestore }`
 - `pub import oakbox.drivers { LocalCapture }`
 - `pub import oakbox.drivers { LocalFork }`
 - `pub import oakbox.drivers { LocalRestore }`
@@ -267,6 +270,8 @@
 - `pub import oakbox.drivers { MotionStepResult }`
 - `pub import oakbox.drivers { NewAndroidDriver }`
 - `pub import oakbox.drivers { NewHarmonyDriver }`
+- `pub import oakbox.drivers { NewLinuxKvmVmDriver }`
+- `pub import oakbox.drivers { NewLinuxX86SimDriver }`
 - `pub import oakbox.drivers { NewLocalDriver }`
 - `pub import oakbox.drivers { NewMacNativeDriver }`
 - `pub import oakbox.drivers { ParseAdbDevicesOutput }`
@@ -373,10 +378,90 @@
 - `pub import oakbox.mcp_server { MCP_TOOL_NAMES }`
 - `pub import oakbox.mcp_server { NewOakboxMcpHandle }`
 - `pub import oakbox.mcp_server { NewOakboxMcpServer }`
+- `pub import oakbox.mcp_server { OAKBOX_SUBPACKAGES }`
+- `pub import oakbox.mcp_server { OAKBOX_VERSION }`
 - `pub import oakbox.mcp_server { OakboxMcpConfig }`
 - `pub import oakbox.mcp_server { OakboxMcpHandle }`
 - `pub import oakbox.mcp_server { OakboxMcpSession }`
 - `pub import oakbox.mcp_server { ServeOakboxMcpStdio }`
+- `pub import oakbox.engine { AtomicDirSwapPlan }`
+- `pub import oakbox.engine { AuditHostForProfile }`
+- `pub import oakbox.engine { AuditLiveHostForProfile }`
+- `pub import oakbox.engine { BuildUserShaderCacheEnvSh }`
+- `pub import oakbox.engine { BuiltinEngineBaselines }`
+- `pub import oakbox.engine { CheckAllEngineStatuses }`
+- `pub import oakbox.engine { CheckEngineLibsArgv }`
+- `pub import oakbox.engine { CheckEngineStatus }`
+- `pub import oakbox.engine { EngineCompatBaseline }`
+- `pub import oakbox.engine { EngineInstallPlan }`
+- `pub import oakbox.engine { EngineKind }`
+- `pub import oakbox.engine { EngineStatus }`
+- `pub import oakbox.engine { ExecuteAtomicDirSwap }`
+- `pub import oakbox.engine { FindEngineBaseline }`
+- `pub import oakbox.engine { HostTuneAction }`
+- `pub import oakbox.engine { HostTuneResult }`
+- `pub import oakbox.engine { PlanAtomicDirSwap }`
+- `pub import oakbox.engine { PlanEngineInstall }`
+- `pub import oakbox.engine { PlanHostTuneApply }`
+- `pub import oakbox.engine { RenderEnginesJson }`
+- `pub import oakbox.engine { RenderHostTuneJson }`
+- `pub import oakbox.engine { VerifyEngineArtifactSha256 }`
+- `pub import oakbox.x86sim { BuildCgroupFreezeWrite }`
+- `pub import oakbox.x86sim { BuildNativeBootArgv }`
+- `pub import oakbox.x86sim { BuildNativeCreateArgv }`
+- `pub import oakbox.x86sim { BuildNativeDeleteArgv }`
+- `pub import oakbox.x86sim { BuildNativeShutdownArgv }`
+- `pub import oakbox.x86sim { BuildScreenshotArgv }`
+- `pub import oakbox.x86sim { BuildSetupPlan }`
+- `pub import oakbox.x86sim { CgroupFreezeWritePlan }`
+- `pub import oakbox.x86sim { MachoPreflightResult }`
+- `pub import oakbox.x86sim { PreflightSimulatorBinary }`
+- `pub import oakbox.x86sim { ResolveDeviceWord }`
+- `pub import oakbox.x86sim { ResolveX86SimPaths }`
+- `pub import oakbox.x86sim { ScreenshotCheckResult }`
+- `pub import oakbox.x86sim { SimDeviceKind }`
+- `pub import oakbox.x86sim { SimDevicePreset }`
+- `pub import oakbox.x86sim { SimDeviceRecord }`
+- `pub import oakbox.x86sim { TurboPool }`
+- `pub import oakbox.x86sim { TurboPoolEntry }`
+- `pub import oakbox.x86sim { TurboPoolState }`
+- `pub import oakbox.x86sim { VerifyScreenshotPngBytes }`
+- `pub import oakbox.x86sim { X86SimPaths }`
+- `pub import oakbox.x86sim { X86SimSetupPlan }`
+- `pub import oakbox.x86sim { X86SimSetupStep }`
+- `pub import oakbox.vm_dev { AcceptanceReceipt }`
+- `pub import oakbox.vm_dev { AcceptanceSummary }`
+- `pub import oakbox.vm_dev { AcquireGuestSimctlDispatch }`
+- `pub import oakbox.vm_dev { BuildAcceptanceReceipt }`
+- `pub import oakbox.vm_dev { BuildGuestOverlayPlan }`
+- `pub import oakbox.vm_dev { BuildGuestSimctlArgv }`
+- `pub import oakbox.vm_dev { BuildPhysicalIosArgv }`
+- `pub import oakbox.vm_dev { BuildVmSnapshotCmd }`
+- `pub import oakbox.vm_dev { BuildVmStandbyCmd }`
+- `pub import oakbox.vm_dev { BuildVmStartPlan }`
+- `pub import oakbox.vm_dev { BuildVmWakeCmd }`
+- `pub import oakbox.vm_dev { BuildXtoolRunPlan }`
+- `pub import oakbox.vm_dev { ComputeAcceptanceReceiptSha256 }`
+- `pub import oakbox.vm_dev { GuestOverlayPlan }`
+- `pub import oakbox.vm_dev { GuestOverlayScript }`
+- `pub import oakbox.vm_dev { GuestSimctlDispatch }`
+- `pub import oakbox.vm_dev { InspectQcow2DiskHeader }`
+- `pub import oakbox.vm_dev { ListVmProfilesJson }`
+- `pub import oakbox.vm_dev { LoadVmRegistry }`
+- `pub import oakbox.vm_dev { NegotiateQmpSession }`
+- `pub import oakbox.vm_dev { ReceiptVerifyResult }`
+- `pub import oakbox.vm_dev { ResolveVmSshHost }`
+- `pub import oakbox.vm_dev { SaveVmRegistry }`
+- `pub import oakbox.vm_dev { ScaffoldResult }`
+- `pub import oakbox.vm_dev { ScaffoldSwiftUiApp }`
+- `pub import oakbox.vm_dev { SummarizeAcceptanceReceipts }`
+- `pub import oakbox.vm_dev { VerifyAcceptanceReceipt }`
+- `pub import oakbox.vm_dev { VerifyVmArtifactSha256 }`
+- `pub import oakbox.vm_dev { VmRegistry }`
+- `pub import oakbox.vm_dev { VmRuntimeState }`
+- `pub import oakbox.vm_dev { VmSpec }`
+- `pub import oakbox.vm_dev { VmStartPlan }`
+- `pub import oakbox.vm_dev { XtoolRunPlan }`
 
 ## Module `oakbox.kernel` [Requires: `HAS_PROCESS`]
 Digest-only capability grants with constant-time digest verification, exact scope matching,
@@ -735,7 +820,7 @@ Monotone history bisection over a pinned `history.json` (`oakbox.verify`).
 
 ## Module `oakbox.drivers` [Requires: `HAS_PROCESS`]
 Unified `SandboxDriver` contract, host toolchain probing (`DriverProbe`),
-- `pub enum DriverKind { Local Android MacNative Harmony QemuVm }` — Supported sandbox driver backends.
+- `pub enum DriverKind { Local Android MacNative Harmony QemuVm LinuxX86Sim LinuxKvmVm }` — Supported sandbox driver backends.
 - `pub fun DriverKind.Name(self) -> String` — Returns the canonical kebab-case identifier of this driver kind.
 - `pub fun DriverKind.Parse(s: String) -> Option[DriverKind]` — Parses a canonical driver name.
 - `pub fun DriverKind.DefaultProvenance(self) -> kernel.Provenance` — Returns the default `kernel.Provenance` associated with this driver kind.
@@ -807,6 +892,10 @@ Unified `SandboxDriver` contract, host toolchain probing (`DriverProbe`),
 - `pub fun QemuVmDriver.VerifyReplay(self, replay: world.IcountLedger) -> world.RrOutcome` — Verifies a replayed `IcountLedger` against `self.ledger`.
 - `pub fun VmCapture(driver: SandboxDriver, _sourceDir: String, epochMs: I64) -> Result[DriverSnapshotRef,world.OakError]` — Captures a QEMU VM snapshot reference via the configured `worldDigest` / QMP target.
 - `pub fun VmRestore(driver: SandboxDriver, snap: DriverSnapshotRef, _targetDir: String) -> Result[Unit,world.OakError]` — Restores a QEMU VM snapshot reference.
+- `pub fun NewLinuxX86SimDriver(deviceId: String, target: String, workspaceDir: String) -> SandboxDriver` — Creates a `linux-x86sim` driver handle for Linux x86_64 simulator orchestration without a Mac.
+- `pub fun NewLinuxKvmVmDriver(deviceId: String, workspaceDir: String, cfg: VmLaunchConfig, seed: U64) -> QemuVmDriver` — Creates a `linux-kvm-vm` driver wrapping `QemuVmDriver` for KVM-backed VM orchestration on Linux.
+- `pub fun LinuxX86SimCapture(driver: SandboxDriver, _sourceDir: String, epochMs: I64) -> Result[DriverSnapshotRef,world.OakError]` — Captures a `linux-x86sim` container snapshot reference (fails closed when `x86sim` is unavailable).
+- `pub fun LinuxX86SimRestore(driver: SandboxDriver, snap: DriverSnapshotRef, _targetDir: String) -> Result[Unit,world.OakError]` — Restores a `linux-x86sim` container snapshot reference.
 - `pub enum MotionProfile { Stillness Tilt Walk Custom }` — Preset/classified sensor motion profile.
 - `pub fun MotionProfile.Name(self) -> String` — Returns the canonical profile name.
 - `pub fun MotionProfile.Parse(s: String) -> MotionProfile` — Parses a canonical profile name.
@@ -949,6 +1038,8 @@ Wire schemas, JSON codecs, and SSRF/origin validation for `oakbox.mesh` (M8).
 
 ## Module `oakbox.mcp_server` [Requires: `HAS_PROCESS`]
 `oakbox.mcp_server`: 19-tool Pure-Lin MCP server (`simbox mcp` parity) over
+- `pub const OAKBOX_VERSION: String` — Current `oakbox` MCP server & package version.
+- `pub const OAKBOX_SUBPACKAGES: List[String]` — Canonical ordered list of all 10 pure-Lin `oakbox` subpackages.
 - `pub const MCP_MAX_LINE_BYTES: I64` — Maximum JSON-RPC stdio line length enforced by `oakbox mcp` (`1 MiB`).
 - `pub const MCP_TOOL_NAMES: List[String]` — Canonical ordered list of all 19 MCP tool names exposed by `oakbox mcp`.
 - `pub struct OakboxMcpConfig { pub homeDir: String pub exposeInternalErrors: Bool pub maxMessageBytes: I64 }` — Configuration for `NewOakboxMcpServer` and `ServeOakboxMcpStdio`.
@@ -962,3 +1053,126 @@ Wire schemas, JSON codecs, and SSRF/origin validation for `oakbox.mesh` (M8).
 - `pub fun NewOakboxMcpHandle(cfg: OakboxMcpConfig) -> Result[OakboxMcpHandle,world.OakError]` — Constructs a 19-tool `oakbox` MCP server and returns both server and session handle.
 - `pub fun NewOakboxMcpServer(cfg: OakboxMcpConfig) -> Result[mcp.McpServer,world.OakError]` — Constructs a 19-tool `oakbox` `mcp.McpServer` ready for `HandleMessage` or stdio transport.
 - `pub fun ServeOakboxMcpStdio(cfg: OakboxMcpConfig) -> Result[Unit,world.OakError]` — Runs the blocking line-delimited JSON-RPC 2.0 MCP loop on stdin/stdout (1 MiB max line).
+
+## Module `oakbox.engine`
+Pure-Lin engine compatibility baselines, SHA-256 fail-closed install planning,
+- `pub enum EngineKind { X86Sim ReimsVgpu Xtool Qemu }` — Supported local execution and virtualization engine components.
+- `pub fun EngineKind.Name(self) -> String` — Returns the canonical lowercase identifier for this engine.
+- `pub fun EngineKind.Parse(s: String) -> Option[EngineKind]` — Parses a canonical engine identifier.
+- `pub fun EngineKind.All() -> List[EngineKind]` — Returns all supported engine kinds in canonical order.
+- `pub fun EngineKind.Eq(self, other: EngineKind) -> Bool`
+- `pub fun EngineKind.ToString(self) -> String`
+- `pub struct EngineCompatBaseline { pub kind: EngineKind pub upstreamProject: String pub compatVersion: String pub binaryName: String pub minHostOs: String pub license: String pub pinnedSha256: String pub description: String }` — Pinned upstream compatibility baseline and integrity metadata for an engine.
+- `pub struct EngineStatus { pub kind: EngineKind pub name: String pub installed: Bool pub binaryPath: String pub baselineVersion: String pub pinnedSha256: String pub compatNote: String }` — Installed presence and compatibility status for a single engine.
+- `pub struct AtomicDirSwapPlan { pub targetDir: String pub stageDir: String pub backupDir: String pub steps: List[String] pub rollbackSteps: List[String] }` — Fail-closed atomic directory staging, verification, swap, and rollback plan.
+- `pub struct EngineInstallPlan { pub kind: EngineKind pub downloadUrl: String pub expectedSha256: String pub installDir: String pub dryRun: Bool pub swapPlan: AtomicDirSwapPlan pub steps: List[String] }` — Dry-run safe installation plan for an engine artifact.
+- `pub fun BuiltinEngineBaselines() -> List[EngineCompatBaseline]` — Returns the built-in pinned upstream compatibility baselines for all engines.
+- `pub fun FindEngineBaseline(kind: EngineKind) -> EngineCompatBaseline` — Looks up the built-in compatibility baseline for `kind`.
+- `pub fun VerifyEngineArtifactSha256(bytes: Slice[U8], expectedSha256: String) -> Result[String,world.OakError]` — Constant-time SHA-256 verification for downloaded engine artifacts (fail-closed).
+- `pub fun CheckEngineStatus(kind: EngineKind, installRoot: String) -> EngineStatus` — Probes local installation status for `kind` under `installRoot` or on `PATH`.
+- `pub fun CheckAllEngineStatuses(installRoot: String) -> List[EngineStatus]` — Checks installation status for all supported engines.
+- `pub fun PlanAtomicDirSwap(targetDir: String, stagingNonce: String) -> Result[AtomicDirSwapPlan,world.OakError]` — Validates and builds an `AtomicDirSwapPlan` (`stage -> verify -> swap -> rollback`).
+- `pub fun ExecuteAtomicDirSwap(plan: AtomicDirSwapPlan) -> Result[Unit,world.OakError]` — Executes an `AtomicDirSwapPlan` on disk, restoring the backup directory if the final swap fails.
+- `pub fun PlanEngineInstall(kind: EngineKind, downloadUrl: String, expectedSha256: String, installRoot: String, dryRun: Bool) -> Result[EngineInstallPlan,world.OakError]` — Builds a fail-closed, dry-run safe `EngineInstallPlan` validating HTTPS URL and pinned SHA-256.
+- `pub fun CheckEngineLibsArgv(hostOs: String, binaryPath: String) -> Result[List[String],world.OakError]` — Builds a safe direct-argv command (`ldd` on Linux, `otool -L` on macOS) to inspect shared libraries.
+- `pub fun RenderEnginesJson(statuses: List[EngineStatus]) -> String` — Renders a list of `EngineStatus` entries as canonical RFC 8259 JSON.
+- `pub struct HostTuneAction { pub name: String pub scope: String pub requiresRoot: Bool pub command: String pub detail: String }` — Recommended host tuning action (either zero-root userspace or advisory system step).
+- `pub struct HostTuneResult { pub profileName: String pub hostOs: String pub hostArch: String pub profileCompatible: Bool pub profileNotes: List[String] pub profileError: String pub tuning: sysinfo.HostTuningReport pub cgroupV2: sysinfo.CgroupV2Info pub shaderCacheEnvPath: String pub actions: List[HostTuneAction] }` — Complete host virtualization and VM profile compatibility audit report.
+- `pub fun AuditHostForProfile(profileName: String, caps: sysinfo.HostVirtCaps, cgroup: sysinfo.CgroupV2Info, freeDiskGiB: U64, baseDir: String) -> Result[HostTuneResult,world.OakError]` — Audits `caps` and `cgroup` against a built-in `vmm` profile (`macos26-x64`, `macos27-arm64`,
+- `pub fun AuditLiveHostForProfile(profileName: String, freeDiskGiB: U64, baseDir: String) -> Result[HostTuneResult,world.OakError]` — Probes the live host via `sysinfo.ProbeHostVirtCaps()` and `sysinfo.ProbeCgroupV2()`
+- `pub fun BuildUserShaderCacheEnvSh(baseDir: String) -> Result[String,world.OakError]` — Builds a deterministic zero-root user-space Vulkan/Mesa shader cache `env.sh` script
+- `pub fun PlanHostTuneApply(baseDir: String, report: sysinfo.HostTuningReport, cgroup: sysinfo.CgroupV2Info) -> Result[List[HostTuneAction],world.OakError]` — Builds a structured plan of zero-root userspace setup steps and advisory system tuning
+- `pub fun RenderHostTuneJson(result: HostTuneResult) -> String` — Renders a `HostTuneResult` as canonical RFC 8259 JSON.
+
+## Module `oakbox.x86sim`
+Warm-pool state machine (`TurboPool`) for instant simulator freeze/thaw/lease
+- `pub enum TurboPoolState { Cold Warm Frozen Leased Cooldown }` — Lifecycle state of an entry in `TurboPool`.
+- `pub fun TurboPoolState.Name(self) -> String` — Returns the canonical lowercase name of this warm-pool state.
+- `pub fun TurboPoolState.Parse(s: String) -> Option[TurboPoolState]` — Parses a canonical warm-pool state name.
+- `pub fun TurboPoolState.Eq(self, other: TurboPoolState) -> Bool`
+- `pub fun TurboPoolState.ToString(self) -> String`
+- `pub struct TurboPoolEntry { pub deviceId: String pub kind: SimDeviceKind pub state: TurboPoolState pub holder: String pub leaseRevision: I64 pub leaseGeneration: I64 pub cgroupDir: String pub machoVerified: Bool pub machoArch: String pub machoSigned: Bool pub updatedAtMs: I64 pub cooldownUntilMs: I64 }` — State record for a single managed simulator container in `TurboPool`.
+- `pub struct CgroupFreezeWritePlan { pub controlFile: String pub value: String pub freeze: Bool }` — Validated write instruction targeting a Linux cgroup v2 `cgroup.freeze` control file.
+- `pub struct MachoPreflightResult { pub ok: Bool pub isFat: Bool pub arch: String pub hasCodeSignature: Bool pub sliceCount: I64 pub summary: String }` — Result of preflighting a simulator Mach-O binary via `vmm.ParseMachoHeader`.
+- `pub fun BuildCgroupFreezeWrite(cgroupDir: String, freeze: Bool) -> Result[CgroupFreezeWritePlan,world.OakError]` — Validates `cgroupDir` strictly under `/sys/fs/cgroup/<subtree>` (rejecting `..`,
+- `pub fun PreflightSimulatorBinary(binaryBytes: Slice[U8], requireCodeSig: Bool) -> Result[MachoPreflightResult,world.OakError]` — Inspects simulator Mach-O binary headers using `vmm.ParseMachoHeader` before launch.
+- `pub struct TurboPool { pub leaseDir: String pub maxWarm: I64 pub cgroup: sysinfo.CgroupV2Info /* private fields */ }` — Managed warm-pool controller coordinating cgroup v2 freeze/thaw, Mach-O preflight,
+- `pub fun TurboPool.New(leaseDir: String, maxWarm: I64, cgroup: sysinfo.CgroupV2Info) -> Result[TurboPool,world.OakError]` — Creates a `TurboPool` backed by `leaseDir` with explicit `sysinfo.CgroupV2Info`.
+- `pub fun TurboPool.NewLive(leaseDir: String, maxWarm: I64) -> Result[TurboPool,world.OakError]` — Creates a `TurboPool` by probing the live host via `sysinfo.ProbeCgroupV2()`.
+- `pub fun TurboPool.CanFreeze(self) -> Bool` — Returns `true` when the host has cgroup v2 mounted with `cgroup.freeze` support.
+- `pub fun TurboPool.Register(var self, deviceId: String, kind: SimDeviceKind, cgroupDir: String, binaryBytes: Slice[U8], requireCodeSig: Bool, nowMs: I64) -> Result[TurboPoolEntry,world.OakError]` — Registers a simulator device into `Cold` state after Mach-O preflight and cgroup path validation.
+- `pub fun TurboPool.WarmUp(var self, deviceId: String, nowMs: I64) -> Result[TurboPoolEntry,world.OakError]` — Transitions a `Cold` or elapsed `Cooldown` device into `Warm` state (enforcing `maxWarm`).
+- `pub fun TurboPool.Freeze(var self, deviceId: String, nowMs: I64) -> Result[CgroupFreezeWritePlan,world.OakError]` — Transitions a `Warm` device into `Frozen` state and returns its validated `cgroup.freeze` write plan.
+- `pub fun TurboPool.Thaw(var self, deviceId: String, nowMs: I64) -> Result[CgroupFreezeWritePlan,world.OakError]` — Transitions a `Frozen` device back into `Warm` state and returns its validated thaw write plan.
+- `pub fun TurboPool.Acquire(var self, deviceId: String, holder: String, nowMs: I64, ttlMs: I64) -> Result[TurboPoolEntry,world.OakError]` — Acquires a fenced `oakbox.kernel.FileJournal` lease on a `Warm` or `Frozen` device.
+- `pub fun TurboPool.Release(var self, deviceId: String, holder: String, nowMs: I64, cooldownMs: I64) -> Result[TurboPoolEntry,world.OakError]` — Releases an active `Leased` device through `oakbox.kernel.FileJournal`, entering
+- `pub fun TurboPool.Evict(var self, deviceId: String) -> Result[Unit,world.OakError]` — Removes an unleased device from `TurboPool`. Fails closed if the device is currently `Leased`.
+- `pub fun TurboPool.Get(self, deviceId: String) -> Option[TurboPoolEntry]` — Looks up a registered device entry by `deviceId`.
+- `pub fun TurboPool.Count(self) -> I64` — Returns the number of registered devices in the pool.
+- `pub fun TurboPool.RenderStatusJson(self) -> String` — Renders the pool status and cgroup v2 capability metadata as canonical RFC 8259 JSON.
+- `pub enum SimDeviceKind { Iphone Ipad Watch Tv Vision Duo }` — Supported Apple simulator device classes addressed by plain words.
+- `pub fun SimDeviceKind.Name(self) -> String` — Returns the canonical plain-word name of this simulator device kind.
+- `pub fun SimDeviceKind.Parse(word: String) -> Option[SimDeviceKind]` — Parses a plain device word into `SimDeviceKind`.
+- `pub fun SimDeviceKind.All() -> List[SimDeviceKind]` — Returns all supported simulator device kinds in canonical order.
+- `pub fun SimDeviceKind.Eq(self, other: SimDeviceKind) -> Bool`
+- `pub fun SimDeviceKind.ToString(self) -> String`
+- `pub struct SimDevicePreset { pub kind: SimDeviceKind pub word: String pub displayName: String pub deviceTypeId: String pub runtimeFamily: String pub widthPx: I64 pub heightPx: I64 pub scale: I64 pub pairedWatch: Bool }` — Declarative simulator device preset resolved from a plain device word.
+- `pub struct SimDeviceRecord { pub id: String pub name: String pub kind: SimDeviceKind pub state: String pub dataDir: String pub udid: String }` — Persisted or discovered simulator device record.
+- `pub struct X86SimPaths { pub rootDir: String pub enginesDir: String pub devicesDir: String pub runtimesDir: String pub cacheDir: String }` — Standard user-scoped directory layout for `x86Sim` orchestration.
+- `pub struct X86SimSetupStep { pub order: I64 pub id: String pub title: String pub required: Bool pub status: String pub detail: String }` — Single step in a dry-run `x86Sim` setup plan.
+- `pub struct X86SimSetupPlan { pub preset: SimDevicePreset pub paths: X86SimPaths pub dryRun: Bool pub downloadsAppleSoftware: Bool pub steps: List[X86SimSetupStep] }` — Dry-run setup plan listing exact missing prerequisites without downloading Apple software.
+- `pub struct ScreenshotCheckResult { pub validPng: Bool pub nonBlank: Bool pub width: I64 pub height: I64 pub totalPixels: I64 pub nonUniformPixels: I64 pub opaquePixels: I64 pub summary: String }` — Result of decoding and analyzing a simulator screenshot PNG via `lin-community/image`.
+- `pub fun ResolveDeviceWord(word: String) -> Result[SimDevicePreset,world.OakError]` — Resolves a plain device word (`iphone`, `ipad`, `watch`, `tv`, `vision`, `duo`) to a `SimDevicePreset`.
+- `pub fun ResolveX86SimPaths(homeDir: String) -> Result[X86SimPaths,world.OakError]` — Resolves validated user-local `x86Sim` paths under `homeDir/.oakbox/x86sim`.
+- `pub fun BuildSetupPlan(deviceWord: String, homeDir: String) -> Result[X86SimSetupPlan,world.OakError]` — Builds a safe dry-run setup plan for `deviceWord` under `homeDir`.
+- `pub fun BuildNativeCreateArgv(x86simBin: String, name: String, preset: SimDevicePreset, dataDir: String) -> Result[List[String],world.OakError]` — Builds a safe direct-argv command to create a native `x86Sim` device container.
+- `pub fun BuildNativeBootArgv(x86simBin: String, deviceId: String, headless: Bool) -> Result[List[String],world.OakError]` — Builds a safe direct-argv command to boot a native `x86Sim` device.
+- `pub fun BuildNativeShutdownArgv(x86simBin: String, deviceId: String) -> Result[List[String],world.OakError]` — Builds a safe direct-argv command to shut down a native `x86Sim` device.
+- `pub fun BuildNativeDeleteArgv(x86simBin: String, deviceId: String) -> Result[List[String],world.OakError]` — Builds a safe direct-argv command to delete a native `x86Sim` device.
+- `pub fun BuildScreenshotArgv(x86simBin: String, deviceId: String, outputPngPath: String) -> Result[List[String],world.OakError]` — Builds a safe direct-argv command to capture a PNG screenshot from a native `x86Sim` device.
+- `pub fun VerifyScreenshotPngBytes(bytes: List[U8]) -> Result[ScreenshotCheckResult,world.OakError]` — Decodes a PNG byte buffer with `lin-community/image` and verifies that it is valid and non-blank.
+
+## Module `oakbox.vm_dev`
+SwiftUI-on-Linux project scaffolder (`xtool`), physical-iOS policy-guarded argv
+- `pub struct ScaffoldResult { pub appName: String pub projectDir: String pub createdFiles: List[String] }` — Result of scaffolding a clean SwiftUI SwiftPM app directory.
+- `pub struct XtoolRunPlan { pub projectDir: String pub preset: x86sim.SimDevicePreset pub dryRun: Bool pub argv: List[String] pub steps: List[String] }` — Structured dry-run/apply plan for running a SwiftUI project via `xtool`.
+- `pub struct AcceptanceReceipt { pub receiptId: String pub target: String pub revision: String pub artifactSha256: String pub verdict: String pub executedAtMs: I64 pub receiptSha256: String }` — Tamper-evident verification receipt binding a target, VCS revision, and artifact SHA-256.
+- `pub struct ReceiptVerifyResult { pub valid: Bool pub receiptId: String pub reason: String }` — Outcome of verifying an `AcceptanceReceipt` against expected revision and SHA-256.
+- `pub struct AcceptanceSummary { pub total: I64 pub passed: I64 pub failed: I64 pub allPassed: Bool pub summaryJson: String }` — Aggregated pass/fail summary across a batch of `AcceptanceReceipt` records.
+- `pub fun ScaffoldSwiftUiApp(parentDir: String, appName: String) -> Result[ScaffoldResult,world.OakError]` — Scaffolds a clean SwiftUI app under `<parentDir>/<appName>` containing `Package.swift`,
+- `pub fun BuildXtoolRunPlan(projectDir: String, deviceWord: String, dryRun: Bool) -> Result[XtoolRunPlan,world.OakError]` — Builds a validated `xtool` run plan for `projectDir` targeting a plain `deviceWord`.
+- `pub fun BuildPhysicalIosArgv(action: String, udid: String, artifactOrProjectPath: String, dryRun: Bool, policy: kernel.RoutingPolicy, nodes: List[kernel.NodeDescriptor]) -> Result[List[String],world.OakError]` — Builds safe direct-argv commands for physical iOS workflows (`check`, `run`, `manual`, `export`).
+- `pub fun ComputeAcceptanceReceiptSha256(receiptId: String, target: String, revision: String, artifactSha256: String, verdict: String, executedAtMs: I64) -> String` — Computes the canonical SHA-256 digest sealing an `AcceptanceReceipt` payload.
+- `pub fun BuildAcceptanceReceipt(receiptId: String, target: String, revision: String, artifactSha256: String, verdict: String, executedAtMs: I64) -> Result[AcceptanceReceipt,world.OakError]` — Constructs a sealed `AcceptanceReceipt` after validating inputs and SHA-256 formatting.
+- `pub fun VerifyAcceptanceReceipt(receipt: AcceptanceReceipt, expectedRevision: String, expectedSha256: String) -> ReceiptVerifyResult` — Verifies an `AcceptanceReceipt`'s integrity seal (constant-time via `ssh.VerifyTransferSha256`),
+- `pub fun SummarizeAcceptanceReceipts(receipts: List[AcceptanceReceipt]) -> AcceptanceSummary` — Summarizes a list of `AcceptanceReceipt` entries into counts and canonical RFC 8259 JSON.
+- `pub enum VmRuntimeState { Stopped Starting Running Standby Error }` — Lifecycle state of a managed VM entry in `VmRegistry`.
+- `pub fun VmRuntimeState.Name(self) -> String` — Returns the canonical lowercase name of this VM runtime state.
+- `pub fun VmRuntimeState.Parse(s: String) -> Option[VmRuntimeState]` — Parses a canonical VM runtime state name.
+- `pub fun VmRuntimeState.Eq(self, other: VmRuntimeState) -> Bool`
+- `pub fun VmRuntimeState.ToString(self) -> String`
+- `pub struct VmSpec { pub name: String pub profileName: String pub diskPath: String pub sshAlias: String pub sshHost: String pub sshPort: U16 pub sshUser: String pub qmpSocketPath: String pub state: VmRuntimeState pub createdAtMs: I64 }` — Persisted VM definition and connection metadata.
+- `pub struct VmRegistry { pub schemaVersion: I64 pub vms: List[VmSpec] }` — Registry of managed VM specs serialized as canonical JSON.
+- `pub fun VmRegistry.Empty() -> VmRegistry` — Returns an empty `VmRegistry`.
+- `pub fun VmRegistry.Upsert(var self, spec: VmSpec) -> Result[Unit,world.OakError]` — Inserts or replaces a VM entry by exact `spec.name`.
+- `pub fun VmRegistry.Find(self, name: String) -> Option[VmSpec]` — Finds a registered VM by `name`.
+- `pub fun VmRegistry.Remove(var self, name: String) -> Bool` — Removes a VM entry by `name`, returning `true` if removed.
+- `pub fun VmRegistry.RenderJson(self) -> String` — Serializes this registry as canonical RFC 8259 JSON.
+- `pub struct VmStartPlan { pub vmName: String pub profile: vmm.VmProfile pub hostNotes: List[String] pub backingChainDepth: I64 pub topHeader: vmm.Qcow2Header pub sshHost: String pub sshPort: U16 pub qmpSocketPath: String }` — Validated start plan produced after checking `vmm` profile host constraints,
+- `pub struct GuestOverlayScript { pub name: String pub targetGuestOs: String pub installPath: String pub description: String }` — Metadata entry for a macOS guest driver/agent overlay script.
+- `pub struct GuestOverlayPlan { pub profileName: String pub targetGuestOs: String pub requiresReboot: Bool pub scripts: List[GuestOverlayScript] }` — Structured plan describing macOS guest driver/helper overlay scripts for a VM profile.
+- `pub struct GuestSimctlDispatch { pub hostKey: String pub reusedMuxSlot: Bool pub argv: List[String] }` — Multiplexed SSH dispatch handle and safe `xcrun simctl` argv for guest execution.
+- `pub fun ListVmProfilesJson() -> String` — Returns the JSON catalog of built-in VM profiles directly from `lin-community/vmm`.
+- `pub fun LoadVmRegistry(path: String) -> Result[VmRegistry,world.OakError]` — Loads a `VmRegistry` JSON file from `path` (returns empty registry if file does not exist).
+- `pub fun SaveVmRegistry(path: String, reg: VmRegistry) -> Result[Unit,world.OakError]` — Saves `reg` to `path` as canonical JSON (rejects symlinks).
+- `pub fun BuildVmStartPlan(spec: VmSpec, hostOs: String, hostArch: String, kvmReady: Bool, freeDiskGiB: U64, readHeaderFn: Func(String)->Result[List[U8],vmm.VmmError], maxBackingDepth: I64) -> Result[VmStartPlan,world.OakError]` — Validates VM profile host constraints (`vmm.ValidateProfileHost`), QCOW2 backing chain
+- `pub fun BuildVmStandbyCmd() -> Result[String,world.OakError]` — Encodes a QMP standby (`stop`) wire command using `vmm.EncodeQmpCommand`.
+- `pub fun BuildVmWakeCmd() -> Result[String,world.OakError]` — Encodes a QMP wake (`cont`) wire command using `vmm.EncodeQmpCommand`.
+- `pub fun BuildVmSnapshotCmd(action: String, tag: String) -> Result[String,world.OakError]` — Encodes a QMP snapshot (`save`, `load`, or `delete`) wire command via `vmm.EncodeQmpCommand`.
+- `pub fun NegotiateQmpSession(greetingLine: String, capsReplyLine: String) -> Result[vmm.QmpSession,world.OakError]` — Advances a `vmm.QmpSession` through greeting + capabilities negotiation using incoming lines.
+- `pub fun ResolveVmSshHost(sshConfigText: String, alias: String, homeDir: String, loopbackOnly: Bool) -> Result[ssh.SshHostEntry,world.OakError]` — Parses OpenSSH config text via `ssh.ParseSshConfig`, resolves `alias`, and applies
+- `pub fun VerifyVmArtifactSha256(bytes: Slice[U8], expectedSha256: String) -> Result[String,world.OakError]` — Verifies a VM-transferred artifact's SHA-256 digest in constant time via `ssh.VerifyTransferSha256`.
+- `pub fun InspectQcow2DiskHeader(headerBytes: Slice[U8]) -> Result[vmm.Qcow2Header,world.OakError]` — Inspects a single QCOW2 header buffer directly via `vmm.ParseQcow2Header`.
+- `pub fun BuildGuestOverlayPlan(profileName: String) -> Result[GuestOverlayPlan,world.OakError]` — Returns guest driver overlay script metadata for macOS VM profiles (`macos27-arm64`, `macos26-x64`).
+- `pub fun BuildGuestSimctlArgv(action: String, target: String, extraArgs: List[String]) -> Result[List[String],world.OakError]` — Builds a strictly allowlisted safe direct-argv slice for `xcrun simctl` executed inside a guest VM.
+- `pub fun AcquireGuestSimctlDispatch(pool: ssh.MuxPool, hostKey: String, action: String, target: String, extraArgs: List[String]) -> Result[GuestSimctlDispatch,world.OakError]` — Acquires a multiplexed SSH slot from `pool` (`ssh.MuxPool`) and prepares a safe

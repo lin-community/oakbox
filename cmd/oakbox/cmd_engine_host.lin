@@ -1,0 +1,193 @@
+//! VM profiles, engine compatibility/install/libs, and host tuning CLI commands:
+//! `profiles`, `engine {status, install, check-libs}`, `host tune`.
+
+import oakbox.drivers
+import oakbox.engine
+import oakbox.vm_dev
+import std.fs
+import std.json
+import std.strings
+import vmm
+
+fun ParseEngineBackend(raw: String) -> ?engine.EngineKind {
+	match raw.Trim().ToAsciiLower() {
+		"reims" | "reims-vgpu" => .Some(.ReimsVgpu)
+		_ => engine.EngineKind.Parse(raw)
+	}
+}
+
+fun CmdProfiles(a: CliArgs) -> I64 {
+	let raw = vm_dev.ListVmProfilesJson()
+	let profiles = vmm.BuiltinVmProfiles()
+	let out: Map[String, json.Value] = [:]
+	match json.Parse(raw) {
+		.Ok(v) => out.Set("profiles", v)
+		.Err(_) => out.Set("profiles", json.Value.Arr([]))
+	}
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("count", json.Value.Int(profiles.Len()))
+	let names: List[String] = []
+	for p in profiles {
+		names.Push(p.name)
+	}
+	EmitOk(a.jsonMode, out, "VM profiles (" + profiles.Len().ToString() + "): " + JoinStrings(names, ", "))
+}
+
+fun CmdEngine(rawArgs: List[String]) -> I64 {
+	if rawArgs.Len() == 0 {
+		return EmitFail(
+			false,
+			2,
+			"InvalidInput",
+			"usage: oakbox engine <status|install|check-libs> [--backend x86sim|reims|xtool|qemu] [--dry-run] [--json]",
+			[:],
+		)
+	}
+	let sub = rawArgs[0]
+	let a = ParseCliArgs(SliceArgs(rawArgs, 1))
+	let installRoot = FlagStr(a, "dir", a.homeDir + "/engines")
+	match sub {
+		"status" => {
+			let statuses: List[engine.EngineStatus] = if let .Some(bStr) = FlagOpt(a, "backend") {
+				match ParseEngineBackend(bStr) {
+					.Some(k) => [engine.CheckEngineStatus(k, installRoot)]
+					.None => return EmitFail(a.jsonMode, 2, "InvalidInput", "unknown engine backend: " + bStr, [:])
+				}
+			} else {
+				engine.CheckAllEngineStatuses(installRoot)
+			}
+			let out: Map[String, json.Value] = match json.Parse(engine.RenderEnginesJson(statuses)) {
+				.Ok(.Obj(m)) => m
+				_ => [:]
+			}
+			var installedCount: I64 = 0
+			for st in statuses {
+				if st.installed {
+					installedCount += 1
+				}
+			}
+			out.Set("ok", json.Value.Bool(true))
+			out.Set("installed_count", json.Value.Int(installedCount))
+			out.Set("total", json.Value.Int(statuses.Len()))
+			EmitOk(
+				a.jsonMode,
+				out,
+				"engine status: " + installedCount.ToString() + "/" + statuses.Len().ToString() + " installed",
+			)
+		}
+		"install" => {
+			let bStr = FlagStr(a, "backend", if a.positionals.Len() > 0 {
+				a.positionals[0]
+			} else {
+				"x86sim"
+			})
+			let kind = match ParseEngineBackend(bStr) {
+				.Some(k) => k
+				.None => return EmitFail(a.jsonMode, 2, "InvalidInput", "unknown engine backend: " + bStr, [:])
+			}
+			let baseline = engine.FindEngineBaseline(kind)
+			let dryRun = FlagBool(a, "dry-run") || FlagOpt(a, "url") == .None
+			let url = FlagStr(
+				a,
+				"url",
+				"https://github.com/lin-community/oakbox/releases/download/v" + CLI_VERSION +
+					"/" + kind.Name() + ".tar.gz",
+			)
+			let sha = FlagStr(a, "sha256", baseline.pinnedSha256)
+			let plan = match engine.PlanEngineInstall(kind, url, sha, installRoot, dryRun) {
+				.Ok(p) => p
+				.Err(e) => return EmitOakErr(a.jsonMode, e)
+			}
+			let out: Map[String, json.Value] = [:]
+			out.Set("ok", json.Value.Bool(true))
+			out.Set("engine", json.Value.Str(plan.kind.Name()))
+			out.Set("download_url", json.Value.Str(plan.downloadUrl))
+			out.Set("expected_sha256", json.Value.Str(plan.expectedSha256))
+			out.Set("install_dir", json.Value.Str(plan.installDir))
+			out.Set("stage_dir", json.Value.Str(plan.swapPlan.stageDir))
+			out.Set("backup_dir", json.Value.Str(plan.swapPlan.backupDir))
+			out.Set("dry_run", json.Value.Bool(plan.dryRun))
+			out.Set("steps", StrListToJson(plan.steps))
+			out.Set("rollback_steps", StrListToJson(plan.swapPlan.rollbackSteps))
+			EmitOk(a.jsonMode, out, "engine install plan (" + plan.kind.Name() + ", dry_run=" + plan.dryRun.ToString() +
+				") -> " + plan.installDir)
+		}
+		"check-libs" => {
+			let bStr = FlagStr(a, "backend", "x86sim")
+			let kind = match ParseEngineBackend(bStr) {
+				.Some(k) => k
+				.None => return EmitFail(a.jsonMode, 2, "InvalidInput", "unknown engine backend: " + bStr, [:])
+			}
+			let st = engine.CheckEngineStatus(kind, installRoot)
+			let binPath = FlagStr(a, "binary", if st.binaryPath.Len() > 0 {
+				st.binaryPath
+			} else {
+				installRoot + "/" + kind.Name() + "/bin/" + engine.FindEngineBaseline(kind).binaryName
+			})
+			let argv = match engine.CheckEngineLibsArgv(drivers.HostOsName(), binPath) {
+				.Ok(v) => v
+				.Err(e) => return EmitOakErr(a.jsonMode, e)
+			}
+			let out: Map[String, json.Value] = [:]
+			out.Set("ok", json.Value.Bool(true))
+			out.Set("engine", json.Value.Str(kind.Name()))
+			out.Set("binary_path", json.Value.Str(binPath))
+			out.Set("host_os", json.Value.Str(drivers.HostOsName()))
+			out.Set("argv", StrListToJson(argv))
+			EmitOk(a.jsonMode, out, "check-libs argv: " + JoinStrings(argv, " "))
+		}
+		_ => EmitFail(a.jsonMode, 2, "InvalidInput", "unknown engine subcommand: " + sub, [:])
+	}
+}
+
+fun CmdHost(rawArgs: List[String]) -> I64 {
+	if rawArgs.Len() == 0 {
+		return EmitFail(
+			false,
+			2,
+			"InvalidInput",
+			"usage: oakbox host tune [--profile name] [--apply] [--dir path] [--json]",
+			[:],
+		)
+	}
+	let sub = rawArgs[0]
+	let a = ParseCliArgs(SliceArgs(rawArgs, 1))
+	if sub != "tune" {
+		return EmitFail(a.jsonMode, 2, "InvalidInput", "unknown host subcommand (expected tune): " + sub, [:])
+	}
+	let profileName = FlagStr(a, "profile", "macos26-x64")
+	let baseDir = FlagStr(a, "dir", a.homeDir)
+	let freeGiB = FlagInt(a, "free-disk-gib", 120) as U64
+	let res = match engine.AuditLiveHostForProfile(profileName, freeGiB, baseDir) {
+		.Ok(r) => r
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let out: Map[String, json.Value] = match json.Parse(engine.RenderHostTuneJson(res)) {
+		.Ok(.Obj(m)) => m
+		_ => [:]
+	}
+	let applied = FlagBool(a, "apply")
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("applied_userspace", json.Value.Bool(applied))
+	if applied {
+		let envSh = match engine.BuildUserShaderCacheEnvSh(baseDir) {
+			.Ok(s) => s
+			.Err(e) => return EmitOakErr(a.jsonMode, e)
+		}
+		let cacheRoot = baseDir + "/shader-cache"
+		for d in [cacheRoot + "/mesa", cacheRoot + "/gl", cacheRoot + "/xdg"] {
+			match fs.EnsureDir(d) {
+				.Ok(_) => {}
+				.Err(e) => return EmitFail(a.jsonMode, 2, "IoError", "mkdir shader cache failed: " + e.ToString(), out)
+			}
+		}
+		match fs.WriteText(res.shaderCacheEnvPath, envSh) {
+			.Ok(_) => {}
+			.Err(e) => return EmitFail(a.jsonMode, 2, "IoError", "write shader env.sh failed: " + e.ToString(), out)
+		}
+	}
+	let summary = "host tune (" + res.hostOs + "/" + res.hostArch + ", profile=" + res.profileName +
+		", compatible=" + res.profileCompatible.ToString() + ", score=" +
+		res.tuning.score.ToString() + ", applied=" + applied.ToString() + ")"
+	EmitOk(a.jsonMode, out, summary)
+}

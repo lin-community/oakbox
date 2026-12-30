@@ -1,0 +1,303 @@
+//! Unit tests for `oakbox.vm_dev` (`V5`): `vmm` profiles & QCOW2 backing-chain validation,
+//! QMP standby/wake/snapshot commands & session handshake, `ssh` config/MuxPool/SSRF guard,
+//! safe `xcrun simctl` argv dispatch, macOS 27 guest overlay plan, `ScaffoldSwiftUiApp`
+//! (with overwrite/traversal rejection), `physical-ios` Apple-hardware guardrail, and
+//! tamper-evident `AcceptanceReceipt` verification.
+
+@file:When(BuildTarget.IS_TEST)
+
+import oakbox.kernel
+import ssh
+import std.fs
+import std.json
+import std.testing
+import vmm
+
+@Test
+fun TestVmRegistryProfilesQcow2StartPlanAndQmp(t: ^testing.Test) {
+	// 1. Builtin profiles catalog from vmm
+	let profilesJson = ListVmProfilesJson()
+	t.Assert(json.Parse(profilesJson).IsOk(), "ListVmProfilesJson must emit valid JSON")
+	t.Assert(profilesJson.Contains("macos27-arm64"), "profiles JSON must contain macos27-arm64")
+
+	// 2. Registry save/load roundtrip
+	let tmp = t.TempDir()
+	let regPath = tmp + "/vms.json"
+	var reg = VmRegistry.Empty()
+	let spec = VmSpec{
+		name: "mac-arm-dev"
+		profileName: "macos27-arm64"
+		diskPath: "/var/lib/oakbox/vms/overlay.qcow2"
+		sshAlias: "mac-dev"
+		sshHost: "127.0.0.1"
+		sshPort: 2222u16
+		sshUser: "developer"
+		qmpSocketPath: "/var/run/oakbox/mac-arm-dev.qmp"
+		state: .Stopped
+		createdAtMs: 1700000000000
+	}
+	t.Assert(reg.Upsert(spec).IsOk(), "Upsert VM spec")
+	t.Assert(SaveVmRegistry(regPath, reg).IsOk(), "SaveVmRegistry")
+
+	let loaded = match LoadVmRegistry(regPath) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("LoadVmRegistry failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(loaded.vms.Len() == 1, "loaded registry must contain 1 VM")
+	let found = loaded.Find("mac-arm-dev")
+	t.Assert(found != .None, "Find must locate mac-arm-dev")
+
+	// 3. Valid 2-layer QCOW2 chain + start plan
+	let baseHdr = vmm.BuildMinimalQcow2Header(3u32, 16u32, 68719476736u64, "")
+	let overlayHdr = vmm.BuildMinimalQcow2Header(3u32, 16u32, 68719476736u64, "base.qcow2")
+	let inspected = match InspectQcow2DiskHeader(overlayHdr.AsSlice()) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail("InspectQcow2DiskHeader failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(inspected.backingFile == "base.qcow2", "overlay backingFile must be base.qcow2")
+
+	let readOk: (String) -> List[U8] ! vmm.VmmError = (path) => {
+		if path == "/var/lib/oakbox/vms/overlay.qcow2" {
+			.Ok(overlayHdr)
+		} else if path == "/var/lib/oakbox/vms/base.qcow2" {
+			.Ok(baseHdr)
+		} else {
+			.Err(vmm.NewVmmError(.NotFound, "missing disk: " + path))
+		}
+	}
+	let startPlan = match BuildVmStartPlan(spec, "macos", "arm64", false, 120u64, readOk, 4) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("BuildVmStartPlan failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(startPlan.backingChainDepth == 2, "2-layer QCOW2 chain depth must be 2")
+	t.Assert(startPlan.hostNotes.Len() >= 1, "macos27-arm64 must carry Apple hardware SLA note")
+
+	// 4. Reject traversal in QCOW2 backing file and SSRF metadata SSH host
+	let badOverlay = vmm.BuildMinimalQcow2Header(3u32, 16u32, 68719476736u64, "../../etc/passwd")
+	let readBad: (String) -> List[U8] ! vmm.VmmError = (_) => .Ok(badOverlay)
+	t.Assert(
+		BuildVmStartPlan(spec, "macos", "arm64", false, 120u64, readBad, 4).IsErr(),
+		"QCOW2 traversal backing path must be rejected",
+	)
+
+	var ssrfSpec = spec
+	ssrfSpec.sshHost = "169.254.169.254"
+	t.Assert(
+		BuildVmStartPlan(ssrfSpec, "macos", "arm64", false, 120u64, readOk, 4).IsErr(),
+		"SSRF cloud metadata SSH host must be blocked",
+	)
+
+	// 5. QMP standby/wake/snapshot commands + QmpSession state machine
+	let standbyWire = match BuildVmStandbyCmd() {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail("BuildVmStandbyCmd failed: " + e.ToString())
+			return
+		}
+	}
+	let wakeWire = match BuildVmWakeCmd() {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail("BuildVmWakeCmd failed: " + e.ToString())
+			return
+		}
+	}
+	let snapWire = match BuildVmSnapshotCmd("save", "clean-boot-1") {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail("BuildVmSnapshotCmd failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(standbyWire.Contains(#""stop""#), "standby command must encode stop")
+	t.Assert(wakeWire.Contains(#""cont""#), "wake command must encode cont")
+	t.Assert(snapWire.Contains("savevm clean-boot-1"), "snapshot command must encode savevm")
+	t.Assert(BuildVmSnapshotCmd("save", "bad;rm").IsErr(), "unsafe snapshot tag must be rejected")
+
+	let greeting = #"{"QMP":{"version":{"qemu":{"major":9,"minor":0,"micro":0},"package":""},"capabilities":["oob"]}}"#
+	var sess = match NegotiateQmpSession(greeting, #"{"return":{}}"#) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("NegotiateQmpSession failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(sess.BeginCommand(.Stop).IsOk(), "QmpSession BeginCommand(Stop)")
+	t.Assert(sess.OnResponse(#"{"return":{}}"#).IsOk(), "QmpSession OnResponse(Stop)")
+	t.Assert(!sess.running && sess.statusText == "paused", "VM session must transition to paused")
+	t.Assert(sess.BeginCommand(.Cont).IsOk(), "QmpSession BeginCommand(Cont)")
+	t.Assert(sess.OnResponse(#"{"return":{}}"#).IsOk(), "QmpSession OnResponse(Cont)")
+	t.Assert(sess.running && sess.statusText == "running", "VM session must transition to running")
+}
+
+@Test
+fun TestSshConfigMuxGuestSimctlAndOverlayPlan(t: ^testing.Test) {
+	let sshCfg = """
+		Host mac-vm
+		  HostName 127.0.0.1
+		  User dev
+		  Port 2222
+		  IdentityFile ~/.ssh/id_oakbox
+
+		"""
+	let resolved = match ResolveVmSshHost(sshCfg, "mac-vm", "/home/dev", true) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail("ResolveVmSshHost failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(resolved.hostName == "127.0.0.1" && resolved.port == 2222u16, "resolved SSH host & port")
+	t.Assert(
+		resolved.identityFiles.Len() == 1 && resolved.identityFiles[0] == "/home/dev/.ssh/id_oakbox",
+		"tilde expansion",
+	)
+
+	let metaCfg = "Host evil\n  HostName 169.254.169.254\n  Port 22\n"
+	t.Assert(ResolveVmSshHost(metaCfg, "evil", "/home/dev", false).IsErr(), "metadata host must fail SSRF guard")
+
+	// MuxPool + BuildGuestSimctlArgv
+	let pool = ssh.MuxPool.New(ssh.MuxPoolConfig{ maxIdlePerHost: 2; maxActiveTotal: 4 })
+	let dispatch1 = match AcquireGuestSimctlDispatch(pool, "mac-vm:2222", "screenshot", "booted", ["/tmp/out.png"]) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("AcquireGuestSimctlDispatch failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(!dispatch1.reusedMuxSlot, "first slot acquisition is fresh")
+	t.Assert(
+		dispatch1.argv[0] == "xcrun" && dispatch1.argv[1] == "simctl" && dispatch1.argv[2] == "screenshot",
+		"simctl argv",
+	)
+	t.Assert(pool.ReleaseSlot("mac-vm:2222", true).IsOk(), "release reusable slot")
+
+	let dispatch2 = match AcquireGuestSimctlDispatch(pool, "mac-vm:2222", "list", "", ["devices", "--json"]) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("second AcquireGuestSimctlDispatch failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(dispatch2.reusedMuxSlot, "second slot acquisition must reuse idle mux slot")
+	t.Assert(pool.ReleaseSlot("mac-vm:2222", true).IsOk(), "release second slot")
+
+	t.Assert(BuildGuestSimctlArgv("erase", "all", []).IsErr(), "disallowed simctl action 'erase' must fail")
+	t.Assert(BuildGuestSimctlArgv("boot", "booted;rm -rf /", []).IsErr(), "injection in simctl target must fail")
+	t.Assert(
+		BuildGuestSimctlArgv("get_app_container", "booted", ["dev.oakbox.demo", "data"]).IsOk(),
+		"get_app_container allowed",
+	)
+
+	// Guest overlay plan
+	let overlay = match BuildGuestOverlayPlan("macos27-arm64") {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail("BuildGuestOverlayPlan failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(overlay.scripts.Len() == 3 && overlay.requiresReboot, "macos27 overlay must include 3 scripts")
+	t.Assert(BuildGuestOverlayPlan("linux-kvm-x64").IsErr(), "non-macOS profile must not build macOS overlay")
+
+	// Transfer SHA-256 verification via ssh
+	let blob = "guest-overlay-payload"
+	let digest = ssh.Sha256Hex(blob.Bytes())
+	t.Assert(VerifyVmArtifactSha256(blob.Bytes(), digest).IsOk(), "VerifyVmArtifactSha256 valid")
+	t.Assert(VerifyVmArtifactSha256("tampered".Bytes(), digest).IsErr(), "VerifyVmArtifactSha256 tampered")
+}
+
+@Test
+fun TestScaffoldSwiftUiXtoolPhysicalIosAndAcceptanceReceipts(t: ^testing.Test) {
+	let tmp = t.TempDir()
+
+	// 1. ScaffoldSwiftUiApp creates Package.swift, Sources/<App>App.swift, Info.plist and rejects overwrite/traversal
+	let res = match ScaffoldSwiftUiApp(tmp, "OakDemo") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("ScaffoldSwiftUiApp failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(res.createdFiles.Len() == 3, "expected 3 scaffolded files")
+	t.Assert(fs.Exists(res.projectDir + "/Package.swift"), "Package.swift must exist")
+	t.Assert(fs.Exists(res.projectDir + "/Sources/OakDemoApp.swift"), "OakDemoApp.swift must exist")
+	t.Assert(fs.Exists(res.projectDir + "/Info.plist"), "Info.plist must exist")
+
+	t.Assert(ScaffoldSwiftUiApp(tmp, "OakDemo").IsErr(), "duplicate scaffold overwrite must be rejected")
+	t.Assert(ScaffoldSwiftUiApp(tmp, "../Escape").IsErr(), "traversal appName must be rejected")
+	t.Assert(ScaffoldSwiftUiApp(tmp + "/../escape", "ValidApp").IsErr(), "traversal parentDir must be rejected")
+
+	// 2. Xtool run plan
+	let runPlan = match BuildXtoolRunPlan(res.projectDir, "iphone", true) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("BuildXtoolRunPlan failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(runPlan.dryRun && runPlan.argv[0] == "xtool", "xtool dry-run argv")
+
+	// 3. Physical iOS Apple-hardware policy guardrail
+	let policy = kernel.RoutingPolicy.Default()
+	let linuxOnlyNodes: List[kernel.NodeDescriptor] = [
+		kernel.NodeDescriptor{ id: "linux-kvm-1"; provenance: .LinuxKvm; available: true },
+	]
+	let appleNodes: List[kernel.NodeDescriptor] = [
+		kernel.NodeDescriptor{ id: "linux-kvm-1"; provenance: .LinuxKvm; available: true },
+		kernel.NodeDescriptor{ id: "mac-studio-1"; provenance: .AppleHardware; available: true },
+	]
+
+	t.Assert(
+		BuildPhysicalIosArgv("export", "00008140-00112233", res.projectDir, true, policy, linuxOnlyNodes).IsErr(),
+		"physical-ios export must fail closed without genuine AppleHardware node",
+	)
+	let exportArgv = match BuildPhysicalIosArgv("export", "00008140-00112233", res.projectDir, true, policy, appleNodes) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("physical-ios export with Apple node failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(
+		exportArgv[0] == "oakbox-ios" && exportArgv[2] == "export",
+		"export argv must succeed with AppleHardware node",
+	)
+	t.Assert(
+		BuildPhysicalIosArgv("check", "00008140-00112233", "", false, policy, linuxOnlyNodes).IsOk(),
+		"physical-ios check does not require signing provenance",
+	)
+
+	// 4. Acceptance receipts & tamper rejection
+	let artSha = ssh.Sha256Hex("built-ios-app-bundle".Bytes())
+	let receipt = match BuildAcceptanceReceipt("rcpt-001", "iphone-sim", "rev-abc123", artSha, "pass", 1700000100000) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("BuildAcceptanceReceipt failed: " + e.ToString())
+			return
+		}
+	}
+	let okVer = VerifyAcceptanceReceipt(receipt, "rev-abc123", artSha)
+	t.Assert(okVer.valid, "valid acceptance receipt must verify")
+
+	let wrongRev = VerifyAcceptanceReceipt(receipt, "rev-other", artSha)
+	t.Assert(!wrongRev.valid, "revision mismatch must fail verification")
+
+	var tampered = receipt
+	tampered.artifactSha256 = ssh.Sha256Hex("tampered-bundle".Bytes())
+	let tamperVer = VerifyAcceptanceReceipt(tampered, "rev-abc123", tampered.artifactSha256)
+	t.Assert(!tamperVer.valid, "tampered receipt payload must fail seal verification")
+
+	let summary = SummarizeAcceptanceReceipts([receipt, tampered])
+	t.Assert(summary.total == 2 && summary.passed == 1 && summary.failed == 1 && !summary.allPassed, "summary counts")
+	t.Assert(json.Parse(summary.summaryJson).IsOk(), "summaryJson must be valid JSON")
+}

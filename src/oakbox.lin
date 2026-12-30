@@ -1,6 +1,7 @@
-//! `oakbox` (橡盒): 100% Pure-Lin deterministic verification sandbox library (`simbox` parity).
+//! `oakbox` (橡盒): 100% Pure-Lin deterministic verification sandbox library (`simbox` parity)
+//! & Linux-without-Mac iOS/macOS orchestration (`v0.2.0`, 10 acyclic subpackages, zero FFI).
 //!
-//! ## Strict Acyclic Package DAG (Zero FFI)
+//! ## Strict Acyclic Package DAG (10/10 Subpackages, Zero FFI)
 //! - `oakbox.kernel`: 13-step routing policy + immutable Apple-hardware guardrails, append-only
 //!   CRC32+SHA-256 `FileJournal` device leases with revision/generation fencing, digest-only
 //!   constant-time capability `GrantStore`, and safe archive preflight + canonical dual hashing.
@@ -12,14 +13,23 @@
 //! - `oakbox.verify`: pure-Lin SQLite3 + WAL reader & query evaluator, XML & `bplist00` plist,
 //!   unified semantic `DiffWorlds` / `DiffPngBytes`, SHA-256-pinned `.oakspec` oracle (10 invariants),
 //!   differential `RunEquiv`, 1-minimal `ddmin` `ShrinkTrace`, and monotone `BisectHistory`.
-//! - `oakbox.drivers`: unified `SandboxDriver` (`local`, `android`, `mac-native`, `harmony`, `qemu-vm`),
-//!   `ProbeHostDrivers`, `DriverRoute`, and `PlayMotion`.
+//! - `oakbox.drivers`: unified `SandboxDriver` (`local`, `android`, `mac-native`, `harmony`, `qemu-vm`,
+//!   `linux-x86sim`, `linux-kvm-vm`), `ProbeHostDrivers`, `DriverRoute`, and `PlayMotion`.
 //! - `oakbox.fabric`: `oakbox.toml` v1 parser & `FabricInit`, `FabricNodes`/`Route`/`Plan`/`Up`/`Status`/`Down`,
 //!   `WorkflowList`/`Run`, `ArtifactStore`, `EvaluateSweep`/`RenderSweepHtml`, `.oakstate` archives,
 //!   and `simlock`/`maestro`/`agent-device` interop helpers.
 //! - `oakbox.mesh`: fail-closed `smart-http` `MeshBroker`, outbound-polling `MeshWorkerClient`,
 //!   digest-only `0600` node store, one-time join codes, and RFC 9110 `ETag` / `304 Not Modified`.
 //! - `oakbox.mcp_server`: 19-tool Pure-Lin MCP stdio server (`simbox mcp` parity) on `lin-community/mcp`.
+//! - `oakbox.engine`: engine compatibility baselines (`x86sim`, `reims-vgpu`, `xtool`, `qemu`),
+//!   fail-closed SHA-256 install planning & atomic dir swap, and `sysinfo@0.2.0`/`vmm@0.2.0` host tuning.
+//! - `oakbox.x86sim`: plain-word simulator presets, dry-run setup plans, safe direct-argv builders,
+//!   PNG non-blank screenshot verification, and `TurboPool` cgroup v2 freeze/thaw + Mach-O preflight.
+//! - `oakbox.vm_dev`: VM registry, `vmm@0.2.0` profile/QCOW2/QMP & `ssh@0.2.0` config/mux orchestration,
+//!   SwiftUI-on-Linux scaffolder (`xtool`), policy-guarded `physical-ios`, and acceptance receipts.
+
+/// Current `oakbox` library semantic version.
+pub const VERSION: String = "0.2.0"
 
 // --- oakbox.kernel ---
 pub import oakbox.kernel {
@@ -136,7 +146,6 @@ pub import oakbox.world {
 	TcpRelayConfig
 	TraceEvent
 	TruncateBodyBytes
-	VERSION
 	ValidateLabel
 	ValidateLoopbackHost
 	ValidateLoopbackTarget
@@ -263,6 +272,8 @@ pub import oakbox.drivers {
 	DriverSnapshotRef
 	HostCommandOutput
 	HostOsName
+	LinuxX86SimCapture
+	LinuxX86SimRestore
 	LocalCapture
 	LocalFork
 	LocalRestore
@@ -275,6 +286,8 @@ pub import oakbox.drivers {
 	MotionStepResult
 	NewAndroidDriver
 	NewHarmonyDriver
+	NewLinuxKvmVmDriver
+	NewLinuxX86SimDriver
 	NewLocalDriver
 	NewMacNativeDriver
 	ParseAdbDevicesOutput
@@ -393,8 +406,100 @@ pub import oakbox.mcp_server {
 	MCP_TOOL_NAMES
 	NewOakboxMcpHandle
 	NewOakboxMcpServer
+	OAKBOX_SUBPACKAGES
+	OAKBOX_VERSION
 	OakboxMcpConfig
 	OakboxMcpHandle
 	OakboxMcpSession
 	ServeOakboxMcpStdio
+}
+
+// --- oakbox.engine ---
+pub import oakbox.engine {
+	AtomicDirSwapPlan
+	AuditHostForProfile
+	AuditLiveHostForProfile
+	BuildUserShaderCacheEnvSh
+	BuiltinEngineBaselines
+	CheckAllEngineStatuses
+	CheckEngineLibsArgv
+	CheckEngineStatus
+	EngineCompatBaseline
+	EngineInstallPlan
+	EngineKind
+	EngineStatus
+	ExecuteAtomicDirSwap
+	FindEngineBaseline
+	HostTuneAction
+	HostTuneResult
+	PlanAtomicDirSwap
+	PlanEngineInstall
+	PlanHostTuneApply
+	RenderEnginesJson
+	RenderHostTuneJson
+	VerifyEngineArtifactSha256
+}
+
+// --- oakbox.x86sim ---
+pub import oakbox.x86sim {
+	BuildCgroupFreezeWrite
+	BuildNativeBootArgv
+	BuildNativeCreateArgv
+	BuildNativeDeleteArgv
+	BuildNativeShutdownArgv
+	BuildScreenshotArgv
+	BuildSetupPlan
+	CgroupFreezeWritePlan
+	MachoPreflightResult
+	PreflightSimulatorBinary
+	ResolveDeviceWord
+	ResolveX86SimPaths
+	ScreenshotCheckResult
+	SimDeviceKind
+	SimDevicePreset
+	SimDeviceRecord
+	TurboPool
+	TurboPoolEntry
+	TurboPoolState
+	VerifyScreenshotPngBytes
+	X86SimPaths
+	X86SimSetupPlan
+	X86SimSetupStep
+}
+
+// --- oakbox.vm_dev ---
+pub import oakbox.vm_dev {
+	AcceptanceReceipt
+	AcceptanceSummary
+	AcquireGuestSimctlDispatch
+	BuildAcceptanceReceipt
+	BuildGuestOverlayPlan
+	BuildGuestSimctlArgv
+	BuildPhysicalIosArgv
+	BuildVmSnapshotCmd
+	BuildVmStandbyCmd
+	BuildVmStartPlan
+	BuildVmWakeCmd
+	BuildXtoolRunPlan
+	ComputeAcceptanceReceiptSha256
+	GuestOverlayPlan
+	GuestOverlayScript
+	GuestSimctlDispatch
+	InspectQcow2DiskHeader
+	ListVmProfilesJson
+	LoadVmRegistry
+	NegotiateQmpSession
+	ReceiptVerifyResult
+	ResolveVmSshHost
+	SaveVmRegistry
+	ScaffoldResult
+	ScaffoldSwiftUiApp
+	SummarizeAcceptanceReceipts
+	VerifyAcceptanceReceipt
+	VerifyVmArtifactSha256
+	VmRegistry
+	VmRuntimeState
+	VmSpec
+	VmStartPlan
+	XtoolRunPlan
 }

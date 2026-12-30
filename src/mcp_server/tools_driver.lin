@@ -21,7 +21,7 @@ fun RegisterDriverTools(server: mcp.McpServer, session: OakboxMcpSession) -> Uni
 	try RegisterToolChecked(
 		server,
 		"driver_devices",
-		"Probe host driver toolchains (local, adb, emulator, xcrun simctl, hdc, qemu-system, sqlite3) with licensing & limits notices.",
+		"Probe host driver toolchains (local, adb, emulator, xcrun simctl, hdc, qemu-system, linux-x86sim, xtool, linux-kvm-vm, sqlite3) with licensing & limits notices.",
 		#"{"type":"object","properties":{},"additionalProperties":false}"#,
 		{ (args) => .Ok(HandleDriverDevices(session, args)) },
 	)
@@ -179,6 +179,16 @@ fun BuildDriver(
 				deviceId,
 				homeDir,
 				drivers.VmLaunchConfig{ arch: "x86_64"; diskImage: "disk.qcow2" },
+				1u64,
+			)
+			.Ok(q.driver)
+		}
+		.LinuxX86Sim => .Ok(drivers.NewLinuxX86SimDriver(deviceId, target, homeDir))
+		.LinuxKvmVm => {
+			let q = drivers.NewLinuxKvmVmDriver(
+				deviceId,
+				homeDir,
+				drivers.VmLaunchConfig{ arch: "x86_64"; accel: .Kvm; diskImage: "disk.qcow2" },
 				1u64,
 			)
 			.Ok(q.driver)

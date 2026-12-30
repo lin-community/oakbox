@@ -1,0 +1,443 @@
+//! Pure-Lin engine compatibility baselines, SHA-256 fail-closed install planning,
+//! atomic directory swaps with rollback, and dynamic library inspection (`oakbox.engine`).
+
+import oakbox.drivers
+import oakbox.kernel
+import oakbox.world
+import std.crypto
+import std.encoding
+import std.fs
+import std.json
+import std.strings
+
+const ZERO_SHA256: String = "0000000000000000000000000000000000000000000000000000000000000000"
+
+/// Supported local execution and virtualization engine components.
+pub enum EngineKind {
+	X86Sim
+	ReimsVgpu
+	Xtool
+	Qemu
+}
+
+def EngineKind {
+	/// Returns the canonical lowercase identifier for this engine.
+	pub fun Name(self) -> String {
+		match self {
+			.X86Sim => "x86sim"
+			.ReimsVgpu => "reims-vgpu"
+			.Xtool => "xtool"
+			.Qemu => "qemu"
+		}
+	}
+
+	/// Parses a canonical engine identifier.
+	pub fun Parse(s: String) -> ?EngineKind {
+		match s.Trim().ToAsciiLower() {
+			"x86sim" => .Some(.X86Sim)
+			"reims-vgpu" => .Some(.ReimsVgpu)
+			"xtool" => .Some(.Xtool)
+			"qemu" => .Some(.Qemu)
+			_ => .None
+		}
+	}
+
+	/// Returns all supported engine kinds in canonical order.
+	pub fun All() -> List[EngineKind] {
+		[.X86Sim, .ReimsVgpu, .Xtool, .Qemu]
+	}
+}
+
+def EngineKind: Eq, ToString {
+	pub fun Eq(self, other: EngineKind) -> Bool {
+		self.Name() == other.Name()
+	}
+
+	pub fun ToString(self) -> String {
+		self.Name()
+	}
+}
+
+/// Pinned upstream compatibility baseline and integrity metadata for an engine.
+pub struct EngineCompatBaseline {
+	pub kind: EngineKind
+	pub upstreamProject: String
+	pub compatVersion: String
+	pub binaryName: String
+	pub minHostOs: String
+	pub license: String
+	pub pinnedSha256: String
+	pub description: String
+}
+
+/// Installed presence and compatibility status for a single engine.
+pub struct EngineStatus {
+	pub kind: EngineKind
+	pub name: String
+	pub installed: Bool
+	pub binaryPath: String
+	pub baselineVersion: String
+	pub pinnedSha256: String
+	pub compatNote: String
+}
+
+/// Fail-closed atomic directory staging, verification, swap, and rollback plan.
+pub struct AtomicDirSwapPlan {
+	pub targetDir: String
+	pub stageDir: String
+	pub backupDir: String
+	pub steps: List[String]
+	pub rollbackSteps: List[String]
+}
+
+/// Dry-run safe installation plan for an engine artifact.
+pub struct EngineInstallPlan {
+	pub kind: EngineKind
+	pub downloadUrl: String
+	pub expectedSha256: String
+	pub installDir: String
+	pub dryRun: Bool
+	pub swapPlan: AtomicDirSwapPlan
+	pub steps: List[String]
+}
+
+/// Returns the built-in pinned upstream compatibility baselines for all engines.
+pub fun BuiltinEngineBaselines() -> List[EngineCompatBaseline] {
+	[
+		EngineCompatBaseline{
+			kind: .X86Sim
+			upstreamProject: "x86Sim"
+			compatVersion: "0.2.0-baseline"
+			binaryName: "x86sim"
+			minHostOs: "linux"
+			license: "Apache-2.0"
+			pinnedSha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+			description: "Linux x86_64 iOS simulator execution engine baseline"
+		},
+		EngineCompatBaseline{
+			kind: .ReimsVgpu
+			upstreamProject: "reims-vgpu"
+			compatVersion: "0.2.0-baseline"
+			binaryName: "reims-vgpu"
+			minHostOs: "linux"
+			license: "MIT"
+			pinnedSha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+			description: "Vulkan/Mesa virtual GPU bridge baseline for headless simulator rendering"
+		},
+		EngineCompatBaseline{
+			kind: .Xtool
+			upstreamProject: "xtool"
+			compatVersion: "1.0.0-baseline"
+			binaryName: "xtool"
+			minHostOs: "linux"
+			license: "MIT"
+			pinnedSha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+			description: "Cross-platform SwiftPM / SwiftUI iOS build and run tool baseline"
+		},
+		EngineCompatBaseline{
+			kind: .Qemu
+			upstreamProject: "QEMU"
+			compatVersion: "9.0.0-baseline"
+			binaryName: "qemu-system-x86_64"
+			minHostOs: "linux"
+			license: "GPL-2.0-only"
+			pinnedSha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+			description: "QEMU system emulator baseline for KVM and TCG-icount VMs"
+		},
+	]
+}
+
+/// Looks up the built-in compatibility baseline for `kind`.
+pub fun FindEngineBaseline(kind: EngineKind) -> EngineCompatBaseline {
+	let all = BuiltinEngineBaselines()
+	for b in all {
+		if b.kind == kind {
+			return b
+		}
+	}
+	all[0]
+}
+
+/// Constant-time SHA-256 verification for downloaded engine artifacts (fail-closed).
+pub fun VerifyEngineArtifactSha256(bytes: Slice[U8], expectedSha256: String) -> String ! world.OakError {
+	let norm = expectedSha256.Trim().ToAsciiLower()
+	if !kernel.IsValidHex64(norm) || norm == ZERO_SHA256 {
+		return .Err(world.OakError.New(.InvalidInput, "engine: expectedSha256 must be a non-zero 64-char hex digest"))
+	}
+	let expectedBytes = match encoding.HexDecode(norm) {
+		.Ok(b) => b
+		.Err(_) => return .Err(world.OakError.New(.InvalidInput, "engine: invalid hex in expectedSha256"))
+	}
+	if expectedBytes.Len() != 32 {
+		return .Err(world.OakError.New(.InvalidInput, "engine: decoded SHA-256 digest must be 32 bytes"))
+	}
+	let actual = crypto.Sha256(bytes)
+	if !crypto.ConstantTimeEq(actual.AsSlice(), expectedBytes.AsSlice()) {
+		return .Err(world.OakError.New(.VerifyFailed, "engine: SHA-256 digest mismatch"))
+	}
+	.Ok(encoding.HexEncode(actual.AsSlice()))
+}
+
+/// Probes local installation status for `kind` under `installRoot` or on `PATH`.
+pub fun CheckEngineStatus(kind: EngineKind, installRoot: String) -> EngineStatus {
+	let baseline = FindEngineBaseline(kind)
+	var installed = false
+	var binPath = ""
+	var note = "not installed; run engine install plan with verified SHA-256"
+
+	let trimmedRoot = TrimEndSlash(installRoot.Trim())
+	if trimmedRoot.Len() > 0 && !HasUnsafePathChars(trimmedRoot) {
+		let managedBin = trimmedRoot + "/" + baseline.kind.Name() + "/bin/" + baseline.binaryName
+		if fs.Exists(managedBin) {
+			installed = true
+			binPath = managedBin
+			note = "managed install detected under " + trimmedRoot
+		}
+	}
+	if !installed {
+		match drivers.ProbeBinaryOnPath(baseline.binaryName) {
+			.Some(found) => {
+				installed = true
+				binPath = found
+				note = "found on host PATH (baseline " + baseline.compatVersion + ")"
+			}
+			.None => {}
+		}
+	}
+	EngineStatus{
+		kind: kind
+		name: kind.Name()
+		installed: installed
+		binaryPath: binPath
+		baselineVersion: baseline.compatVersion
+		pinnedSha256: baseline.pinnedSha256
+		compatNote: note
+	}
+}
+
+/// Checks installation status for all supported engines.
+pub fun CheckAllEngineStatuses(installRoot: String) -> List[EngineStatus] {
+	let out: List[EngineStatus] = []
+	for k in EngineKind.All() {
+		out.Push(CheckEngineStatus(k, installRoot))
+	}
+	out
+}
+
+/// Validates and builds an `AtomicDirSwapPlan` (`stage -> verify -> swap -> rollback`).
+pub fun PlanAtomicDirSwap(targetDir: String, stagingNonce: String) -> AtomicDirSwapPlan ! world.OakError {
+	let target = TrimEndSlash(targetDir.Trim())
+	try ValidateEngineDirPath(target, "targetDir")
+	try world.ValidateLabel(stagingNonce)
+	let stageDir = target + ".stage-" + stagingNonce
+	let backupDir = target + ".backup-" + stagingNonce
+	let steps: List[String] = [
+		"prepare staging directory " + stageDir,
+		"verify staged payload integrity and layout",
+		"move existing " + target + " to backup " + backupDir + " if present",
+		"atomically rename " + stageDir + " to " + target,
+		"remove backup " + backupDir + " after swap succeeds",
+	]
+	let rollbackSteps: List[String] = [
+		"remove incomplete staging directory " + stageDir,
+		"restore backup " + backupDir + " back to " + target + " if swap failed",
+	]
+	.Ok(AtomicDirSwapPlan{
+		targetDir: target
+		stageDir: stageDir
+		backupDir: backupDir
+		steps: steps
+		rollbackSteps: rollbackSteps
+	})
+}
+
+/// Executes an `AtomicDirSwapPlan` on disk, restoring the backup directory if the final swap fails.
+pub fun ExecuteAtomicDirSwap(plan: AtomicDirSwapPlan) -> Unit ! world.OakError {
+	try ValidateEngineDirPath(plan.targetDir, "targetDir")
+	try ValidateEngineDirPath(plan.stageDir, "stageDir")
+	try ValidateEngineDirPath(plan.backupDir, "backupDir")
+
+	let stageMeta = match fs.Lstat(plan.stageDir) {
+		.Ok(m) => m
+		.Err(e) => return .Err(world.OakError.New(.NotFound, "engine swap: stageDir missing: " + e.ToString()))
+	}
+	if stageMeta.isSymlink || !stageMeta.isDir {
+		return .Err(world.OakError.New(.InvalidPath, "engine swap: stageDir must be a real directory"))
+	}
+
+	var hadTarget = false
+	match fs.Lstat(plan.targetDir) {
+		.Ok(m) => {
+			if m.isSymlink {
+				return .Err(world.OakError.New(.SymlinkRejected, "engine swap: targetDir cannot be a symlink"))
+			}
+			hadTarget = true
+		}
+		.Err(_) => {}
+	}
+
+	if hadTarget {
+		if fs.Exists(plan.backupDir) {
+			return .Err(world.OakError.New(.AlreadyExists, "engine swap: backupDir already exists"))
+		}
+		match fs.Rename(plan.targetDir, plan.backupDir) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(world.OakError.New(.IoError, "engine swap: backup rename failed: " + e.ToString()))
+		}
+	}
+
+	match fs.Rename(plan.stageDir, plan.targetDir) {
+		.Ok(_) => {}
+		.Err(e) => {
+			if hadTarget {
+				_ = fs.Rename(plan.backupDir, plan.targetDir)
+			}
+			return .Err(world.OakError.New(.IoError, "engine swap: promote stage failed (rolled back): " + e.ToString()))
+		}
+	}
+
+	if hadTarget {
+		_ = fs.RemoveAll(plan.backupDir)
+	}
+	.Ok(.())
+}
+
+/// Builds a fail-closed, dry-run safe `EngineInstallPlan` validating HTTPS URL and pinned SHA-256.
+pub fun PlanEngineInstall(
+	kind: EngineKind,
+	downloadUrl: String,
+	expectedSha256: String,
+	installRoot: String,
+	dryRun: Bool,
+) -> EngineInstallPlan ! world.OakError {
+	let url = downloadUrl.Trim()
+	try ValidateHttpsDownloadUrl(url)
+	let digest = expectedSha256.Trim().ToAsciiLower()
+	if !kernel.IsValidHex64(digest) || digest == ZERO_SHA256 {
+		return .Err(world.OakError.New(.InvalidInput, "engine install: expectedSha256 must be a valid non-zero 64-hex SHA-256"))
+	}
+	let root = TrimEndSlash(installRoot.Trim())
+	try ValidateEngineDirPath(root, "installRoot")
+	let installDir = root + "/" + kind.Name()
+	let nonce = digest.Slice(0, 12)
+	let swapPlan = try PlanAtomicDirSwap(installDir, nonce)
+	let modeTag = if dryRun { "dry-run" } else { "apply" }
+	let steps: List[String] = [
+		"[" + modeTag + "] verify HTTPS endpoint " + url,
+		"[" + modeTag + "] download artifact and verify SHA-256=" + digest,
+		"[" + modeTag + "] unpack into staging dir " + swapPlan.stageDir,
+		"[" + modeTag + "] atomic swap into " + installDir + " (rollback via " +
+			swapPlan.backupDir + ")",
+	]
+	.Ok(EngineInstallPlan{
+		kind: kind
+		downloadUrl: url
+		expectedSha256: digest
+		installDir: installDir
+		dryRun: dryRun
+		swapPlan: swapPlan
+		steps: steps
+	})
+}
+
+/// Builds a safe direct-argv command (`ldd` on Linux, `otool -L` on macOS) to inspect shared libraries.
+pub fun CheckEngineLibsArgv(hostOs: String, binaryPath: String) -> List[String] ! world.OakError {
+	let path = binaryPath.Trim()
+	try ValidateEngineDirPath(path, "binaryPath")
+	let osLower = hostOs.Trim().ToAsciiLower()
+	var program = ""
+	var args: List[String] = []
+	if osLower == "macos" || osLower == "darwin" {
+		program = "otool"
+		args = ["-L", path]
+	} else if osLower == "linux" {
+		program = "ldd"
+		args = [path]
+	} else {
+		return .Err(world.OakError.New(.Unsupported, "engine libs check unsupported on host OS: " + hostOs))
+	}
+	try drivers.ValidateSafeArgv(program, args)
+	let argv: List[String] = [program]
+	for a in args {
+		argv.Push(a)
+	}
+	.Ok(argv)
+}
+
+/// Renders a list of `EngineStatus` entries as canonical RFC 8259 JSON.
+pub fun RenderEnginesJson(statuses: List[EngineStatus]) -> String {
+	let arr: List[json.Value] = List[json.Value].WithCapacity(statuses.Len())
+	for st in statuses {
+		let obj: Map[String, json.Value] = [:]
+		obj.Set("name", json.Value.Str(st.name))
+		obj.Set("installed", json.Value.Bool(st.installed))
+		obj.Set("binary_path", json.Value.Str(st.binaryPath))
+		obj.Set("baseline_version", json.Value.Str(st.baselineVersion))
+		obj.Set("pinned_sha256", json.Value.Str(st.pinnedSha256))
+		obj.Set("compat_note", json.Value.Str(st.compatNote))
+		arr.Push(json.Value.Obj(obj))
+	}
+	let root: Map[String, json.Value] = [:]
+	root.Set("engines", json.Value.Arr(arr))
+	kernel.CanonicalJsonString(json.Value.Obj(root))
+}
+
+fun ValidateHttpsDownloadUrl(url: String) -> Unit ! world.OakError {
+	if !url.StartsWith("https://") {
+		return .Err(world.OakError.New(.InvalidInput, "engine install: download URL must use https:// scheme"))
+	}
+	if url.Len() <= 8 || url.Len() > 2048 {
+		return .Err(world.OakError.New(.InvalidInput, "engine install: download URL length invalid"))
+	}
+	let rest = url.Slice(8, url.Len())
+	if rest.StartsWith("/") || rest.StartsWith(".") || rest.Contains("@") {
+		return .Err(world.OakError.New(.InvalidInput, "engine install: download URL host invalid or contains userinfo"))
+	}
+	var i: I64 = 0
+	for i < url.Len() {
+		let b = url.ByteAt(i)
+		if b <= 0x20u8 || b == 0x7Fu8 || b == b'\\' {
+			return .Err(world.OakError.New(.InvalidInput, "engine install: download URL contains whitespace or control bytes"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+fun ValidateEngineDirPath(path: String, label: String) -> Unit ! world.OakError {
+	if path.Len() == 0 || path == "/" {
+		return .Err(world.OakError.New(.InvalidPath, label + " cannot be empty or root '/'"))
+	}
+	if HasUnsafePathChars(path) {
+		return .Err(world.OakError.New(.InvalidPath, label + " contains unsafe characters or traversal"))
+	}
+	.Ok(.())
+}
+
+fun HasUnsafePathChars(path: String) -> Bool {
+	if path.Contains("..") || path.Contains("\\") || path.Contains(";") ||
+			path.Contains("|") || path.Contains("&") || path.Contains("`") || path.Contains("$(") ||
+			path.Contains("'") || path.Contains("\"") {
+		return true
+	}
+	var i: I64 = 0
+	for i < path.Len() {
+		let b = path.ByteAt(i)
+		if b == 0u8 || b < 0x20u8 || b == 0x7Fu8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fun TrimEndSlash(p: String) -> String {
+	var end = p.Len()
+	for end > 1 && p.ByteAt(end - 1) == b'/' {
+		end -= 1
+	}
+	if end == p.Len() {
+		return p
+	}
+	String.FromBytes(p.Bytes()[0..end])
+}

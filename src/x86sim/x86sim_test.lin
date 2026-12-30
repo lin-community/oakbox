@@ -1,0 +1,253 @@
+//! Unit tests for `oakbox.x86sim` (`V4`): plain device-word resolution, dry-run setup plan,
+//! safe direct-argv builders, real PNG non-blank verification via `image`, `TurboPool`
+//! state transitions with `oakbox.kernel` leases, `vmm.BuildMinimalMacho64` preflight,
+//! and cgroup v2 path traversal rejection.
+
+@file:When(BuildTarget.IS_TEST)
+
+import image
+import std.json
+import std.testing
+import sysinfo
+import vmm
+
+fun MakeTestPngBytes(w: I64, h: I64, blank: Bool) -> List[U8] {
+	let img = image.Image.New(w, h)
+	var y: I64 = 0
+	for y < h {
+		var x: I64 = 0
+		for x < w {
+			let off = (y * w + x) * 4
+			if !blank && (x + y) % 2 == 0 {
+				img.pixels[off] = 56u8
+				img.pixels[off + 1] = 189u8
+				img.pixels[off + 2] = 248u8
+				img.pixels[off + 3] = 255u8
+			} else {
+				img.pixels[off] = 15u8
+				img.pixels[off + 1] = 23u8
+				img.pixels[off + 2] = 42u8
+				img.pixels[off + 3] = 255u8
+			}
+			x += 1
+		}
+		y += 1
+	}
+	match image.EncodePng(img) {
+		.Ok(b) => b
+		.Err(_) => []
+	}
+}
+
+@Test
+fun TestResolveDeviceWordAndDryRunSetupPlan(t: ^testing.Test) {
+	let words = ["iphone", "ipad", "watch", "tv", "vision", "duo"]
+	for w in words {
+		let preset = match ResolveDeviceWord(w) {
+			.Ok(p) => p
+			.Err(e) => {
+				t.Fail("ResolveDeviceWord failed for " + w + ": " + e.ToString())
+				return
+			}
+		}
+		t.Assert(preset.word == w, "preset word must match input")
+		t.Assert(preset.widthPx > 0 && preset.heightPx > 0, "preset dimensions must be positive")
+	}
+	let duo = match ResolveDeviceWord("DUO") {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("ResolveDeviceWord DUO failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(duo.pairedWatch, "duo preset must enable pairedWatch")
+	t.Assert(ResolveDeviceWord("blackberry").IsErr(), "unknown device word must fail")
+
+	let home = t.TempDir()
+	let plan = match BuildSetupPlan("duo", home) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("BuildSetupPlan failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(plan.dryRun, "setup plan must be dry-run")
+	t.Assert(!plan.downloadsAppleSoftware, "setup plan must never download Apple software")
+	t.Assert(plan.steps.Len() == 5, "duo setup plan must list 5 steps including watch pairing")
+	t.Assert(BuildSetupPlan("iphone", "/tmp/../bad").IsErr(), "traversal homeDir must be rejected")
+}
+
+@Test
+fun TestSafeArgvBuildersAndPngScreenshotCheck(t: ^testing.Test) {
+	let preset = match ResolveDeviceWord("iphone") {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("ResolveDeviceWord failed: " + e.ToString())
+			return
+		}
+	}
+	let createArgv = match BuildNativeCreateArgv("/opt/x86sim/bin/x86sim", "sim-iphone-1", preset, "/var/lib/oakbox/dev1") {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("BuildNativeCreateArgv failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(createArgv[0] == "/opt/x86sim/bin/x86sim" && createArgv[1] == "device", "create argv prefix")
+	t.Assert(BuildNativeBootArgv("/opt/x86sim/bin/x86sim", "sim-iphone-1", true).IsOk(), "boot argv must pass")
+	t.Assert(BuildNativeShutdownArgv("/opt/x86sim/bin/x86sim", "sim-iphone-1").IsOk(), "shutdown argv must pass")
+	t.Assert(BuildNativeDeleteArgv("/opt/x86sim/bin/x86sim", "sim-iphone-1").IsOk(), "delete argv must pass")
+	t.Assert(
+		BuildScreenshotArgv("/opt/x86sim/bin/x86sim", "sim-iphone-1", "/var/tmp/frame.png").IsOk(),
+		"screenshot argv must pass",
+	)
+	t.Assert(
+		BuildScreenshotArgv("/opt/x86sim/bin/x86sim", "sim-iphone-1", "/var/tmp/frame.jpg").IsErr(),
+		"non-png screenshot path must fail",
+	)
+	t.Assert(BuildNativeBootArgv("sh", "sim-iphone-1", true).IsErr(), "shell binary invocation must be rejected")
+	t.Assert(
+		BuildNativeBootArgv("/opt/x86sim/bin/x86sim", "bad;id", true).IsErr(),
+		"shell metacharacter in deviceId must be rejected",
+	)
+
+	// Real PNG verification via lin-community/image
+	let nonBlankPng = MakeTestPngBytes(16, 16, false)
+	let okCheck = match VerifyScreenshotPngBytes(nonBlankPng) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("VerifyScreenshotPngBytes non-blank failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(okCheck.validPng && okCheck.nonBlank, "striped PNG must verify as valid and non-blank")
+	t.Assert(okCheck.width == 16 && okCheck.height == 16, "PNG dimensions must match 16x16")
+
+	let blankPng = MakeTestPngBytes(16, 16, true)
+	let blankCheck = match VerifyScreenshotPngBytes(blankPng) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("VerifyScreenshotPngBytes blank failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(blankCheck.validPng && !blankCheck.nonBlank, "uniform solid PNG must be flagged blank")
+	t.Assert(VerifyScreenshotPngBytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]).IsErr(), "corrupt PNG must fail")
+}
+
+@Test
+fun TestTurboPoolLifecycleMachoPreflightAndCgroupGuard(t: ^testing.Test) {
+	// 1. Cgroup v2 freeze path guardrails
+	let cgFreeze = match BuildCgroupFreezeWrite("/sys/fs/cgroup/oakbox.slice/sim-01", true) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("BuildCgroupFreezeWrite valid failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(cgFreeze.controlFile == "/sys/fs/cgroup/oakbox.slice/sim-01/cgroup.freeze", "freeze control file path")
+	t.Assert(cgFreeze.value == "1", "freeze value must be 1")
+	t.Assert(BuildCgroupFreezeWrite("/sys/fs/cgroup", true).IsErr(), "root cgroup must be rejected")
+	t.Assert(BuildCgroupFreezeWrite("/sys/fs/cgroup/oakbox/../etc", true).IsErr(), "cgroup traversal must be rejected")
+	t.Assert(BuildCgroupFreezeWrite("/tmp/fake-cgroup", true).IsErr(), "non-cgroup path must be rejected")
+
+	// 2. Mach-O 64-bit preflight via vmm.BuildMinimalMacho64 / vmm.ParseMachoHeader
+	let signedMacho = vmm.BuildMinimalMacho64(.X86_64, vmm.MH_EXECUTE, false, true)
+	let unsignedMacho = vmm.BuildMinimalMacho64(.X86_64, vmm.MH_EXECUTE, false, false)
+	let preOk = match PreflightSimulatorBinary(signedMacho.AsSlice(), true) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("PreflightSimulatorBinary signed failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(preOk.ok && preOk.hasCodeSignature && preOk.arch == "x86_64", "signed x86_64 Mach-O must pass")
+	t.Assert(
+		PreflightSimulatorBinary(unsignedMacho.AsSlice(), true).IsErr(),
+		"unsigned Mach-O must fail when requireCodeSig=true",
+	)
+	t.Assert(
+		PreflightSimulatorBinary("not-a-macho".Bytes(), false).IsErr(),
+		"corrupt binary must fail Mach-O preflight",
+	)
+
+	// 3. Full TurboPool state machine: Cold -> Warm -> Frozen -> Thaw -> Warm -> Frozen -> Leased -> Cooldown -> Warm -> Evict
+	let leaseDir = t.TempDir()
+	let cgInfo = sysinfo.ParseCgroupV2Controllers("cpu memory pids freeze")
+	var pool = match TurboPool.New(leaseDir, 2, cgInfo) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("TurboPool.New failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(pool.CanFreeze(), "pool with cgroup freeze must report CanFreeze=true")
+
+	let reg = match pool.Register("sim-01", .Iphone, "/sys/fs/cgroup/oakbox/sim-01", signedMacho.AsSlice(), true, 1000) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail("Register failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(reg.state == .Cold && reg.machoVerified && reg.machoSigned, "registered entry starts Cold")
+
+	let warm = match pool.WarmUp("sim-01", 1100) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail("WarmUp failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(warm.state == .Warm, "WarmUp -> Warm")
+
+	let freezePlan = match pool.Freeze("sim-01", 1200) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("Freeze failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(freezePlan.value == "1", "Freeze writes 1")
+
+	let thawPlan = match pool.Thaw("sim-01", 1300) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("Thaw failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(thawPlan.value == "0", "Thaw writes 0")
+
+	// Freeze again, then Acquire directly (auto-thaw + kernel FileJournal lease)
+	t.Assert(pool.Freeze("sim-01", 1400).IsOk(), "second Freeze must succeed")
+	let leased = match pool.Acquire("sim-01", "agent-a", 1500, 60000) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail("Acquire from Frozen failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(leased.state == .Leased && leased.holder == "agent-a", "Acquire -> Leased")
+	t.Assert(leased.leaseRevision == 1 && leased.leaseGeneration == 1, "kernel journal revision/generation tracked")
+	t.Assert(pool.Evict("sim-01").IsErr(), "cannot evict actively Leased device")
+	t.Assert(pool.Release("sim-01", "wrong-holder", 1600, 5000).IsErr(), "wrong holder release must fail fencing")
+
+	let cooldown = match pool.Release("sim-01", "agent-a", 1600, 5000) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail("Release failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(cooldown.state == .Cooldown && cooldown.cooldownUntilMs == 6600, "Release with cooldownMs -> Cooldown")
+	t.Assert(pool.WarmUp("sim-01", 2000).IsErr(), "WarmUp before cooldown expires must fail")
+	t.Assert(pool.WarmUp("sim-01", 7000).IsOk(), "WarmUp after cooldown expires must succeed")
+
+	let statusJson = pool.RenderStatusJson()
+	t.Assert(json.Parse(statusJson).IsOk(), "RenderStatusJson must emit valid JSON")
+	t.Assert(statusJson.Contains(#""sim-01""#), "status JSON must include sim-01")
+
+	t.Assert(pool.Evict("sim-01").IsOk(), "Evict on Warm device must succeed")
+	t.Assert(pool.Count() == 0, "pool count after evict must be 0")
+}

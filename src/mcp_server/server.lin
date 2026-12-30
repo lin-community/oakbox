@@ -10,6 +10,15 @@ import std.json
 import std.strings
 import std.sync
 
+/// Current `oakbox` MCP server & package version.
+pub const OAKBOX_VERSION: String = "0.2.0"
+
+/// Canonical ordered list of all 10 pure-Lin `oakbox` subpackages.
+pub const OAKBOX_SUBPACKAGES: List[String] = [
+	"kernel", "world", "verify", "drivers", "fabric", "mesh", "mcp_server", "engine", "x86sim",
+	"vm_dev",
+]
+
 /// Maximum JSON-RPC stdio line length enforced by `oakbox mcp` (`1 MiB`).
 pub const MCP_MAX_LINE_BYTES: I64 = 1_048_576
 
@@ -130,8 +139,8 @@ pub fun NewOakboxMcpHandle(cfg: OakboxMcpConfig) -> OakboxMcpHandle ! world.OakE
 	}
 	let opts = mcp.ServerOptions{
 		name: "oakbox"
-		version: world.VERSION
-		instructions: "Oakbox deterministic verification sandbox (19 tools: world, fault, verify, driver)."
+		version: OAKBOX_VERSION
+		instructions: "Oakbox 0.2.0 deterministic verification sandbox (10 subpackages, 19 tools: world, fault, verify, driver)."
 		limits: limits
 		exposeInternalErrors: cfg.exposeInternalErrors
 	}
