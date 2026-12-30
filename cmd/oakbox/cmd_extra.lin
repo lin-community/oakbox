@@ -1,0 +1,443 @@
+//! Shared CLI argument parser, output formatting, `doctor`, `interop`, and `completion` commands.
+
+import oakbox.drivers
+import oakbox.fabric
+import oakbox.kernel
+import oakbox.world
+import std.fs
+import std.json
+import std.os
+import std.strings
+import std.time
+
+/// Parsed CLI flags and positional arguments for a single command invocation.
+pub struct CliArgs {
+	pub jsonMode: Bool = false
+	pub homeDir: String = ".oakbox"
+	pub flags: Map[String, String] = [:]
+	pub multiFlags: Map[String, List[String]] = [:]
+	pub boolFlags: Map[String, Bool] = [:]
+	pub positionals: List[String] = []
+}
+
+/// Parses `rawArgs` (after the subcommand name) into flags and positional arguments.
+fun ParseCliArgs(rawArgs: List[String]) -> CliArgs {
+	var jsonMode = false
+	var homeDir = os.LookupEnv("OAKBOX_HOME") ?? ".oakbox"
+	let flags: Map[String, String] = [:]
+	let multiFlags: Map[String, List[String]] = [:]
+	let boolFlags: Map[String, Bool] = [:]
+	let positionals: List[String] = []
+
+	var i: I64 = 0
+	var afterDoubleDash = false
+	for i < rawArgs.Len() {
+		let tok = rawArgs[i]
+		if afterDoubleDash {
+			positionals.Push(tok)
+			i += 1
+			continue
+		}
+		if tok == "--" {
+			afterDoubleDash = true
+			i += 1
+			continue
+		}
+		if tok == "--json" {
+			jsonMode = true
+			boolFlags.Set("json", true)
+			i += 1
+			continue
+		}
+		if tok == "-h" || tok == "--help" {
+			boolFlags.Set("help", true)
+			i += 1
+			continue
+		}
+		if tok.StartsWith("--") {
+			let body = String.FromBytes(tok.Bytes()[2..tok.Len()])
+			match body.IndexOf("=") {
+				.Some(eqIdx) => {
+					let k = String.FromBytes(body.Bytes()[0..eqIdx])
+					let v = String.FromBytes(body.Bytes()[eqIdx + 1..body.Len()])
+					if k == "home" || k == "home-dir" {
+						homeDir = v
+					}
+					flags.Set(k, v)
+					AppendMultiFlag(multiFlags, k, v)
+				}
+				.None => {
+					if i + 1 < rawArgs.Len() && !rawArgs[i + 1].StartsWith("--") {
+						let v = rawArgs[i + 1]
+						if body == "home" || body == "home-dir" {
+							homeDir = v
+						}
+						flags.Set(body, v)
+						AppendMultiFlag(multiFlags, body, v)
+						i += 2
+						continue
+					}
+					boolFlags.Set(body, true)
+				}
+			}
+			i += 1
+			continue
+		}
+		positionals.Push(tok)
+		i += 1
+	}
+	CliArgs{
+		jsonMode: jsonMode
+		homeDir: homeDir
+		flags: flags
+		multiFlags: multiFlags
+		boolFlags: boolFlags
+		positionals: positionals
+	}
+}
+
+fun AppendMultiFlag(m: Map[String, List[String]], key: String, val: String) {
+	match m.Get(key) {
+		.Some(list) => {
+			list.Push(val)
+			m.Set(key, list)
+		}
+		.None => {
+			m.Set(key, [val])
+		}
+	}
+}
+
+fun FlagStr(a: CliArgs, key: String, fallback: String) -> String {
+	a.flags.Get(key) ?? fallback
+}
+
+fun FlagOpt(a: CliArgs, key: String) -> ?String {
+	match a.flags.Get(key) {
+		.Some(v) => if v.Trim().Len() > 0 { .Some(v) } else { .None }
+		.None => .None
+	}
+}
+
+fun FlagBool(a: CliArgs, key: String) -> Bool {
+	if a.boolFlags.Get(key) ?? false {
+		return true
+	}
+	let s = (a.flags.Get(key) ?? "").Trim().ToAsciiLower()
+	s == "true" || s == "1" || s == "yes"
+}
+
+fun FlagInt(a: CliArgs, key: String, fallback: I64) -> I64 {
+	match a.flags.Get(key) {
+		.Some(s) => ParseIntSafe(s, fallback)
+		.None => fallback
+	}
+}
+
+fun FlagList(a: CliArgs, key: String) -> List[String] {
+	a.multiFlags.Get(key) ?? []
+}
+
+fun ParseIntSafe(raw: String, fallback: I64) -> I64 {
+	let s = raw.Trim()
+	if s.Len() == 0 {
+		return fallback
+	}
+	match json.Parse(s) {
+		.Ok(.Int(n)) => n
+		_ => fallback
+	}
+}
+
+fun ParseFloatSafe(raw: String, fallback: F64) -> F64 {
+	let s = raw.Trim()
+	if s.Len() == 0 {
+		return fallback
+	}
+	match json.Parse(s) {
+		.Ok(.Float(f)) => f
+		.Ok(.Int(n)) => n as F64
+		_ => fallback
+	}
+}
+
+fun NowEpochMs() -> I64 {
+	time.SystemTime.Now().UnixNanos() / 1_000_000
+}
+
+fun SliceArgs(args: List[String], start: I64) -> List[String] {
+	let out: List[String] = []
+	var i = start
+	for i < args.Len() {
+		out.Push(args[i])
+		i += 1
+	}
+	out
+}
+
+/// Emits structured JSON to stdout when `--json` is active, and human summary to stderr (or stdout).
+fun EmitOk(jsonMode: Bool, obj: Map[String, json.Value], summary: String) -> I64 {
+	let r = world.Redactor.Default()
+	let safeVal = r.RedactJsonValue(json.Value.Obj(obj))
+	if jsonMode {
+		os.WriteStdout(kernel.CanonicalJsonString(safeVal) + "\n")
+		if summary.Len() > 0 {
+			os.WriteStderr(r.RedactText(summary) + "\n")
+		}
+	} else {
+		os.WriteStdout(r.RedactText(summary) + "\n")
+	}
+	0
+}
+
+/// Emits a structured semantic failure (`exitCode = 1`) or input/exec failure (`exitCode = 2`).
+fun EmitFail(jsonMode: Bool, exitCode: I64, code: String, message: String, extra: Map[String, json.Value]) -> I64 {
+	let r = world.Redactor.Default()
+	let safeMsg = r.RedactText(message)
+	extra.Set("ok", json.Value.Bool(false))
+	extra.Set("error_code", json.Value.Str(code))
+	extra.Set("error", json.Value.Str(safeMsg))
+	let safeVal = r.RedactJsonValue(json.Value.Obj(extra))
+	if jsonMode {
+		os.WriteStdout(kernel.CanonicalJsonString(safeVal) + "\n")
+		os.WriteStderr("error [" + code + "]: " + safeMsg + "\n")
+	} else {
+		os.WriteStderr("error [" + code + "]: " + safeMsg + "\n")
+	}
+	exitCode
+}
+
+fun OakErrExitCode(err: world.OakError) -> I64 {
+	match err.kind {
+		.VerifyFailed | .FaultError | .StaleClock | .ClockFrozen => 1
+		_ => 2
+	}
+}
+
+fun EmitOakErr(jsonMode: Bool, err: world.OakError) -> I64 {
+	EmitFail(jsonMode, OakErrExitCode(err), err.kind.Name(), err.message, [:])
+}
+
+// --- `doctor` Command ---
+
+fun CmdDoctor(args: CliArgs) -> I64 {
+	let probes = drivers.ProbeHostDrivers()
+	var availCount: I64 = 0
+	let arr: List[json.Value] = []
+	for p in probes {
+		if p.available {
+			availCount += 1
+		}
+		let po: Map[String, json.Value] = [:]
+		po.Set("tool", json.Value.Str(p.tool))
+		po.Set("driver", json.Value.Str(p.driverKind.Name()))
+		po.Set("available", json.Value.Bool(p.available))
+		po.Set("resolved_path", json.Value.Str(p.resolvedPath))
+		po.Set("provenance", json.Value.Str(p.provenance.Name()))
+		po.Set("licensing_notice", json.Value.Str(p.licensingNotice))
+		po.Set("limits_notice", json.Value.Str(p.limitsNotice))
+		arr.Push(json.Value.Obj(po))
+	}
+	let homeExists = fs.IsDir(args.homeDir)
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("version", json.Value.Str(world.VERSION))
+	out.Set("pure_lin", json.Value.Bool(true))
+	out.Set("host_os", json.Value.Str(drivers.HostOsName()))
+	out.Set("home_dir", json.Value.Str(args.homeDir))
+	out.Set("home_initialized", json.Value.Bool(homeExists))
+	out.Set("mcp_tools", json.Value.Int(19))
+	out.Set("drivers_probed", json.Value.Int(probes.Len()))
+	out.Set("drivers_available", json.Value.Int(availCount))
+	out.Set("probes", json.Value.Arr(arr))
+	let summary = "oakbox doctor: v" + world.VERSION + " (" + drivers.HostOsName() + "), " +
+		availCount.ToString() + "/" + probes.Len().ToString() +
+		" host toolchains available, 19 MCP tools ready"
+	EmitOk(args.jsonMode, out, summary)
+}
+
+// --- `interop {simlock, maestro, agent-device}` Command ---
+
+fun CmdInterop(rawArgs: List[String]) -> I64 {
+	if rawArgs.Len() == 0 {
+		return EmitFail(false, 2, "InvalidInput", "usage: oakbox interop <simlock|maestro|agent-device> [args...]", [:])
+	}
+	let sub = rawArgs[0]
+	let a = ParseCliArgs(SliceArgs(rawArgs, 1))
+	match sub {
+		"simlock" => CmdInteropSimlock(a)
+		"maestro" => CmdInteropMaestro(a)
+		"agent-device" => CmdInteropAgentDevice(a)
+		_ => EmitFail(a.jsonMode, 2, "InvalidInput", "unknown interop subcommand: " + sub, [:])
+	}
+}
+
+fun CmdInteropSimlock(a: CliArgs) -> I64 {
+	let op = if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		FlagStr(a, "op", "acquire")
+	}
+	let deviceId = if a.positionals.Len() > 1 {
+		a.positionals[1]
+	} else {
+		FlagStr(a, "device", "")
+	}
+	let owner = FlagStr(a, "owner", "oakbox-cli")
+	let lockDir = FlagStr(a, "dir", a.homeDir + "/simlocks")
+	let ttlMs = FlagInt(a, "ttl-ms", 60_000)
+	let nowMs = FlagInt(a, "now-ms", NowEpochMs())
+
+	let mgr = match fabric.SimlockManager.Open(lockDir) {
+		.Ok(m) => m
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	match op {
+		"acquire" => {
+			let entry = match mgr.Acquire(deviceId, owner, nowMs, ttlMs) {
+				.Ok(e) => e
+				.Err(e) => return EmitOakErr(a.jsonMode, e)
+			}
+			let out: Map[String, json.Value] = [:]
+			out.Set("ok", json.Value.Bool(true))
+			out.Set("op", json.Value.Str("acquire"))
+			out.Set("device_id", json.Value.Str(entry.deviceId))
+			out.Set("owner", json.Value.Str(entry.owner))
+			out.Set("expires_at_ms", json.Value.Int(entry.expiresAtMs))
+			EmitOk(a.jsonMode, out, "simlock acquired for " + entry.deviceId + " by " + entry.owner)
+		}
+		"read" | "status" => {
+			let entry = match mgr.Read(deviceId) {
+				.Ok(e) => e
+				.Err(e) => return EmitOakErr(a.jsonMode, e)
+			}
+			let out: Map[String, json.Value] = [:]
+			out.Set("ok", json.Value.Bool(true))
+			out.Set("device_id", json.Value.Str(entry.deviceId))
+			out.Set("owner", json.Value.Str(entry.owner))
+			out.Set("expires_at_ms", json.Value.Int(entry.expiresAtMs))
+			EmitOk(a.jsonMode, out, "simlock " + entry.deviceId + " owner=" + entry.owner)
+		}
+		"release" => {
+			match mgr.Release(deviceId, owner) {
+				.Ok(_) => {}
+				.Err(e) => return EmitOakErr(a.jsonMode, e)
+			}
+			let out: Map[String, json.Value] = [:]
+			out.Set("ok", json.Value.Bool(true))
+			out.Set("op", json.Value.Str("release"))
+			out.Set("device_id", json.Value.Str(deviceId))
+			EmitOk(a.jsonMode, out, "simlock released for " + deviceId)
+		}
+		_ => EmitFail(a.jsonMode, 2, "InvalidInput", "unknown simlock op (acquire|read|release): " + op, [:])
+	}
+}
+
+fun CmdInteropMaestro(a: CliArgs) -> I64 {
+	let filePath = if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		FlagStr(a, "file", "")
+	}
+	if filePath.Len() == 0 {
+		return EmitFail(
+			a.jsonMode,
+			2,
+			"InvalidInput",
+			"usage: oakbox interop maestro <flow.yaml> [--run] [--visible <label>]",
+			[:],
+		)
+	}
+	let raw = match fs.ReadText(filePath) {
+		.Ok(s) => s
+		.Err(e) => return EmitFail(a.jsonMode, 2, "NotFound", "read maestro flow failed: " + e.ToString(), [:])
+	}
+	let flow = match fabric.ValidateMaestroYaml(raw) {
+		.Ok(f) => f
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("app_id", json.Value.Str(flow.appId))
+	out.Set("step_count", json.Value.Int(flow.steps.Len()))
+	if FlagBool(a, "run") {
+		let visible = FlagList(a, "visible")
+		let res = fabric.RunMaestroSubset(flow, visible)
+		out.Set("ok", json.Value.Bool(res.ok))
+		out.Set("executed", json.Value.Int(res.executed))
+		let logArr: List[json.Value] = []
+		for line in res.log {
+			logArr.Push(json.Value.Str(line))
+		}
+		out.Set("log", json.Value.Arr(logArr))
+		if !res.ok {
+			return EmitFail(a.jsonMode, 1, "VerifyFailed", "maestro subset run failed", out)
+		}
+		return EmitOk(a.jsonMode, out, "maestro flow passed (" + res.executed.ToString() + " steps)")
+	}
+	out.Set("ok", json.Value.Bool(true))
+	EmitOk(a.jsonMode, out, "maestro flow valid: app=" + flow.appId + " steps=" + flow.steps.Len().ToString())
+}
+
+fun CmdInteropAgentDevice(a: CliArgs) -> I64 {
+	if a.positionals.Len() == 0 {
+		return EmitFail(a.jsonMode, 2, "InvalidInput", "usage: oakbox interop agent-device <subcommand> [args...]", [:])
+	}
+	let sub = a.positionals[0]
+	let rest = SliceArgs(a.positionals, 1)
+	let argv = match fabric.BuildAgentDeviceArgv(sub, rest) {
+		.Ok(v) => v
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let arr: List[json.Value] = []
+	for tok in argv {
+		arr.Push(json.Value.Str(tok))
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("argv", json.Value.Arr(arr))
+	EmitOk(a.jsonMode, out, "agent-device argv (" + argv.Len().ToString() + " tokens)")
+}
+
+// --- `completion {bash, zsh, fish}` Command ---
+
+fun CmdCompletion(rawArgs: List[String]) -> I64 {
+	let a = ParseCliArgs(rawArgs)
+	let shell = if a.positionals.Len() > 0 {
+		a.positionals[0].Trim().ToAsciiLower()
+	} else {
+		"bash"
+	}
+	let cmds = "init-spec snap fork restore recover-staging crash-plan chaos diff verify equiv shrink bisect play mcp driver fabric up down workflow sweep state serve join mesh interop doctor status completion demo help version"
+	let script = match shell {
+		"bash" => {
+			let sb = StringBuilder.New()
+			sb.Append("_oakbox_completions() {\n")
+			sb.Append(#"  local cur="${COMP_WORDS[COMP_CWORD]}""#)
+			sb.Append("\n")
+			sb.Append("  if [[ \${COMP_CWORD} -eq 1 ]]; then")
+			sb.Append("\n")
+			sb.Append("    COMPREPLY=( $(compgen -W \"")
+			sb.Append(cmds)
+			sb.Append(#"" -- "$cur") )"#)
+			sb.Append("\n  fi\n}\ncomplete -F _oakbox_completions oakbox\n")
+			sb.Build()
+		}
+		"zsh" => """
+			#compdef oakbox
+			_oakbox() {
+			  local -a commands
+			  commands=(
+			""" + cmds + ")\n  _describe 'command' commands\n}\ncompdef _oakbox oakbox\n"
+		"fish" => "complete -c oakbox -f -a '" + cmds + "'\n"
+		_ => return EmitFail(a.jsonMode, 2, "InvalidInput", "unsupported shell (expected bash|zsh|fish): " + shell, [:])
+	}
+	if a.jsonMode {
+		let out: Map[String, json.Value] = [:]
+		out.Set("ok", json.Value.Bool(true))
+		out.Set("shell", json.Value.Str(shell))
+		out.Set("script", json.Value.Str(script))
+		return EmitOk(true, out, "generated " + shell + " completion")
+	}
+	os.WriteStdout(script)
+	0
+}

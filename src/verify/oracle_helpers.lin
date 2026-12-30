@@ -1,0 +1,185 @@
+//! Oracle helpers for `http_at_most_once`, structured document loading, and witness hashing
+//! (`oakbox.verify`).
+
+import oakbox.kernel
+import oakbox.world
+import std.fs
+import std.json
+import std.strings
+import toml
+import yaml
+
+fun EvalHttpAtMostOnce(inv: InvariantSpec, actualDir: String) -> InvariantResult {
+	let fp = match SafeWorldFile(actualDir, inv.path) {
+		.Ok(p) => p
+		.Err(e) => return FailInv(inv, e.ToString())
+	}
+	let raw = match fs.ReadText(fp) {
+		.Ok(s) => s
+		.Err(e) => return FailInv(inv, "read http transcript failed: " + e.ToString())
+	}
+	let maxAllowed = if inv.maxCalls <= 0 { 1 } else { inv.maxCalls }
+	let wantMethod = inv.method.Trim().ToAsciiUpper()
+	let wantPrefix = inv.urlPrefix.Trim()
+	let idemHdr = inv.idempotencyHeader.Trim().ToAsciiLower()
+
+	let counts: Map[String, I64] = [:]
+	if inv.path.ToAsciiLower().EndsWith(".oaktrace") {
+		let events = match world.DecodeTrace(raw) {
+			.Ok(evs) => evs
+			.Err(e) => return FailInv(inv, e.ToString())
+		}
+		for ev in events {
+			let method = (ev.metadata.Get("method") ?? "").ToAsciiUpper()
+			if wantMethod.Len() > 0 && method != wantMethod {
+				continue
+			}
+			if wantPrefix.Len() > 0 && !ev.target.StartsWith(wantPrefix) {
+				continue
+			}
+			var key = method + " " + ev.target
+			if idemHdr.Len() > 0 {
+				if let .Some(hv) = ev.metadata.Get(idemHdr) {
+					key = key + "#" + hv
+				}
+			}
+			let next = (counts.Get(key) ?? 0) + 1
+			counts.Set(key, next)
+			if next > maxAllowed {
+				return FailInv(
+					inv,
+					"http_at_most_once violated for '" + key + "': " + next.ToString() + " > " + maxAllowed.ToString(),
+				)
+			}
+		}
+		return PassInv(inv, "http_at_most_once ok")
+	}
+
+	let parsed = match json.Parse(raw) {
+		.Ok(v) => v
+		.Err(e) => return FailInv(inv, "parse http transcript JSON failed: " + e.ToString())
+	}
+	let items = match parsed.GetArr("exchanges") {
+		.Some(a) => a
+		.None => match parsed.AsArr() {
+			.Some(a) => a
+			.None => return FailInv(inv, "http transcript must be JSON array or contain 'exchanges' array")
+		}
+	}
+	for item in items {
+		let method = (item.GetStr("method") ?? "").Trim().ToAsciiUpper()
+		let target = item.GetStr("path") ?? item.GetStr("url") ?? ""
+		if wantMethod.Len() > 0 && method != wantMethod {
+			continue
+		}
+		if wantPrefix.Len() > 0 && !target.StartsWith(wantPrefix) {
+			continue
+		}
+		var key = method + " " + target
+		if idemHdr.Len() > 0 {
+			if let .Some(hdrs) = item.GetObj("request_headers") {
+				for hk, hv in hdrs {
+					if hk.ToAsciiLower() == idemHdr {
+						key = key + "#" + (hv.AsStr() ?? hv.Stringify())
+					}
+				}
+			} else if let .Some(hdrs) = item.GetObj("headers") {
+				for hk, hv in hdrs {
+					if hk.ToAsciiLower() == idemHdr {
+						key = key + "#" + (hv.AsStr() ?? hv.Stringify())
+					}
+				}
+			}
+		}
+		let next = (counts.Get(key) ?? 0) + 1
+		counts.Set(key, next)
+		if next > maxAllowed {
+			return FailInv(
+				inv,
+				"http_at_most_once violated for '" + key + "': " + next.ToString() + " > " + maxAllowed.ToString(),
+			)
+		}
+	}
+	PassInv(inv, "http_at_most_once ok (" + items.Len().ToString() + " exchanges checked)")
+}
+
+fun SafeWorldFile(worldDir: String, relPath: String) -> String ! world.OakError {
+	let cleanRel = try world.ValidateRelPath(relPath, DIFF_MAX_PATH_LEN)
+	try world.CheckNoSymlinkChain(worldDir, cleanRel)
+	.Ok(JoinDirRel(worldDir, cleanRel))
+}
+
+fun LoadStructuredDocAsJson(filePath: String) -> json.Value ! world.OakError {
+	let low = filePath.ToAsciiLower()
+	if low.EndsWith(".plist") {
+		let b = match fs.ReadBytes(filePath) {
+			.Ok(x) => x
+			.Err(e) => return .Err(world.OakError.New(.IoError, e.ToString()))
+		}
+		return ParsePlist(b.AsSlice())
+	}
+	let txt = match fs.ReadText(filePath) {
+		.Ok(s) => s
+		.Err(e) => return .Err(world.OakError.New(.IoError, e.ToString()))
+	}
+	if low.EndsWith(".toml") {
+		return match toml.Parse(txt) {
+			.Ok(v) => .Ok(TomlToJson(v))
+			.Err(e) => .Err(world.OakError.New(.InvalidInput, e.ToString()))
+		}
+	}
+	if low.EndsWith(".yaml") || low.EndsWith(".yml") {
+		return match yaml.Parse(txt) {
+			.Ok(v) => .Ok(yaml.ToJsonValue(v))
+			.Err(e) => .Err(world.OakError.New(.InvalidInput, e.ToString()))
+		}
+	}
+	match json.Parse(txt) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(world.OakError.New(.JsonError, e.ToString()))
+	}
+}
+
+fun PassInv(inv: InvariantSpec, msg: String) -> InvariantResult {
+	InvariantResult{
+		id: inv.id
+		kind: inv.kind
+		passed: true
+		message: msg
+		failureId: ""
+	}
+}
+
+fun FailInv(inv: InvariantSpec, msg: String) -> InvariantResult {
+	let obj: Map[String, json.Value] = [:]
+	obj.Set("schema", json.Value.Str("oakbox.invariant.fail/v1"))
+	obj.Set("id", json.Value.Str(inv.id))
+	obj.Set("kind", json.Value.Str(inv.kind.Name()))
+	obj.Set("message", json.Value.Str(msg))
+	let fid = kernel.Sha256Hex(kernel.CanonicalJsonString(json.Value.Obj(obj)).Bytes())
+	InvariantResult{
+		id: inv.id
+		kind: inv.kind
+		passed: false
+		message: msg
+		failureId: fid
+	}
+}
+
+fun ComputeOracleFailureId(specSha: String, results: List[InvariantResult]) -> String {
+	let arr: List[json.Value] = []
+	for r in results {
+		if !r.passed {
+			let fo: Map[String, json.Value] = [:]
+			fo.Set("id", json.Value.Str(r.id))
+			fo.Set("kind", json.Value.Str(r.kind.Name()))
+			fo.Set("failure_id", json.Value.Str(r.failureId))
+			arr.Push(json.Value.Obj(fo))
+		}
+	}
+	let root: Map[String, json.Value] = [:]
+	root.Set("schema", json.Value.Str("oakbox.oracle.fail/v1"))
+	root.Set("spec_sha256", json.Value.Str(specSha))
+	root.Set("failures", json.Value.Arr(arr))
+	kernel.Sha256Hex(kernel.CanonicalJsonString(json.Value.Obj(root)).Bytes())
+}

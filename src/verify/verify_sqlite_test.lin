@@ -1,0 +1,534 @@
+@file:When(BuildTarget.IS_TEST)
+
+import oakbox.kernel
+import oakbox.world
+import std.encoding
+import std.json
+import std.strings
+import std.testing
+
+// --- Minimal Pure-Lin SQLite3 Binary DB & WAL Test Fixture Builder ---
+
+fun TestWriteU16BE(buf: List[U8], off: I64, v: I64) {
+	buf.Set(off, ((v >> 8) & 0xFF) as U8)
+	buf.Set(off + 1, (v & 0xFF) as U8)
+}
+
+fun TestWriteU32BE(buf: List[U8], off: I64, v: U32) {
+	buf.Set(off, ((v >> 24u32) & 0xFFu32) as U8)
+	buf.Set(off + 1, ((v >> 16u32) & 0xFFu32) as U8)
+	buf.Set(off + 2, ((v >> 8u32) & 0xFFu32) as U8)
+	buf.Set(off + 3, (v & 0xFFu32) as U8)
+}
+
+fun TestAppendVarint(out: List[U8], val: I64) {
+	let v = val as U64
+	if v <= 0x7Fu64 {
+		out.Push(v as U8)
+		return
+	}
+	if v <= 0x3FFFu64 {
+		out.Push((((v >> 7u64) & 0x7Fu64) | 0x80u64) as U8)
+		out.Push((v & 0x7Fu64) as U8)
+		return
+	}
+	if v <= 0x1FFFFFu64 {
+		out.Push((((v >> 14u64) & 0x7Fu64) | 0x80u64) as U8)
+		out.Push((((v >> 7u64) & 0x7Fu64) | 0x80u64) as U8)
+		out.Push((v & 0x7Fu64) as U8)
+		return
+	}
+	out.Push((((v >> 21u64) & 0x7Fu64) | 0x80u64) as U8)
+	out.Push((((v >> 14u64) & 0x7Fu64) | 0x80u64) as U8)
+	out.Push((((v >> 7u64) & 0x7Fu64) | 0x80u64) as U8)
+	out.Push((v & 0x7Fu64) as U8)
+}
+
+fun TestEncodeRecord(vals: List[SqliteValue]) -> List[U8] {
+	let stBuf: List[U8] = []
+	let body: List[U8] = []
+	for v in vals {
+		match v {
+			.Null => TestAppendVarint(stBuf, 0)
+			.Int(n) => {
+				if n == 0 {
+					TestAppendVarint(stBuf, 8)
+				} else if n == 1 {
+					TestAppendVarint(stBuf, 9)
+				} else if n >= -128 && n <= 127 {
+					TestAppendVarint(stBuf, 1)
+					body.Push((n & 0xFF) as U8)
+				} else if n >= -32768 && n <= 32767 {
+					TestAppendVarint(stBuf, 2)
+					body.Push(((n >> 8) & 0xFF) as U8)
+					body.Push((n & 0xFF) as U8)
+				} else if n >= -2147483648 && n <= 2147483647 {
+					TestAppendVarint(stBuf, 4)
+					body.Push(((n >> 24) & 0xFF) as U8)
+					body.Push(((n >> 16) & 0xFF) as U8)
+					body.Push(((n >> 8) & 0xFF) as U8)
+					body.Push((n & 0xFF) as U8)
+				} else {
+					TestAppendVarint(stBuf, 6)
+					var shift: I64 = 56
+					for shift >= 0 {
+						body.Push(((n >> shift) & 0xFF) as U8)
+						shift -= 8
+					}
+				}
+			}
+			.Float(f) => {
+				// Supports exact 3.5 (0x400C000000000000) and -2.25 (0xC002000000000000) for test fixtures.
+				TestAppendVarint(stBuf, 7)
+				let bits: U64 = if f == 3.5 {
+					0x400C000000000000u64
+				} else if f == -2.25 {
+					0xC002000000000000u64
+				} else {
+					0x3FF0000000000000u64 // 1.0
+				}
+				var shift: I64 = 56
+				for shift >= 0 {
+					body.Push(((bits >> (shift as U64)) & 0xFFu64) as U8)
+					shift -= 8
+				}
+			}
+			.Text(s) => {
+				let bs = s.Bytes()
+				TestAppendVarint(stBuf, bs.Len() * 2 + 13)
+				body.AppendSlice(bs)
+			}
+			.Blob(b) => {
+				TestAppendVarint(stBuf, b.Len() * 2 + 12)
+				body.AppendSlice(b.AsSlice())
+			}
+		}
+	}
+	let hdrLenEst = stBuf.Len() + 1
+	let hdrLen = if hdrLenEst <= 127 {
+		hdrLenEst
+	} else {
+		stBuf.Len() + 2
+	}
+	let rec: List[U8] = []
+	TestAppendVarint(rec, hdrLen)
+	rec.AppendSlice(stBuf.AsSlice())
+	rec.AppendSlice(body.AsSlice())
+	rec
+}
+
+fun TestMakeZeroPage(pageSize: I64) -> List[U8] {
+	let p: List[U8] = List[U8].WithCapacity(pageSize)
+	var i: I64 = 0
+	for i < pageSize {
+		p.Push(0u8)
+		i += 1
+	}
+	p
+}
+
+fun TestWriteDbHeader(page1: List[U8], pageSize: I64, dbPages: I64) {
+	let magic = "SQLite format 3\0"
+	var i: I64 = 0
+	for i < 16 {
+		page1.Set(i, magic.ByteAt(i))
+		i += 1
+	}
+	TestWriteU16BE(page1, 16, if pageSize == 65536 { 1 } else { pageSize })
+	page1.Set(18, 2u8) // WAL read version
+	page1.Set(19, 2u8) // WAL write version
+	page1.Set(20, 0u8) // reserved space
+	page1.Set(21, 64u8)
+	page1.Set(22, 32u8)
+	page1.Set(23, 32u8)
+	TestWriteU32BE(page1, 28, dbPages as U32)
+	TestWriteU32BE(page1, 56, 1u32) // UTF-8
+}
+
+fun TestBuildLeafPage(pageSize: I64, isPage1: Bool, rowids: List[I64], records: List[List[U8]]) -> List[U8] {
+	let page = TestMakeZeroPage(pageSize)
+	let hdrOff = if isPage1 { 100 } else { 0 }
+	page.Set(hdrOff, 0x0Du8) // Leaf table B-tree
+	TestWriteU16BE(page, hdrOff + 3, records.Len())
+	var contentPos = pageSize
+	var i: I64 = 0
+	for i < records.Len() {
+		let cell: List[U8] = []
+		TestAppendVarint(cell, records[i].Len())
+		TestAppendVarint(cell, rowids[i])
+		cell.AppendSlice(records[i].AsSlice())
+		contentPos -= cell.Len()
+		var k: I64 = 0
+		for k < cell.Len() {
+			page.Set(contentPos + k, cell[k])
+			k += 1
+		}
+		TestWriteU16BE(page, hdrOff + 8 + i * 2, contentPos)
+		i += 1
+	}
+	TestWriteU16BE(page, hdrOff + 5, contentPos)
+	page
+}
+
+fun TestBuildInteriorPage(pageSize: I64, leftChildren: List[I64], keys: List[I64], rightChild: I64) -> List[U8] {
+	let page = TestMakeZeroPage(pageSize)
+	page.Set(0, 0x05u8) // Interior table B-tree
+	TestWriteU16BE(page, 3, leftChildren.Len())
+	TestWriteU32BE(page, 8, rightChild as U32)
+	var contentPos = pageSize
+	var i: I64 = 0
+	for i < leftChildren.Len() {
+		let cell: List[U8] = [0u8, 0u8, 0u8, 0u8]
+		TestWriteU32BE(cell, 0, leftChildren[i] as U32)
+		TestAppendVarint(cell, keys[i])
+		contentPos -= cell.Len()
+		var k: I64 = 0
+		for k < cell.Len() {
+			page.Set(contentPos + k, cell[k])
+			k += 1
+		}
+		TestWriteU16BE(page, 12 + i * 2, contentPos)
+		i += 1
+	}
+	TestWriteU16BE(page, 5, contentPos)
+	page
+}
+
+fun TestBuildWalBytes(
+	pageSize: I64,
+	bigEndian: Bool,
+	salt1: U32,
+	salt2: U32,
+	framePageNos: List[I64],
+	frameDbSizes: List[I64],
+	framePages: List[List[U8]],
+	appendBadTail: Bool,
+) -> List[U8] {
+	let out: List[U8] = TestMakeZeroPage(32)
+	TestWriteU32BE(out, 0, if bigEndian {
+		SQLITE_WAL_MAGIC_BE
+	} else {
+		SQLITE_WAL_MAGIC_LE
+	})
+	TestWriteU32BE(out, 4, SQLITE_WAL_FORMAT_VERSION)
+	TestWriteU32BE(out, 8, pageSize as U32)
+	TestWriteU32BE(out, 12, 1u32)
+	TestWriteU32BE(out, 16, salt1)
+	TestWriteU32BE(out, 20, salt2)
+	let hc = SqliteWalChecksum(out[0..24], 0u32, 0u32, bigEndian)
+	TestWriteU32BE(out, 24, hc.s0)
+	TestWriteU32BE(out, 28, hc.s1)
+
+	var s0 = hc.s0
+	var s1 = hc.s1
+	var i: I64 = 0
+	for i < framePages.Len() {
+		let fhdr = TestMakeZeroPage(24)
+		TestWriteU32BE(fhdr, 0, framePageNos[i] as U32)
+		TestWriteU32BE(fhdr, 4, frameDbSizes[i] as U32)
+		TestWriteU32BE(fhdr, 8, salt1)
+		TestWriteU32BE(fhdr, 12, salt2)
+		let c1 = SqliteWalChecksum(fhdr[0..8], s0, s1, bigEndian)
+		let c2 = SqliteWalChecksum(framePages[i].AsSlice(), c1.s0, c1.s1, bigEndian)
+		s0 = c2.s0
+		s1 = c2.s1
+		TestWriteU32BE(fhdr, 16, s0)
+		TestWriteU32BE(fhdr, 20, s1)
+		out.AppendSlice(fhdr.AsSlice())
+		out.AppendSlice(framePages[i].AsSlice())
+		i += 1
+	}
+	if appendBadTail {
+		// Append an uncommitted torn frame with corrupted checksum that must be ignored.
+		let badHdr = TestMakeZeroPage(24)
+		TestWriteU32BE(badHdr, 0, 2u32)
+		TestWriteU32BE(badHdr, 4, 2u32)
+		TestWriteU32BE(badHdr, 8, salt1)
+		TestWriteU32BE(badHdr, 12, salt2)
+		TestWriteU32BE(badHdr, 16, 0xDEADBEEFu32)
+		TestWriteU32BE(badHdr, 20, 0xCAFEBABEu32)
+		out.AppendSlice(badHdr.AsSlice())
+		out.AppendSlice(TestMakeZeroPage(pageSize).AsSlice())
+	}
+	out
+}
+
+/// Builds a real multi-page SQLite3 DB fixture (page 1 schema, page 2 interior, pages 3 & 4 leaves,
+/// page 5 overflow) covering all SQLite serial types.
+fun TestBuildSampleSqliteDb(includeThirdRow: Bool) -> List[U8] {
+	let ps: I64 = 512
+	let schemaRec = TestEncodeRecord([
+		.Text("table"),
+		.Text("items"),
+		.Text("items"),
+		.Int(2),
+		.Text("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, score REAL, qty INTEGER, tag BLOB, note TEXT)"),
+	])
+	let p1 = TestBuildLeafPage(ps, true, [1], [schemaRec])
+	TestWriteDbHeader(p1, ps, 5)
+
+	// Row 1 on leaf page 3: uses rowid alias (NULL in slot 0 -> becomes 10), i8/f64/0/blob/text.
+	let r1 = TestEncodeRecord([.Null, .Text("alpha"), .Float(3.5), .Int(0), .Blob([0xDEu8, 0xADu8]), .Null])
+	// Row 2 on leaf page 3: integer 1, negative i32, large text triggering overflow page 5!
+	let bigNoteSb = StringBuilder.WithCapacity(600)
+	var bi: I64 = 0
+	for bi < 500 {
+		bigNoteSb.AppendByte(b'z')
+		bi += 1
+	}
+	let bigNote = bigNoteSb.Build()
+	let r2 = TestEncodeRecord([.Null, .Text("beta"), .Float(-2.25), .Int(1), .Blob([0x01u8, 0x02u8, 0x03u8]), .Text(bigNote)])
+	// Leaf page 3 with r1 inline and r2 overflowing to page 5.
+	let p3 = TestMakeZeroPage(ps)
+	p3.Set(0, 0x0Du8)
+	TestWriteU16BE(p3, 3, 2)
+	let cell1: List[U8] = []
+	TestAppendVarint(cell1, r1.Len())
+	TestAppendVarint(cell1, 10)
+	cell1.AppendSlice(r1.AsSlice())
+	let c1Off = ps - cell1.Len()
+	var k: I64 = 0
+	for k < cell1.Len() {
+		p3.Set(c1Off + k, cell1[k])
+		k += 1
+	}
+	// Compute SQLite inline size for r2 on pageSize=512, reserved=0.
+	let maxLocal = ps - 35
+	let minLocal = (ps - 12) * 32 / 255 - 23
+	let kVal = minLocal + (r2.Len() - minLocal) % (ps - 4)
+	let inlineLen = if kVal <= maxLocal { kVal } else { minLocal }
+	let cell2: List[U8] = []
+	TestAppendVarint(cell2, r2.Len())
+	TestAppendVarint(cell2, 20)
+	cell2.AppendSlice(r2[0..inlineLen])
+	let ovPtrOff = cell2.Len()
+	cell2.Push(0u8)
+	cell2.Push(0u8)
+	cell2.Push(0u8)
+	cell2.Push(0u8)
+	TestWriteU32BE(cell2, ovPtrOff, 5u32)
+	let c2Off = c1Off - cell2.Len()
+	k = 0
+	for k < cell2.Len() {
+		p3.Set(c2Off + k, cell2[k])
+		k += 1
+	}
+	TestWriteU16BE(p3, 8, c1Off)
+	TestWriteU16BE(p3, 10, c2Off)
+	TestWriteU16BE(p3, 5, c2Off)
+
+	// Overflow page 5 holds remainder of r2.
+	let p5 = TestMakeZeroPage(ps)
+	TestWriteU32BE(p5, 0, 0u32) // next overflow = 0
+	let rem = r2.Len() - inlineLen
+	k = 0
+	for k < rem {
+		p5.Set(4 + k, r2[inlineLen + k])
+		k += 1
+	}
+
+	// Leaf page 4 (right child of interior page 2).
+	let p4 = if includeThirdRow {
+		let r3 = TestEncodeRecord([.Null, .Text("gamma"), .Float(1.0), .Int(42000), .Blob([]), .Text("ok")])
+		TestBuildLeafPage(ps, false, [30], [r3])
+	} else {
+		TestBuildLeafPage(ps, false, [], [])
+	}
+
+	// Interior page 2 points left -> page 3 (key 20), right -> page 4.
+	let p2 = TestBuildInteriorPage(ps, [3], [20], 4)
+
+	let db: List[U8] = List[U8].WithCapacity(ps * 5)
+	db.AppendSlice(p1.AsSlice())
+	db.AppendSlice(p2.AsSlice())
+	db.AppendSlice(p3.AsSlice())
+	db.AppendSlice(p4.AsSlice())
+	db.AppendSlice(p5.AsSlice())
+	db
+}
+
+@Test
+fun TestSqliteReadBinaryInteriorOverflowAndWalOverlay(t: ^testing.Test) {
+	let dbBase = TestBuildSampleSqliteDb(false)
+	let parsedBase = t.AssertOk(ReadSqliteBytes(dbBase.AsSlice(), .None))
+	t.Equal(parsedBase.pageSize, 512)
+	let tbl = match parsedBase.GetTable("items") {
+		.Some(x) => x
+		.None => {
+			t.Fail("items table missing")
+			return
+		}
+	}
+	t.Equal(tbl.rows.Len(), 2)
+	t.Equal(tbl.rows[0].values[0], SqliteValue.Int(10)) // INTEGER PRIMARY KEY rowid alias!
+	t.Equal(tbl.rows[0].values[1], SqliteValue.Text("alpha"))
+	t.Equal(tbl.rows[0].values[2], SqliteValue.Float(3.5))
+	t.Equal(tbl.rows[0].values[3], SqliteValue.Int(0))
+	t.Equal(tbl.rows[0].values[5], SqliteValue.Null)
+	t.Equal(tbl.rows[1].values[0], SqliteValue.Int(20))
+	t.Equal(tbl.rows[1].values[2], SqliteValue.Float(-2.25))
+	t.Equal(tbl.rows[1].values[3], SqliteValue.Int(1))
+	match tbl.rows[1].values[5] {
+		.Text(s) => t.Equal(s.Len(), 500)
+		_ => t.Fail("expected 500-byte overflow text")
+	}
+
+	// Build committed WAL (LE magic) that replaces page 4 with a 3rd row, plus an uncommitted torn tail!
+	let r3 = TestEncodeRecord([.Null, .Text("gamma"), .Float(1.0), .Int(42000), .Blob([]), .Text("ok")])
+	let newP4 = TestBuildLeafPage(512, false, [30], [r3])
+	let walLe = TestBuildWalBytes(512, false, 0x11223344u32, 0x55667788u32, [4], [5], [newP4], true)
+	let parsedWal = t.AssertOk(ReadSqliteBytes(dbBase.AsSlice(), .Some(walLe.AsSlice())))
+	t.Equal(parsedWal.walTxCount, 1)
+	let tblWal = match parsedWal.GetTable("items") {
+		.Some(x) => x
+		.None => {
+			t.Fail("items table missing after WAL")
+			return
+		}
+	}
+	t.Equal(tblWal.rows.Len(), 3)
+	t.Equal(tblWal.rows[2].values[0], SqliteValue.Int(30))
+	t.Equal(tblWal.rows[2].values[3], SqliteValue.Int(42000))
+
+	// Also verify BE magic WAL matches checkpointed 3-row DB semantically via DiffSqlite!
+	let walBe = TestBuildWalBytes(512, true, 0xAABBCCDDu32, 0x01020304u32, [4], [5], [newP4], false)
+	let parsedWalBe = t.AssertOk(ReadSqliteBytes(dbBase.AsSlice(), .Some(walBe.AsSlice())))
+	let dbCheckpointed = t.AssertOk(ReadSqliteBytes(TestBuildSampleSqliteDb(true).AsSlice(), .None))
+	let sameDiff = DiffSqlite(dbCheckpointed, parsedWalBe)
+	t.Assert(sameDiff.identical, "WAL-overlaid DB must equal checkpointed DB")
+
+	// Diff between 2-row and 3-row DB detects exact missing row key.
+	let diffRes = DiffSqlite(dbCheckpointed, parsedBase)
+	t.Assert(!diffRes.identical, "2-row vs 3-row DB must differ")
+	t.Equal(diffRes.differences.Len(), 1)
+	t.Equal(diffRes.differences[0].table, "items")
+	t.Equal(diffRes.differences[0].key, "id=30")
+	t.Equal(diffRes.differences[0].column, "$row")
+}
+
+@Test
+fun TestSqliteQueryEvalAndRejectMutating(t: ^testing.Test) {
+	let db = t.AssertOk(ReadSqliteBytes(TestBuildSampleSqliteDb(true).AsSlice(), .None))
+
+	t.Equal(t.AssertOk(SqliteQueryScalar(db, "SELECT COUNT(*) FROM items")), SqliteValue.Int(3))
+	t.Equal(t.AssertOk(SqliteQueryScalar(db, "SELECT COUNT(note) FROM items")), SqliteValue.Int(2))
+	t.Equal(t.AssertOk(SqliteQueryScalar(db, "SELECT SUM(qty) FROM items")), SqliteValue.Int(42001))
+	t.Equal(t.AssertOk(SqliteQueryScalar(db, "SELECT MIN(id) FROM items")), SqliteValue.Int(10))
+	t.Equal(t.AssertOk(SqliteQueryScalar(db, "SELECT MAX(id) FROM items WHERE name LIKE '%a%'")), SqliteValue.Int(30))
+
+	let proj = t.AssertOk(SqliteQueryEval(db, "SELECT name, qty FROM items WHERE id >= 10 AND note IS NOT NULL ORDER BY qty DESC LIMIT 1"))
+	t.Equal(proj.columns.Len(), 2)
+	t.Equal(proj.rows.Len(), 1)
+	t.Equal(proj.rows[0][0], SqliteValue.Text("gamma"))
+	t.Equal(proj.rows[0][1], SqliteValue.Int(42000))
+
+	// Mutating and unsupported statements fail closed deterministically.
+	t.Equal(t.AssertErr(SqliteQueryEval(db, "DELETE FROM items")).kind, .Unsupported)
+	t.Equal(t.AssertErr(SqliteQueryEval(db, "UPDATE items SET qty = 0")).kind, .Unsupported)
+	t.Equal(t.AssertErr(SqliteQueryEval(db, "INSERT INTO items VALUES (1)")).kind, .Unsupported)
+	t.Equal(t.AssertErr(SqliteQueryEval(db, "PRAGMA table_info(items)")).kind, .Unsupported)
+	t.Equal(t.AssertErr(SqliteQueryEval(db, "SELECT * FROM items; DROP TABLE items")).kind, .Unsupported)
+}
+
+fun TestBuildSampleBplist() -> List[U8] {
+	// Constructs a real bplist00 binary plist for:
+	// { "active": true, "count": 42, "ratio": 3.5, "title": "hi😀", "tags": ["a", 0], "blob": [0x01, 0x02], "ts": 2001-01-01T00:00:00Z }
+	let out: List[U8] = []
+	out.AppendSlice("bplist00".Bytes())
+	let offsets: List[I64] = []
+
+	// Obj 0: root dict (7 entries -> keys 1..7, vals 8..14)
+	offsets.Push(out.Len())
+	out.Push(0xD7u8)
+	var i: I64 = 1
+	for i <= 7 {
+		out.Push(i as U8)
+		i += 1
+	}
+	i = 8
+	for i <= 14 {
+		out.Push(i as U8)
+		i += 1
+	}
+
+	// Keys 1..7 (ASCII strings)
+	for k in ["active", "count", "ratio", "title", "tags", "blob", "ts"] {
+		offsets.Push(out.Len())
+		out.Push((0x50 | k.Len()) as U8)
+		out.AppendSlice(k.Bytes())
+	}
+	// Obj 8: true
+	offsets.Push(out.Len())
+	out.Push(0x09u8)
+	// Obj 9: int 42 (1 byte)
+	offsets.Push(out.Len())
+	out.Push(0x10u8)
+	out.Push(42u8)
+	// Obj 10: real 3.5 (f64 BE 0x400C000000000000)
+	offsets.Push(out.Len())
+	out.Push(0x23u8)
+	out.AppendSlice([0x40u8, 0x0Cu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8].AsSlice())
+	// Obj 11: UTF-16BE string "hi😀" (4 UTF-16 code units: 'h', 'i', 0xD83D, 0xDE00)
+	offsets.Push(out.Len())
+	out.Push(0x64u8)
+	out.AppendSlice([0x00u8, b'h', 0x00u8, b'i', 0xD8u8, 0x3Du8, 0xDEu8, 0x00u8].AsSlice())
+	// Obj 12: array [obj 15, obj 16]
+	offsets.Push(out.Len())
+	out.Push(0xA2u8)
+	out.Push(15u8)
+	out.Push(16u8)
+	// Obj 13: data [0x01, 0x02]
+	offsets.Push(out.Len())
+	out.Push(0x42u8)
+	out.Push(0x01u8)
+	out.Push(0x02u8)
+	// Obj 14: date 0.0 -> 2001-01-01T00:00:00Z
+	offsets.Push(out.Len())
+	out.Push(0x33u8)
+	out.AppendSlice([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8].AsSlice())
+	// Obj 15: "a"
+	offsets.Push(out.Len())
+	out.Push(0x51u8)
+	out.Push(b'a')
+	// Obj 16: false
+	offsets.Push(out.Len())
+	out.Push(0x08u8)
+
+	let offTablePos = out.Len()
+	for o in offsets {
+		out.Push(o as U8)
+	}
+	// 32-byte trailer: 6 unused, offsetIntSize=1, objectRefSize=1, numObjects=17, top=0, offTablePos
+	let trailer = TestMakeZeroPage(32)
+	trailer.Set(6, 1u8)
+	trailer.Set(7, 1u8)
+	TestWriteU32BE(trailer, 12, offsets.Len() as U32)
+	TestWriteU32BE(trailer, 28, offTablePos as U32)
+	out.AppendSlice(trailer.AsSlice())
+	out
+}
+
+@Test
+fun TestPlistXmlAndBinaryCanonicalParity(t: ^testing.Test) {
+	let bplistBytes = TestBuildSampleBplist()
+	let fromBin = t.AssertOk(ParsePlist(bplistBytes.AsSlice()))
+
+	let xmlPlist = #"<?xml version="1.0" encoding="UTF-8"?>\#n"# +
+		#"<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\#n"# +
+		#"<plist version="1.0"><dict>"# + "<key>active</key><true/>" +
+		"<key>count</key><integer>42</integer>" + "<key>ratio</key><real>3.5</real>" +
+		"<key>title</key><string>hi😀</string>" +
+		"<key>tags</key><array><string>a</string><false/></array>" + "<key>blob</key><data>" +
+		encoding.Base64Encode([0x01u8, 0x02u8].AsSlice()) + "</data>" +
+		"<key>ts</key><date>2001-01-01T00:00:00Z</date>" + "</dict></plist>"
+	let fromXml = t.AssertOk(ParsePlist(xmlPlist.Bytes()))
+
+	t.Equal(kernel.CanonicalJsonString(fromBin), kernel.CanonicalJsonString(fromXml))
+	t.Equal(fromBin.GetStr("title") ?? "", "hi😀")
+	t.Equal(fromBin.GetInt("count") ?? 0, 42)
+	t.Equal(fromBin.GetBool("active") ?? false, true)
+
+	// Fail-closed on <!ENTITY DTD injection.
+	let xxe = #"<!DOCTYPE plist [<!ENTITY x "boom">]><plist><string>&x;</string></plist>"#
+	t.Equal(t.AssertErr(ParseXmlPlist(xxe)).kind, .InvalidInput)
+}

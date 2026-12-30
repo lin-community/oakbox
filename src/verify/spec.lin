@@ -1,0 +1,333 @@
+//! Pinned `.oakspec` specification loader, mandatory SHA-256 pin enforcement, and
+//! `InitSpec` starter generator (`oakbox.verify`).
+
+import oakbox.kernel
+import oakbox.world
+import std.fs
+import std.json
+import std.strings
+import toml
+
+/// Default starter specification filename created by `InitSpec`.
+pub const DEFAULT_SPEC_FILENAME: String = "oakbox.oakspec"
+
+/// Supported invariant types (7 Simbox invariants + 3 file/image invariants).
+pub enum InvariantKind {
+	SqliteRowCount
+	SqliteQueryAssert
+	SqliteRowsPreserved
+	JsonFieldEquals
+	PrefsPreserved
+	HttpAtMostOnce
+	WorldConverged
+	FileExists
+	FileAbsent
+	PngMaxDiffRatio
+}
+
+def InvariantKind {
+	/// Returns the canonical snake_case invariant identifier.
+	pub fun Name(self) -> String {
+		match self {
+			.SqliteRowCount => "sqlite_row_count"
+			.SqliteQueryAssert => "sqlite_query_assert"
+			.SqliteRowsPreserved => "sqlite_rows_preserved"
+			.JsonFieldEquals => "json_field_equals"
+			.PrefsPreserved => "prefs_preserved"
+			.HttpAtMostOnce => "http_at_most_once"
+			.WorldConverged => "world_converged"
+			.FileExists => "file_exists"
+			.FileAbsent => "file_absent"
+			.PngMaxDiffRatio => "png_max_diff_ratio"
+		}
+	}
+
+	/// Parses a snake_case invariant kind string fail-closed.
+	pub fun Parse(s: String) -> InvariantKind ! world.OakError {
+		let k = s.Trim().ToAsciiLower()
+		if k == "sqlite_row_count" {
+			return .Ok(.SqliteRowCount)
+		}
+		if k == "sqlite_query_assert" {
+			return .Ok(.SqliteQueryAssert)
+		}
+		if k == "sqlite_rows_preserved" {
+			return .Ok(.SqliteRowsPreserved)
+		}
+		if k == "json_field_equals" {
+			return .Ok(.JsonFieldEquals)
+		}
+		if k == "prefs_preserved" {
+			return .Ok(.PrefsPreserved)
+		}
+		if k == "http_at_most_once" {
+			return .Ok(.HttpAtMostOnce)
+		}
+		if k == "world_converged" {
+			return .Ok(.WorldConverged)
+		}
+		if k == "file_exists" {
+			return .Ok(.FileExists)
+		}
+		if k == "file_absent" {
+			return .Ok(.FileAbsent)
+		}
+		if k == "png_max_diff_ratio" {
+			return .Ok(.PngMaxDiffRatio)
+		}
+		.Err(world.OakError.New(.InvalidInput, "oakspec: unknown invariant kind '" + s + "'"))
+	}
+}
+
+def InvariantKind: Eq {
+	pub fun Eq(self, other: InvariantKind) -> Bool {
+		self.Name() == other.Name()
+	}
+}
+
+/// Single parsed invariant rule from an `.oakspec` file.
+pub struct InvariantSpec {
+	pub id: String
+	pub kind: InvariantKind
+	pub path: String = ""
+	pub db: String = ""
+	pub table: String = ""
+	pub query: String = ""
+	pub whereClause: String = ""
+	pub pointer: String = ""
+	pub expectedJson: ?json.Value = .None
+	pub hasMin: Bool = false
+	pub minVal: I64 = 0
+	pub hasMax: Bool = false
+	pub maxVal: I64 = 0
+	pub hasEqualsInt: Bool = false
+	pub equalsInt: I64 = 0
+	pub keys: List[String] = []
+	pub method: String = ""
+	pub urlPrefix: String = ""
+	pub idempotencyHeader: String = ""
+	pub maxCalls: I64 = 1
+	pub expectedSha256: String = ""
+	pub maxDiffRatio: F64 = 0.0
+	pub baselinePath: String = ""
+	pub ignorePaths: List[String] = []
+}
+
+/// Parsed `.oakspec` document.
+pub struct OakSpec {
+	pub version: String
+	pub name: String
+	pub description: String
+	pub invariants: List[InvariantSpec]
+}
+
+/// Verified, SHA-256-pinned `.oakspec` loaded from disk or bytes.
+pub struct PinnedSpec {
+	pub specPath: String
+	pub sha256: String
+	pub spec: OakSpec
+}
+
+/// Loads an `.oakspec` file and enforces its mandatory SHA-256 pin fail-closed.
+///
+/// If `explicitSha256` is `.Some(hex)`, the file's SHA-256 must match `hex`.
+/// Otherwise, `<specPath>.sha256` MUST exist and contain the matching 64-char lowercase hex digest.
+pub fun LoadPinnedSpec(specPath: String, explicitSha256: ?String) -> PinnedSpec ! world.OakError {
+	if specPath.Trim().Len() == 0 {
+		return .Err(world.OakError.New(.InvalidPath, "oakspec: specPath cannot be empty"))
+	}
+	let rawBytes = match fs.ReadBytes(specPath) {
+		.Ok(b) => b
+		.Err(e) => return .Err(world.OakError.New(.NotFound, "oakspec: read failed: " + e.ToString()))
+	}
+	let expectedPin = match explicitSha256 {
+		.Some(pin) => {
+			let trimmed = pin.Trim().ToAsciiLower()
+			if !kernel.IsValidHex64(trimmed) {
+				return .Err(world.OakError.New(.VerifyFailed, "oakspec: invalid explicit spec_sha256"))
+			}
+			trimmed
+		}
+		.None => {
+			let sidecar = specPath + ".sha256"
+			if !fs.Exists(sidecar) {
+				return .Err(world.OakError.New(
+					.VerifyFailed,
+					"oakspec: missing mandatory SHA-256 pin (pass spec_sha256 or create " + sidecar + ")",
+				))
+			}
+			let rawPin = match fs.ReadText(sidecar) {
+				.Ok(s) => s
+				.Err(e) => return .Err(world.OakError.New(.IoError, "oakspec: read sidecar pin failed: " + e.ToString()))
+			}
+			let pin = ExtractHexPin(rawPin)
+			if !kernel.IsValidHex64(pin) {
+				return .Err(world.OakError.New(.VerifyFailed, "oakspec: sidecar .sha256 is not a valid 64-char hex digest"))
+			}
+			pin
+		}
+	}
+	let actualSha = kernel.Sha256Hex(rawBytes.AsSlice())
+	if actualSha != expectedPin {
+		return .Err(world.OakError.New(
+			.VerifyFailed,
+			"oakspec: SHA-256 pin mismatch (expected " + expectedPin + ", got " + actualSha + ")",
+		))
+	}
+	let spec = try ParseOakSpecText(String.FromBytes(rawBytes.AsSlice()))
+	.Ok(PinnedSpec{ specPath: specPath; sha256: actualSha; spec: spec })
+}
+
+/// Parses an `.oakspec` text document (JSON or TOML) without filesystem I/O.
+pub fun ParseOakSpecText(rawText: String) -> OakSpec ! world.OakError {
+	let trimmed = rawText.Trim()
+	if trimmed.Len() == 0 {
+		return .Err(world.OakError.New(.InvalidInput, "oakspec: empty specification"))
+	}
+	let rootVal = if trimmed.ByteAt(0) == b'{' {
+		match json.Parse(trimmed) {
+			.Ok(v) => v
+			.Err(e) => return .Err(world.OakError.New(.JsonError, "oakspec: invalid JSON: " + e.ToString()))
+		}
+	} else {
+		match toml.Parse(trimmed) {
+			.Ok(tv) => TomlToJson(tv)
+			.Err(e) => return .Err(world.OakError.New(.InvalidInput, "oakspec: invalid TOML: " + e.ToString()))
+		}
+	}
+	let version = rootVal.GetStr("version") ?? "1"
+	let name = rootVal.GetStr("name") ?? "unnamed"
+	let description = rootVal.GetStr("description") ?? ""
+	let invArr = match rootVal.GetArr("invariants") {
+		.Some(a) => a
+		.None => return .Err(world.OakError.New(.InvalidInput, "oakspec: missing 'invariants' array"))
+	}
+	let invariants: List[InvariantSpec] = List[InvariantSpec].WithCapacity(invArr.Len())
+	var idx: I64 = 0
+	for item in invArr {
+		idx += 1
+		let kindStr = match item.GetStr("kind") {
+			.Some(k) => k
+			.None => match item.GetStr("type") {
+				.Some(k) => k
+				.None => return .Err(world.OakError.New(.InvalidInput, "oakspec: invariant #" + idx.ToString() + " missing 'kind'"))
+			}
+		}
+		let kind = try InvariantKind.Parse(kindStr)
+		let id = item.GetStr("id") ?? "inv_" + idx.ToString() + "_" + kind.Name()
+		var inv = InvariantSpec{
+			id: id
+			kind: kind
+			path: item.GetStr("path") ?? ""
+			db: item.GetStr("db") ?? item.GetStr("path") ?? ""
+			table: item.GetStr("table") ?? ""
+			query: item.GetStr("query") ?? ""
+			whereClause: item.GetStr("where") ?? ""
+			pointer: item.GetStr("pointer") ?? ""
+			expectedJson: item.Get("expected")
+			method: item.GetStr("method") ?? ""
+			urlPrefix: item.GetStr("url_prefix") ?? item.GetStr("path_prefix") ?? ""
+			idempotencyHeader: item.GetStr("idempotency_header") ?? ""
+			maxCalls: item.GetInt("max_calls") ?? 1
+			expectedSha256: item.GetStr("sha256") ?? ""
+			baselinePath: item.GetStr("baseline_path") ?? ""
+		}
+		if let .Some(mn) = item.GetInt("min") {
+			inv.hasMin = true
+			inv.minVal = mn
+		}
+		if let .Some(mx) = item.GetInt("max") {
+			inv.hasMax = true
+			inv.maxVal = mx
+		}
+		if let .Some(eq) = item.GetInt("equals") {
+			inv.hasEqualsInt = true
+			inv.equalsInt = eq
+		}
+		if let .Some(expVal) = item.Get("equals") {
+			if inv.expectedJson == .None {
+				inv.expectedJson = .Some(expVal)
+			}
+		}
+		if let .Some(ratio) = item.GetFloat("max_diff_ratio") {
+			inv.maxDiffRatio = ratio
+		} else if let .Some(ratioInt) = item.GetInt("max_diff_ratio") {
+			inv.maxDiffRatio = ratioInt as F64
+		}
+		if let .Some(kArr) = item.GetArr("keys") {
+			let ks: List[String] = []
+			for kv in kArr {
+				if let .Some(s) = kv.AsStr() {
+					ks.Push(s)
+				}
+			}
+			inv.keys = ks
+		}
+		if let .Some(ignArr) = item.GetArr("ignore_paths") {
+			let igs: List[String] = []
+			for iv in ignArr {
+				if let .Some(s) = iv.AsStr() {
+					igs.Push(s)
+				}
+			}
+			inv.ignorePaths = igs
+		}
+		invariants.Push(inv)
+	}
+	.Ok(OakSpec{
+		version: version
+		name: name
+		description: description
+		invariants: invariants
+	})
+}
+
+/// Generates a starter `oakbox.oakspec` and pinned `oakbox.oakspec.sha256` in `dir`.
+/// Refuses to overwrite if either file already exists.
+pub fun InitSpec(dir: String) -> PinnedSpec ! world.OakError {
+	if dir.Trim().Len() == 0 {
+		return .Err(world.OakError.New(.InvalidPath, "InitSpec: dir cannot be empty"))
+	}
+	let cleanDir = TrimEndSlash(dir)
+	match fs.EnsureDir(cleanDir) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(world.OakError.New(.IoError, "InitSpec: ensure dir failed: " + e.ToString()))
+	}
+	let specPath = JoinDirRel(cleanDir, DEFAULT_SPEC_FILENAME)
+	let pinPath = specPath + ".sha256"
+	if fs.Exists(specPath) {
+		return .Err(world.OakError.New(.AlreadyExists, "InitSpec: refusing to overwrite existing " + specPath))
+	}
+	if fs.Exists(pinPath) {
+		return .Err(world.OakError.New(.AlreadyExists, "InitSpec: refusing to overwrite existing " + pinPath))
+	}
+	let starter = "{\n" + #"  "version": "1",\#n"# + #"  "name": "oakbox-starter-spec",\#n"# +
+		#"  "description": "Starter deterministic verification specification for oakbox.",\#n"# +
+		#"  "invariants": [\#n"# + "    {\n" + #"      "id": "world-converged",\#n"# +
+		#"      "kind": "world_converged"\#n"# + "    }\n" + "  ]\n" + "}\n"
+	let sha = kernel.Sha256Hex(starter.Bytes())
+	match fs.WriteText(specPath, starter) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(world.OakError.New(.IoError, "InitSpec: write spec failed: " + e.ToString()))
+	}
+	match fs.WriteText(pinPath, sha + "  " + DEFAULT_SPEC_FILENAME + "\n") {
+		.Ok(_) => {}
+		.Err(e) => return .Err(world.OakError.New(.IoError, "InitSpec: write pin failed: " + e.ToString()))
+	}
+	LoadPinnedSpec(specPath, .Some(sha))
+}
+
+/// Extracts the leading 64-character lowercase hex digest from a `.sha256` sidecar file
+/// (accepts both `<hex>` and `<hex>  <filename>` sha256sum format).
+pub fun ExtractHexPin(raw: String) -> String {
+	let trimmed = raw.Trim()
+	var end: I64 = 0
+	for end < trimmed.Len() {
+		let b = trimmed.ByteAt(end)
+		if IsAsciiWs(b) {
+			break
+		}
+		end += 1
+	}
+	String.FromBytes(trimmed.Bytes()[0..end]).ToAsciiLower()
+}

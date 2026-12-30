@@ -1,0 +1,11 @@
+@file:When(BuildTarget.HAS_PROCESS)
+
+import mcp
+import oakbox.world
+
+fun PlatServeStdio(server: mcp.McpServer) -> Unit ! world.OakError {
+	match mcp.ServeStdio(server) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(world.OakError.New(.IoError, "mcp stdio transport failed: " + e.ToString()))
+	}
+}

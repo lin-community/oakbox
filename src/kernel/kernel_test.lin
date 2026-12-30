@@ -1,0 +1,226 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.fs
+import std.testing
+
+@Test
+fun TestPolicyAll13StepsAndImmutableAppleGuardrails(t: ^testing.Test) {
+	let allSteps = StepKind.All()
+	t.Equal(allSteps.Len(), 13)
+	for st in allSteps {
+		let parsed = t.AssertSome(StepKind.Parse(st.Name()))
+		t.Equal(parsed, st)
+	}
+
+	let linuxNode = NodeDescriptor{
+		id: "kvm-1"
+		provenance: .LinuxKvm
+		available: true
+		priority: 10
+	}
+	let localNode = NodeDescriptor{
+		id: "local-1"
+		provenance: .LocalHost
+		available: true
+		priority: 5
+	}
+	let appleNode = NodeDescriptor{
+		id: "mac-1"
+		provenance: .AppleHardware
+		available: true
+		priority: 1
+	}
+
+	// Even with empty override OR attempt to allow LinuxKvm on Sign/Archive/Release/KmpLink/XcodeAsset,
+	// mandatory Apple-hardware guardrail MUST stay enforced!
+	let policy = RoutingPolicy.Default()
+	policy.stepOverrides.Set("sign", [])
+	policy.stepOverrides.Set("archive", [.LinuxKvm])
+	policy.stepOverrides.Set("release", [.LinuxKvm, .AppleHardware])
+
+	match RouteStep(policy, .Sign, [linuxNode, localNode]) {
+		.ProvenanceRefused(_) => {}
+		_ => t.Fail("sign must refuse non-Apple nodes even with empty override")
+	}
+	match RouteStep(policy, .Archive, [linuxNode, appleNode]) {
+		.ProvenanceRefused(_) => {}
+		_ => t.Fail("archive override excluding AppleHardware must refuse")
+	}
+	match RouteStep(policy, .Release, [linuxNode, appleNode]) {
+		.Selected(n) => t.Equal(n.id, "mac-1")
+		_ => t.Fail("release must select AppleHardware node")
+	}
+	for step in [StepKind.KmpLink, StepKind.XcodeAsset] {
+		match RouteStep(policy, step, [linuxNode]) {
+			.ProvenanceRefused(_) => {}
+			_ => t.Fail("mandatory Apple step must refuse LinuxKvm")
+		}
+	}
+
+	// Preference-ordered selection for normal step (`build`).
+	match RouteStep(policy, .Build, [localNode, linuxNode]) {
+		.Selected(n) => t.Equal(n.id, "kvm-1")
+		_ => t.Fail("build should prefer LinuxKvm over LocalHost per preferenceOrder")
+	}
+
+	// Unavailable when provenance matches but node is offline.
+	let downApple = NodeDescriptor{ id: "mac-off"; provenance: .AppleHardware; available: false }
+	match RouteStep(policy, .Sign, [downApple]) {
+		.Unavailable(_) => {}
+		_ => t.Fail("offline matching node must return Unavailable")
+	}
+
+	// Denied step.
+	let denyPolicy = RoutingPolicy{ deniedSteps: [.Sweep] }
+	match RouteStep(denyPolicy, .Sweep, [appleNode, linuxNode]) {
+		.Denied(_) => {}
+		_ => t.Fail("denied step must return Denied")
+	}
+}
+
+@Test
+fun TestGrantStoreDigestOnlyScopeWindowAndRevocation(t: ^testing.Test) {
+	var store = GrantStore.New()
+	let scope = GrantScope{ role: "runner"; project: "payments"; target: "ios-sim" }
+	let rawTok = "oak_cap_0123456789abcdef"
+	let rec = t.AssertOk(store.Issue("g-1", rawTok, scope, 1000, 2000))
+	t.Equal(rec.grantId, "g-1")
+	t.Equal(rec.tokenDigest, HashGrantToken(rawTok))
+
+	// Valid inside [1000, 2000)
+	match store.Verify(rawTok, scope, 1000) {
+		.Allowed(r) => t.Equal(r.grantId, "g-1")
+		_ => t.Fail("token must be valid at issuedAtMs")
+	}
+	// Not yet valid before issuedAtMs
+	match store.Verify(rawTok, scope, 999) {
+		.NotYetValid => {}
+		_ => t.Fail("expected NotYetValid before issuedAtMs")
+	}
+	// Expired at exact expiresAtMs (half-open interval)
+	match store.Verify(rawTok, scope, 2000) {
+		.Expired => {}
+		_ => t.Fail("expected Expired at expiresAtMs")
+	}
+	// Scope mismatch
+	let wrongScope = GrantScope{ role: "runner"; project: "payments"; target: "android-emu" }
+	match store.Verify(rawTok, wrongScope, 1500) {
+		.ScopeMismatch => {}
+		_ => t.Fail("expected ScopeMismatch")
+	}
+	// Wrong token
+	match store.Verify("oak_cap_wrong_token_xxxx", scope, 1500) {
+		.InvalidToken => {}
+		_ => t.Fail("expected InvalidToken")
+	}
+	// Revocation
+	store.Revoke("g-1")
+	match store.Verify(rawTok, scope, 1500) {
+		.Revoked => {}
+		_ => t.Fail("expected Revoked after Revoke()")
+	}
+}
+
+@Test
+fun TestManifestPreflightAndCanonicalJsonHashing(t: ^testing.Test) {
+	t.Equal(t.AssertOk(ValidateArchivePath("dir_1/sub-2/file.json", 128)), "dir_1/sub-2/file.json")
+	t.Equal(t.AssertErr(ValidateArchivePath("../escape.txt", 128)).kind, .InvalidPath)
+	t.Equal(t.AssertErr(ValidateArchivePath("/etc/passwd", 128)).kind, .InvalidPath)
+	t.Equal(t.AssertErr(ValidateArchivePath(".hidden", 128)).kind, .InvalidPath)
+	t.Equal(t.AssertErr(ValidateArchivePath("a/b c.txt", 128)).kind, .InvalidPath)
+
+	let budget = ArchiveBudget{
+		maxEntries: 10
+		maxFileBytes: 100
+		maxTotalBytes: 150
+		maxPathLen: 128
+	}
+	let okBytes = t.AssertOk(PreflightArchiveEntries(
+		[
+			ArchiveEntryPreflight{ path: "a.txt"; size: 60 },
+			ArchiveEntryPreflight{ path: "dir/b.txt"; size: 90 },
+		],
+		budget,
+	))
+	t.Equal(okBytes, 150)
+
+	t.Equal(
+		t.AssertErr(PreflightArchiveEntries([ArchiveEntryPreflight{ path: "sym.txt"; size: 1; isSymlink: true }], budget)).kind,
+		.SymlinkRejected,
+	)
+	t.Equal(
+		t.AssertErr(PreflightArchiveEntries([ArchiveEntryPreflight{ path: "hard.txt"; size: 1; isHardlink: true }], budget)).kind,
+		.HardlinkRejected,
+	)
+	t.Equal(
+		t.AssertErr(PreflightArchiveEntries(
+			[
+				ArchiveEntryPreflight{ path: "a.txt"; size: 100 },
+				ArchiveEntryPreflight{ path: "b.txt"; size: 60 },
+			],
+			budget,
+		)).kind,
+		.LimitExceeded,
+	)
+
+	// Canonical JSON hashing must be identical regardless of key order or whitespace.
+	let d1 = t.AssertOk(HashCanonicalJsonString(#"{ "b": 2, "a": { "y": true, "x": 1 } }"#))
+	let d2 = t.AssertOk(HashCanonicalJsonString(#"{"a":{"x":1,"y":true},"b":2}"#))
+	t.Equal(d1, d2)
+	t.Assert(IsValidHex64(d1.sha256), "sha256 hex64")
+	t.Assert(IsValidHex64(d1.blake3), "blake3 hex64")
+}
+
+@Test
+fun TestLeaseFileJournalLifecycleFencingAndFailClosedCorruption(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let jpath = dir + "/lease.journal"
+	var j = t.AssertOk(FileJournal.Open(jpath, "sim-iphone-16"))
+
+	// Reject Acquire when frozen or stopped.
+	let frozen = DeviceRuntimeState{ running: true; frozen: true; allEffectsCleared: false }
+	t.Equal(t.AssertErr(j.Acquire("worker-a", frozen, 1000, 5000)).kind, .InvalidState)
+
+	// Acquire when RunningAndUnfrozen.
+	let healthy = DeviceRuntimeState{ running: true; frozen: false; allEffectsCleared: false }
+	let r1 = t.AssertOk(j.Acquire("worker-a", healthy, 1000, 5000))
+	t.Equal(r1.state, .Active)
+	t.Equal(r1.revision, 1)
+	t.Equal(r1.generation, 1)
+
+	// Conflict while active.
+	t.Equal(t.AssertErr(j.Acquire("worker-b", healthy, 2000, 5000)).kind, .LeaseConflict)
+	// Stale fence rejected on Release.
+	t.Equal(t.AssertErr(j.Release("worker-a", 0, 1, 2500)).kind, .FenceViolation)
+	// Valid Release.
+	let r2 = t.AssertOk(j.Release("worker-a", 1, 1, 2500))
+	t.Equal(r2.state, .Free)
+	t.Equal(r2.revision, 2)
+
+	// ReserveCooldown + Reconcile after cooldown elapsed.
+	let r3 = t.AssertOk(j.ReserveCooldown(2, 1, 2500, 1000))
+	t.Equal(r3.state, .Cooldown)
+	t.Equal(t.AssertErr(j.Acquire("worker-b", healthy, 3000, 5000)).kind, .LeaseConflict)
+	let r4 = t.AssertOk(j.Reconcile(3600))
+	t.Equal(r4.state, .Free)
+
+	// AcquireOfflineRestore requires stopped + AllEffectsCleared.
+	let stoppedDirty = DeviceRuntimeState{ running: false; frozen: false; allEffectsCleared: false }
+	t.Equal(t.AssertErr(j.AcquireOfflineRestore("restorer", stoppedDirty, 4000, 2000)).kind, .InvalidState)
+	let stoppedClean = DeviceRuntimeState{ running: false; frozen: false; allEffectsCleared: true }
+	let r5 = t.AssertOk(j.AcquireOfflineRestore("restorer", stoppedClean, 4000, 2000))
+	t.Equal(r5.state, .OfflineRestore)
+	t.Equal(r5.generation, 2)
+
+	// Re-open replays cleanly and rejects wrong deviceId.
+	let reopened = t.AssertOk(FileJournal.Open(jpath, "sim-iphone-16"))
+	t.Equal(reopened.Current().generation, 2)
+	t.Equal(t.AssertErr(FileJournal.Open(jpath, "other-device")).kind, .DeviceMismatch)
+
+	// Corrupt journal on disk -> Open fails closed AND preserves raw bytes untouched!
+	let origRaw = t.AssertOk(fs.ReadText(jpath))
+	let tampered = origRaw + #"{"corrupt":true}\#n"#
+	t.AssertOk(fs.WriteText(jpath, tampered))
+	t.Equal(t.AssertErr(FileJournal.Open(jpath, "sim-iphone-16")).kind, .CorruptJournal)
+	t.Equal(t.AssertOk(fs.ReadText(jpath)), tampered)
+}

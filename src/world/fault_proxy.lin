@@ -1,0 +1,113 @@
+//! Public loopback HTTP/1.1 fault proxy, opaque TCP relay, and offline cassette replay
+//! server APIs (`oakbox.world`).
+//!
+//! All public symbols are exported exclusively from this file; platform implementations live
+//! in package-private `fault_proxy_native.lin` (`HAS_THREADS`) and `fault_proxy_wasi.lin`
+//! (`!HAS_THREADS`) so both native and `wasm32-wasi` check cleanly with zero warnings.
+
+/// Configuration for the loopback HTTP/1.1 `FaultProxy`.
+pub struct ProxyConfig {
+	pub listenHost: String = "127.0.0.1"
+	pub listenPort: U16 = 0u16
+	pub upstreamHost: String = "127.0.0.1"
+	pub upstreamPort: U16
+	pub ioTimeoutMs: I64 = 5000
+	pub maxRequestBytes: I64 = 4_194_304
+	pub maxResponseBytes: I64 = 4_194_304
+}
+
+/// Configuration for the loopback opaque TCP relay (`StartTcp`).
+pub struct TcpRelayConfig {
+	pub listenHost: String = "127.0.0.1"
+	pub listenPort: U16 = 0u16
+	pub upstreamHost: String = "127.0.0.1"
+	pub upstreamPort: U16
+	pub ioTimeoutMs: I64 = 5000
+}
+
+/// Configuration for the loopback offline cassette replay server (`StartReplay`).
+pub struct ReplayConfig {
+	pub listenHost: String = "127.0.0.1"
+	pub listenPort: U16 = 0u16
+	pub ioTimeoutMs: I64 = 5000
+	pub maxRequestBytes: I64 = 4_194_304
+}
+
+/// Live loopback HTTP/1.1 fault-injecting reverse proxy.
+pub struct FaultProxy {
+	handle: ProxyHandle
+}
+
+def FaultProxy {
+	/// Starts a loopback HTTP/1.1 `FaultProxy` with `cfg` and `engine`.
+	pub fun Start(cfg: ProxyConfig, engine: FaultEngine) -> FaultProxy ! OakError {
+		StartProxy(cfg, engine, .None)
+	}
+
+	/// Returns the bound local TCP port.
+	pub fun Port(self) -> U16 {
+		PlatProxyPort(self.handle)
+	}
+
+	/// Returns the bound loopback address (`host:port`).
+	pub fun Addr(self) -> String {
+		PlatProxyAddr(self.handle)
+	}
+
+	/// Stops accepting connections and drains active handlers cleanly.
+	pub fun Stop(var self) {
+		PlatStopProxy(var self.handle)
+	}
+}
+
+/// Live loopback opaque TCP relay (`StartTcp`).
+pub struct TcpRelay {
+	handle: RelayHandle
+}
+
+def TcpRelay {
+	/// Returns the bound local TCP port.
+	pub fun Port(self) -> U16 {
+		PlatRelayPort(self.handle)
+	}
+
+	/// Stops the TCP relay cleanly.
+	pub fun Stop(var self) {
+		PlatStopRelay(var self.handle)
+	}
+}
+
+/// Live loopback offline cassette replay HTTP/1.1 server (`StartReplay`).
+pub struct ReplayServer {
+	handle: ReplayHandle
+}
+
+def ReplayServer {
+	/// Returns the bound local TCP port.
+	pub fun Port(self) -> U16 {
+		PlatReplayPort(self.handle)
+	}
+
+	/// Stops the replay server cleanly.
+	pub fun Stop(var self) {
+		PlatStopReplay(var self.handle)
+	}
+}
+
+/// Starts a loopback HTTP/1.1 `FaultProxy` with optional redacted `CassetteRecorder`.
+pub fun StartProxy(cfg: ProxyConfig, engine: FaultEngine, recorder: ?CassetteRecorder) -> FaultProxy ! OakError {
+	let h = try PlatStartProxy(cfg, engine, recorder)
+	.Ok(FaultProxy{ handle: h })
+}
+
+/// Starts a loopback opaque bidirectional TCP relay gated by `engine`.
+pub fun StartTcp(cfg: TcpRelayConfig, engine: FaultEngine) -> TcpRelay ! OakError {
+	let h = try PlatStartTcp(cfg, engine)
+	.Ok(TcpRelay{ handle: h })
+}
+
+/// Starts a loopback offline HTTP/1.1 cassette replay server backed by `matcher`.
+pub fun StartReplay(cfg: ReplayConfig, matcher: CassetteMatcher) -> ReplayServer ! OakError {
+	let h = try PlatStartReplay(cfg, matcher)
+	.Ok(ReplayServer{ handle: h })
+}

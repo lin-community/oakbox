@@ -1,0 +1,503 @@
+//! World, clock, fault proxy, and cassette replay MCP tools (8 of 19):
+//! `oakbox_discover`, `world_snap`, `world_fork`, `fault_arm`, `clock_advance`,
+//! `fault_events`, `fault_replay`, `fault_stop`.
+
+import mcp
+import oakbox.drivers
+import oakbox.world
+import std.fs
+import std.json
+import std.strings
+
+fun RegisterWorldTools(server: mcp.McpServer, session: OakboxMcpSession) -> Unit ! world.OakError {
+	try RegisterToolChecked(
+		server,
+		"oakbox_discover",
+		"Discover oakbox version, 19 registered MCP tools, host driver probes, virtual clock, and active fault/replay state.",
+		#"{"type":"object","properties":{"home_dir":{"type":"string"}},"additionalProperties":false}"#,
+		{ (args) => .Ok(HandleDiscover(session, args)) },
+	)
+	try RegisterToolChecked(
+		server,
+		"world_snap",
+		"Capture a directory into a sealed content-addressed <digest>.oakworld snapshot (SHA-256 + BLAKE3).",
+		#"{"type":"object","required":["dir"],"properties":{"dir":{"type":"string","minLength":1},"epoch_ms":{"type":"integer","minimum":0},"home_dir":{"type":"string"}},"additionalProperties":false}"#,
+		{ (args) => .Ok(HandleWorldSnap(session, args)) },
+	)
+	try RegisterToolChecked(
+		server,
+		"world_fork",
+		"Create an isolated writable fork from an immutable <digest>.oakworld snapshot.",
+		#"{"type":"object","required":["digest","label"],"properties":{"digest":{"type":"string","minLength":64,"maxLength":64},"label":{"type":"string","minLength":1},"home_dir":{"type":"string"}},"additionalProperties":false}"#,
+		{ (args) => .Ok(HandleWorldFork(session, args)) },
+	)
+	try RegisterToolChecked(
+		server,
+		"fault_arm",
+		"Arm a loopback-only HTTP/1.1 FaultProxy with deterministic SplitMix64 fault rules and optional redacted cassette recording.",
+		#"{"type":"object","required":["upstream_port"],"properties":{"upstream_host":{"type":"string"},"upstream_port":{"type":"integer","minimum":1,"maximum":65535},"listen_port":{"type":"integer","minimum":0,"maximum":65535},"seed":{"type":"integer"},"record_cassette":{"type":"boolean"},"start_time_ms":{"type":"integer","minimum":0},"rules":{"type":"array","items":{"type":"object"}}},"additionalProperties":false}"#,
+		{ (args) => .Ok(HandleFaultArm(session, args)) },
+	)
+	try RegisterToolChecked(
+		server,
+		"clock_advance",
+		"Advance, set, freeze, or unfreeze the deterministic virtual clock (supports atomic expected_ms CAS rejecting stale clocks).",
+		#"{"type":"object","properties":{"delta_ms":{"type":"integer","minimum":0},"expected_ms":{"type":"integer","minimum":0},"set_ms":{"type":"integer","minimum":0},"freeze":{"type":"boolean"},"unfreeze":{"type":"boolean"}},"additionalProperties":false}"#,
+		{ (args) => .Ok(HandleClockAdvance(session, args)) },
+	)
+	try RegisterToolChecked(
+		server,
+		"fault_events",
+		"Read deterministic fault ring-buffer events since cursor (with 4096-ring cursor-gap detection) and optional cassette snapshot.",
+		#"{"type":"object","properties":{"cursor":{"type":"integer","minimum":0},"include_cassette":{"type":"boolean"},"save_cassette_path":{"type":"string"}},"additionalProperties":false}"#,
+		{ (args) => .Ok(HandleFaultEvents(session, args)) },
+	)
+	try RegisterToolChecked(
+		server,
+		"fault_replay",
+		"Start a loopback offline HTTP/1.1 cassette replay server from a cassette file, inline JSON, or the active session recorder.",
+		#"{"type":"object","properties":{"cassette_path":{"type":"string"},"cassette_json":{"type":"string"},"listen_port":{"type":"integer","minimum":0,"maximum":65535}},"additionalProperties":false}"#,
+		{ (args) => .Ok(HandleFaultReplay(session, args)) },
+	)
+	try RegisterToolChecked(
+		server,
+		"fault_stop",
+		"Stop active loopback FaultProxy and ReplayServer instances and optionally persist the recorded cassette.",
+		#"{"type":"object","properties":{"save_cassette_path":{"type":"string"}},"additionalProperties":false}"#,
+		{ (args) => .Ok(HandleFaultStop(session, args)) },
+	)
+	.Ok(.())
+}
+
+fun HandleDiscover(session: OakboxMcpSession, args: json.Value) -> mcp.ToolResult {
+	let m = ArgsObj(args)
+	let homeDir = EffectiveHomeDir(session, m)
+	let probes = drivers.ProbeHostDrivers()
+	let toolArr: List[json.Value] = []
+	for tn in MCP_TOOL_NAMES {
+		toolArr.Push(json.Value.Str(tn))
+	}
+	let probeArr: List[json.Value] = []
+	for p in probes {
+		let po: Map[String, json.Value] = [:]
+		po.Set("tool", json.Value.Str(p.tool))
+		po.Set("driver", json.Value.Str(p.driverKind.Name()))
+		po.Set("available", json.Value.Bool(p.available))
+		po.Set("provenance", json.Value.Str(p.provenance.Name()))
+		probeArr.Push(json.Value.Obj(po))
+	}
+	let snap = session.state.WithRead { st =>
+		let out: Map[String, json.Value] = [:]
+		out.Set("ok", json.Value.Bool(true))
+		out.Set("name", json.Value.Str("oakbox"))
+		out.Set("version", json.Value.Str(world.VERSION))
+		out.Set("pure_lin", json.Value.Bool(true))
+		out.Set("home_dir", json.Value.Str(homeDir))
+		out.Set("host_os", json.Value.Str(drivers.HostOsName()))
+		out.Set("tool_count", json.Value.Int(MCP_TOOL_NAMES.Len()))
+		out.Set("tools", json.Value.Arr(toolArr))
+		out.Set("virtual_time_ms", json.Value.Int(st.clock.NowMs()))
+		out.Set("clock_frozen", json.Value.Bool(st.clock.IsFrozen()))
+		out.Set("fault_proxy_active", json.Value.Bool(st.activeProxy != .None))
+		out.Set("fault_proxy_port", json.Value.Int(st.activeProxyPort as I64))
+		out.Set("replay_active", json.Value.Bool(st.activeReplay != .None))
+		out.Set("replay_port", json.Value.Int(st.activeReplayPort as I64))
+		out.Set("drivers", json.Value.Arr(probeArr))
+		json.Value.Obj(out)
+	}
+	RedactedOkResult(session.redactor, snap)
+}
+
+fun HandleWorldSnap(session: OakboxMcpSession, args: json.Value) -> mcp.ToolResult {
+	let m = ArgsObj(args)
+	let dir = GetStrArg(m, "dir", "")
+	let homeDir = EffectiveHomeDir(session, m)
+	let epochMs = GetIntArg(m, "epoch_ms", session.Clock().NowMs())
+	let store = match world.WorldStore.Open(homeDir) {
+		.Ok(s) => s
+		.Err(e) => return OakErrToolResult(session.redactor, e)
+	}
+	let snap = match store.Snap(dir, epochMs) {
+		.Ok(s) => s
+		.Err(e) => return OakErrToolResult(session.redactor, e)
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("digest", json.Value.Str(snap.digest))
+	out.Set("epoch_ms", json.Value.Int(snap.epochMs))
+	out.Set("total_files", json.Value.Int(snap.totalFiles))
+	out.Set("total_bytes", json.Value.Int(snap.totalBytes))
+	out.Set("home_dir", json.Value.Str(homeDir))
+	RedactedOkResult(session.redactor, json.Value.Obj(out))
+}
+
+fun HandleWorldFork(session: OakboxMcpSession, args: json.Value) -> mcp.ToolResult {
+	let m = ArgsObj(args)
+	let digest = GetStrArg(m, "digest", "")
+	let label = GetStrArg(m, "label", "")
+	let homeDir = EffectiveHomeDir(session, m)
+	let store = match world.WorldStore.Open(homeDir) {
+		.Ok(s) => s
+		.Err(e) => return OakErrToolResult(session.redactor, e)
+	}
+	let fk = match store.Fork(digest, label) {
+		.Ok(f) => f
+		.Err(e) => return OakErrToolResult(session.redactor, e)
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("label", json.Value.Str(fk.label))
+	out.Set("parent_digest", json.Value.Str(fk.parentDigest))
+	out.Set("work_dir", json.Value.Str(fk.workDir))
+	out.Set("total_files", json.Value.Int(fk.manifest.totalFiles))
+	out.Set("total_bytes", json.Value.Int(fk.manifest.totalBytes))
+	RedactedOkResult(session.redactor, json.Value.Obj(out))
+}
+
+fun ParseFaultActionFromObj(rm: Map[String, json.Value]) -> world.FaultAction ! world.OakError {
+	let kind = GetStrArg(rm, "action", "pass").Trim().ToAsciiLower()
+	match kind {
+		"pass" => .Ok(.Pass)
+		"drop_after_commit" | "drop-after-commit" => .Ok(.DropAfterCommit)
+		"delay_ms" | "delay-ms" | "delay" => .Ok(.DelayMs(GetIntArg(rm, "delay_ms", 10)))
+		"inject_status" | "inject-status" => {
+			let st = GetIntArg(rm, "status", 503)
+			let body = GetStrArg(rm, "body", #"{"error":"injected"}"#)
+			.Ok(.InjectStatus(st, body))
+		}
+		"truncate_body" | "truncate-body" => .Ok(.TruncateBody(GetIntArg(rm, "max_bytes", 16)))
+		"reset_tcp" | "reset-tcp" => .Ok(.ResetTcp)
+		"corrupt_json" | "corrupt-json" => .Ok(.CorruptJson)
+		"offline" => .Ok(.Offline)
+		"reconnect" => .Ok(.Reconnect)
+		"drop_probability" | "drop-probability" => .Ok(.DropProbability(GetFloatArg(rm, "drop_probability", 0.5)))
+		_ => .Err(world.OakError.New(.InvalidInput, "unknown fault action: " + kind))
+	}
+}
+
+fun ParseFaultRulesArg(m: Map[String, json.Value]) -> List[world.FaultRule] ! world.OakError {
+	let out: List[world.FaultRule] = []
+	match m.Get("rules") {
+		.Some(.Arr(items)) => {
+			var idx: I64 = 0
+			for item in items {
+				idx += 1
+				let rm = ArgsObj(item)
+				let action = try ParseFaultActionFromObj(rm)
+				let id = GetStrArg(rm, "id", "rule-" + idx.ToString())
+				let method = GetStrArg(rm, "method", "*")
+				let pathPrefix = GetStrArg(rm, "path_prefix", "/")
+				let targetSeq = GetIntArg(rm, "target_seq", 0)
+				let prob = GetFloatArg(rm, "probability", 1.0)
+				out.Push(world.FaultRule{
+					id: id
+					method: method
+					pathPrefix: pathPrefix
+					targetSeq: targetSeq
+					probability: prob
+					action: action
+				})
+			}
+		}
+		_ => {}
+	}
+	.Ok(out)
+}
+
+fun HandleFaultArm(session: OakboxMcpSession, args: json.Value) -> mcp.ToolResult {
+	let m = ArgsObj(args)
+	let upHost = GetStrArg(m, "upstream_host", "127.0.0.1")
+	let upPortI = GetIntArg(m, "upstream_port", 0)
+	let listenPortI = GetIntArg(m, "listen_port", 0)
+	let seed = GetIntArg(m, "seed", 1) as U64
+	let record = GetBoolArg(m, "record_cassette", true)
+	if upPortI <= 0 || upPortI > 65535 || listenPortI < 0 || listenPortI > 65535 {
+		return RedactedErrResult(session.redactor, "InvalidInput", "ports must be in valid TCP range")
+	}
+	let rules = match ParseFaultRulesArg(m) {
+		.Ok(r) => r
+		.Err(e) => return OakErrToolResult(session.redactor, e)
+	}
+	let clock = session.Clock()
+	if let .Some(startMs) = GetOptIntArg(m, "start_time_ms") {
+		match clock.SetMs(startMs) {
+			.Ok(_) => {}
+			.Err(e) => return OakErrToolResult(session.redactor, e)
+		}
+	}
+	let engine = world.FaultEngine.New(seed, rules, clock)
+	let recOpt: ?world.CassetteRecorder = if record {
+		.Some(world.CassetteRecorder.New(session.redactor))
+	} else {
+		.None
+	}
+	let cfg = world.ProxyConfig{
+		listenHost: "127.0.0.1"
+		listenPort: listenPortI as U16
+		upstreamHost: upHost
+		upstreamPort: upPortI as U16
+	}
+	let proxy = match world.StartProxy(cfg, engine, recOpt) {
+		.Ok(p) => p
+		.Err(e) => return OakErrToolResult(session.redactor, e)
+	}
+	let boundPort = proxy.Port()
+	let boundAddr = proxy.Addr()
+	let upstream = upHost + ":" + upPortI.ToString()
+
+	var oldProxy: ?world.FaultProxy = .None
+	{
+		var g = session.state.Write()
+		defer g.Unlock()
+		let st = g.Get()
+		oldProxy = st.activeProxy
+		st.activeProxy = .Some(proxy)
+		st.activeEngine = .Some(engine)
+		st.activeRecorder = recOpt
+		st.activeProxyPort = boundPort
+		st.activeUpstream = upstream
+	}
+	if let .Some(old) = oldProxy {
+		var p = old
+		p.Stop()
+	}
+
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("listen_addr", json.Value.Str(boundAddr))
+	out.Set("listen_port", json.Value.Int(boundPort as I64))
+	out.Set("upstream", json.Value.Str(upstream))
+	out.Set("rule_count", json.Value.Int(rules.Len()))
+	out.Set("recording", json.Value.Bool(record))
+	out.Set("virtual_time_ms", json.Value.Int(clock.NowMs()))
+	RedactedOkResult(session.redactor, json.Value.Obj(out))
+}
+
+fun HandleClockAdvance(session: OakboxMcpSession, args: json.Value) -> mcp.ToolResult {
+	let m = ArgsObj(args)
+	let clock = session.Clock()
+	if GetBoolArg(m, "freeze", false) {
+		clock.Freeze()
+	}
+	if GetBoolArg(m, "unfreeze", false) {
+		clock.Unfreeze()
+	}
+	if let .Some(setMs) = GetOptIntArg(m, "set_ms") {
+		match clock.SetMs(setMs) {
+			.Ok(_) => {}
+			.Err(e) => return OakErrToolResult(session.redactor, e)
+		}
+	}
+	let deltaOpt = GetOptIntArg(m, "delta_ms")
+	let expectedOpt = GetOptIntArg(m, "expected_ms")
+	match expectedOpt {
+		.Some(expMs) => {
+			let delta = deltaOpt ?? 0
+			match clock.AdvanceIfExpected(expMs, delta) {
+				.Ok(_) => {}
+				.Err(e) => return OakErrToolResult(session.redactor, e)
+			}
+		}
+		.None => {
+			if let .Some(delta) = deltaOpt {
+				match clock.Tick(delta) {
+					.Ok(_) => {}
+					.Err(e) => return OakErrToolResult(session.redactor, e)
+				}
+			}
+		}
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("virtual_time_ms", json.Value.Int(clock.NowMs()))
+	out.Set("frozen", json.Value.Bool(clock.IsFrozen()))
+	RedactedOkResult(session.redactor, json.Value.Obj(out))
+}
+
+fun TraceEventToJson(ev: world.TraceEvent) -> json.Value {
+	let obj: Map[String, json.Value] = [:]
+	obj.Set("seq", json.Value.Int(ev.seq))
+	obj.Set("ts_ms", json.Value.Int(ev.tsMs))
+	obj.Set("kind", json.Value.Str(ev.kind))
+	obj.Set("target", json.Value.Str(ev.target))
+	obj.Set("detail", json.Value.Str(ev.detail))
+	obj.Set("rule_id", json.Value.Str(ev.ruleId))
+	let mm: Map[String, json.Value] = [:]
+	for k, v in ev.metadata {
+		mm.Set(k, json.Value.Str(v))
+	}
+	obj.Set("metadata", json.Value.Obj(mm))
+	json.Value.Obj(obj)
+}
+
+fun HandleFaultEvents(session: OakboxMcpSession, args: json.Value) -> mcp.ToolResult {
+	let m = ArgsObj(args)
+	let cursor = GetIntArg(m, "cursor", 0)
+	let includeCassette = GetBoolArg(m, "include_cassette", false)
+	let savePath = GetStrArg(m, "save_cassette_path", "").Trim()
+
+	let engOpt = session.state.WithRead { st => st.activeEngine }
+	let recOpt = session.state.WithRead { st => st.activeRecorder }
+	let evArr: List[json.Value] = []
+	var nextCursor: I64 = cursor
+	var dropped: I64 = 0
+	var gap = false
+	if let .Some(eng) = engOpt {
+		let sl = eng.EventsSince(cursor)
+		nextCursor = sl.nextCursor
+		dropped = sl.droppedCount
+		gap = sl.gapDetected
+		for ev in sl.events {
+			evArr.Push(TraceEventToJson(ev))
+		}
+	}
+	var exCount: I64 = 0
+	var casJson = ""
+	if let .Some(rec) = recOpt {
+		exCount = rec.Exchanges().Len()
+		if includeCassette || savePath.Len() > 0 {
+			casJson = rec.EncodeJson()
+		}
+	}
+	if savePath.Len() > 0 {
+		let toWrite = if casJson.Len() > 0 {
+			casJson
+		} else {
+			world.EncodeCassetteJson([])
+		}
+		match fs.WriteText(savePath, toWrite) {
+			.Ok(_) => {}
+			.Err(e) => return RedactedErrResult(session.redactor, "IoError", "save cassette failed: " + e.ToString())
+		}
+	}
+
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("events", json.Value.Arr(evArr))
+	out.Set("next_cursor", json.Value.Int(nextCursor))
+	out.Set("dropped_count", json.Value.Int(dropped))
+	out.Set("gap_detected", json.Value.Bool(gap))
+	out.Set("cassette_exchanges", json.Value.Int(exCount))
+	if includeCassette && casJson.Len() > 0 {
+		out.Set("cassette_json", json.Value.Str(casJson))
+	}
+	RedactedOkResult(session.redactor, json.Value.Obj(out))
+}
+
+fun HandleFaultReplay(session: OakboxMcpSession, args: json.Value) -> mcp.ToolResult {
+	let m = ArgsObj(args)
+	let casPath = GetStrArg(m, "cassette_path", "").Trim()
+	let casInline = GetStrArg(m, "cassette_json", "").Trim()
+	let listenPortI = GetIntArg(m, "listen_port", 0)
+	if listenPortI < 0 || listenPortI > 65535 {
+		return RedactedErrResult(session.redactor, "InvalidInput", "listen_port out of range")
+	}
+	var exchanges: List[world.CassetteExchange] = []
+	if casPath.Len() > 0 {
+		let raw = match fs.ReadText(casPath) {
+			.Ok(s) => s
+			.Err(e) => return RedactedErrResult(session.redactor, "NotFound", "read cassette failed: " + e.ToString())
+		}
+		exchanges = match world.DecodeCassetteJson(raw) {
+			.Ok(list) => list
+			.Err(e) => return OakErrToolResult(session.redactor, e)
+		}
+	} else if casInline.Len() > 0 {
+		exchanges = match world.DecodeCassetteJson(casInline) {
+			.Ok(list) => list
+			.Err(e) => return OakErrToolResult(session.redactor, e)
+		}
+	} else {
+		let recOpt = session.state.WithRead { st => st.activeRecorder }
+		match recOpt {
+			.Some(rec) => {
+				exchanges = rec.Exchanges()
+			}
+			.None => return RedactedErrResult(
+				session.redactor,
+				"InvalidInput",
+				"provide cassette_path, cassette_json, or active recording",
+			)
+		}
+	}
+
+	let matcher = world.CassetteMatcher.New(exchanges, session.redactor)
+	let srv = match world.StartReplay(world.ReplayConfig{ listenHost: "127.0.0.1"; listenPort: listenPortI as U16 }, matcher) {
+		.Ok(s) => s
+		.Err(e) => return OakErrToolResult(session.redactor, e)
+	}
+	let port = srv.Port()
+	var oldReplay: ?world.ReplayServer = .None
+	{
+		var g = session.state.Write()
+		defer g.Unlock()
+		let st = g.Get()
+		oldReplay = st.activeReplay
+		st.activeReplay = .Some(srv)
+		st.activeReplayPort = port
+	}
+	if let .Some(old) = oldReplay {
+		var r = old
+		r.Stop()
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("listen_port", json.Value.Int(port as I64))
+	out.Set("listen_addr", json.Value.Str("127.0.0.1:" + port.ToString()))
+	out.Set("exchange_count", json.Value.Int(exchanges.Len()))
+	RedactedOkResult(session.redactor, json.Value.Obj(out))
+}
+
+fun HandleFaultStop(session: OakboxMcpSession, args: json.Value) -> mcp.ToolResult {
+	let m = ArgsObj(args)
+	let savePath = GetStrArg(m, "save_cassette_path", "").Trim()
+
+	var oldProxy: ?world.FaultProxy = .None
+	var oldReplay: ?world.ReplayServer = .None
+	var oldRec: ?world.CassetteRecorder = .None
+	{
+		var g = session.state.Write()
+		defer g.Unlock()
+		let st = g.Get()
+		oldProxy = st.activeProxy
+		oldReplay = st.activeReplay
+		oldRec = st.activeRecorder
+		st.activeProxy = .None
+		st.activeEngine = .None
+		st.activeRecorder = .None
+		st.activeReplay = .None
+		st.activeProxyPort = 0u16
+		st.activeReplayPort = 0u16
+		st.activeUpstream = ""
+	}
+	let stoppedProxy = oldProxy != .None
+	let stoppedReplay = oldReplay != .None
+	if let .Some(p) = oldProxy {
+		var pp = p
+		pp.Stop()
+	}
+	if let .Some(r) = oldReplay {
+		var rr = r
+		rr.Stop()
+	}
+	var exCount: I64 = 0
+	var savedPath = ""
+	if let .Some(rec) = oldRec {
+		exCount = rec.Exchanges().Len()
+		if savePath.Len() > 0 {
+			match fs.WriteText(savePath, rec.EncodeJson()) {
+				.Ok(_) => {
+					savedPath = savePath
+				}
+				.Err(e) => return RedactedErrResult(session.redactor, "IoError", "save cassette failed: " + e.ToString())
+			}
+		}
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("stopped_proxy", json.Value.Bool(stoppedProxy))
+	out.Set("stopped_replay", json.Value.Bool(stoppedReplay))
+	out.Set("cassette_exchanges", json.Value.Int(exCount))
+	out.Set("saved_cassette_path", json.Value.Str(savedPath))
+	RedactedOkResult(session.redactor, json.Value.Obj(out))
+}

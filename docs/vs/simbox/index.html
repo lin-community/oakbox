@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="zh-CN" data-base="../../" data-default-lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Oakbox 对比 simbox · Lin 语言 (Lin Programming Language) 纯 Lin 确定性验证沙盒</title>
+  <meta name="description" content="Oakbox（橡盒）__OAKBOX_VERSION__ 与 simbox 的客观架构对比：面向 Lin 语言 (Lin Programming Language) 的单二进制零 C FFI 验证沙盒、纯 Lin SQLite3+WAL 与 bplist00 解析、OpenHarmony hdc 驱动、Apache-2.0 与 Apple 硬件许可证边界。">
+  <link rel="canonical" href="https://lin-community.github.io/oakbox/vs/simbox/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/oakbox/vs/simbox/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/oakbox/vs/simbox/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="Oakbox · Lin 语言 (Lin Programming Language)">
+  <meta property="og:title" content="Oakbox 对比 simbox — 纯 Lin 单二进制 vs Python+Rust 混合架构">
+  <meta property="og:description" content="从部署形态、C FFI 表面、二进制解析、设备驱动（含 HarmonyOS hdc）、MCP 接口与 Apple 硬件合规边界客观对比 Oakbox 与 simbox。">
+  <meta property="og:url" content="https://lin-community.github.io/oakbox/vs/simbox/">
+  <meta property="og:image" content="https://lin-community.github.io/oakbox/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:locale" content="zh_CN">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Oakbox 对比 simbox · Lin 语言 (Lin Programming Language)">
+  <meta name="twitter:description" content="客观对比 Oakbox 纯 Lin 确定性验证沙盒与 simbox Python+Rust 混合方案（无虚构性能跑分）。">
+  <meta name="twitter:image" content="https://lin-community.github.io/oakbox/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "inLanguage": "zh-CN",
+    "headline": "Oakbox 对比 simbox — Lin 语言纯 Lin 确定性验证沙盒架构比较",
+    "description": "面向 Lin 语言 (Lin Programming Language) 的 Oakbox __OAKBOX_VERSION__ 与 simbox 的客观技术对比。",
+    "url": "https://lin-community.github.io/oakbox/vs/simbox/",
+    "about": {
+      "@type": "SoftwareApplication",
+      "name": "Oakbox",
+      "softwareVersion": "__OAKBOX_VERSION__",
+      "programmingLanguage": "Lin",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "codeRepository": "https://github.com/lin-community/oakbox",
+      "url": "https://lin-community.github.io/oakbox/"
+    }
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../../assets/oakbox.svg">
+  <link rel="preload" href="../../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-lang" viewBox="0 0 24 24"><path d="M3 5h11M8 3v2m4 0C11 10 8 13 3 15m2-7c1 2.5 4 5 6.5 6M12 21l4.5-11 4.5 11m-7-4h5"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+  </svg>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img class="brand-logo" src="../../assets/oakbox.svg" width="32" height="32" alt="Oakbox 标志">
+        <span class="brand-word">Oakbox</span>
+        <span class="brand-ver">v__OAKBOX_VERSION__</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="主导航">
+        <a href="../../">首页</a>
+        <a href="../../guides/mcp-verification-loop/">MCP 指南</a>
+        <a href="../../api/">API 文档</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <a class="lang-btn" id="langBtn" href="../../en/" data-lang-target="../../en/" aria-label="Switch to English">
+          <svg class="icon" aria-hidden="true"><use href="#i-lang"></use></svg>
+          <span>EN</span>
+        </a>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="切换主题">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="展开菜单" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon icon-menu" aria-hidden="true"><use href="#i-menu"></use></svg>
+          <svg class="icon icon-close" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="subpage-main">
+    <div class="container">
+      <article class="subpage-article">
+        <div class="subpage-crumb">
+          <a href="../../">Oakbox 首页</a>
+          <span>/</span>
+          <span>架构对比</span>
+        </div>
+        <h1>Oakbox 对比 simbox</h1>
+        <p class="subpage-lead">
+          <strong>Oakbox（橡盒）__OAKBOX_VERSION__</strong> 以单个零 FFI 二进制为 <strong>Lin 语言 (Lin Programming Language)</strong> 提供完整的确定性验证沙盒工作流。以下为与 <code>simbox</code> 的客观架构对比——不包含任何未经实测的虚构性能跑分。
+        </p>
+
+        <h2>核心架构横向对比</h2>
+        <div class="subpage-table-wrap">
+          <table class="subpage-table">
+            <thead>
+              <tr>
+                <th>对比维度</th>
+                <th>Oakbox __OAKBOX_VERSION__（Lin 语言）</th>
+                <th>simbox（Python + Rust 混合）</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>运行时与交付形态</strong></td>
+                <td>单个静态编译的纯 Lin 二进制（<code>oakbox</code>），无需安装 Python 虚拟环境或跨语言桥接。</td>
+                <td>由 Python 编排层与 Rust 原生扩展组件协同组成。</td>
+              </tr>
+              <tr>
+                <td><strong>C FFI 依赖面</strong></td>
+                <td>全部 7 个子包 <strong>0 C FFI</strong>（不使用 <code>std.ffi</code>、<code>@Extern</code> 或 <code>@Link</code>）。</td>
+                <td>存在 Python / Rust 及外部动态库之间的原生扩展边界。</td>
+              </tr>
+              <tr>
+                <td><strong>SQLite3 + WAL 与 <code>bplist00</code></strong></td>
+                <td><code>oakbox.verify</code> 内置 100% 纯 Lin 的 SQLite3 + WAL 页解析器、查询求值器、XML plist 与二进制 <code>bplist00</code> 编解码器。</td>
+                <td>依赖宿主机或运行时生态的数据库与 plist 解析库。</td>
+              </tr>
+              <tr>
+                <td><strong>设备驱动矩阵</strong></td>
+                <td>内置 <code>local</code>、<code>android</code>（<code>adb</code>）、<code>mac-native</code>（<code>xcrun simctl</code>）、<strong><code>harmony</code>（<code>hdc</code>）</strong> 与 <code>qemu-vm</code>（QMP + <code>icount</code> RR 账本）。</td>
+                <td>聚焦 iOS / Android / 本地模拟流程；OpenHarmony（<code>hdc</code>）并非默认内置主驱动。</td>
+              </tr>
+              <tr>
+                <td><strong>MCP 工具接口</strong></td>
+                <td>内置 <code>oakbox mcp</code> stdio JSON-RPC 2.0 服务，暴露全部 <strong>19 个工具</strong>（<code>Redactor</code> 严格脱敏、单行 1 MiB 上限）。</td>
+                <td>通过 Python 运行时暴露验证与世界状态操纵 MCP 工具。</td>
+              </tr>
+              <tr>
+                <td><strong>规格与历史防篡改</strong></td>
+                <td>对 <code>.oakspec</code>（10 类不变量）与二分历史清单均强制执行 SHA-256 边车校验，不匹配即 fail-closed。</td>
+                <td>支持规格驱动的不变量检查与历史二分定位流程。</td>
+              </tr>
+              <tr>
+                <td><strong>开源许可证</strong></td>
+                <td><strong>Apache-2.0</strong>（涵盖核心库、CLI 与纯 Lin 二进制解析器）。</td>
+                <td>遵循上游仓库及其打包依赖各自的许可证条款。</td>
+              </tr>
+              <tr>
+                <td><strong>Apple 硬件合规边界</strong></td>
+                <td>在 <code>oakbox.kernel</code> 层硬性强制：<code>sign</code>、<code>archive</code>、<code>release</code>、<code>kmp-link</code>、<code>xcode-asset</code> 严格要求真实 macOS 硬件。</td>
+                <td>受限于相同的 Apple Xcode 与 Apple SDKs Agreement，构建与模拟器执行同样需真实 Apple 硬件。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="callout amber">
+          <strong>许可证与能力边界声明：</strong>Oakbox 与 <code>simbox</code> 同样受 Apple Xcode 及 Apple SDKs 协议约束。两者均绝不绕过 Apple 硬件要求执行签名、打包或模拟器运行。Oakbox 将上述 5 类强制步骤固化在不可覆盖的 <code>RoutingPolicy</code> 内核策略中。
+        </div>
+
+        <h2>如何选择 Oakbox 或 simbox？</h2>
+        <ul>
+          <li><strong>选择 Oakbox：</strong>如果你希望获得一个由 Lin 语言编写、零 C FFI 的单二进制确定性验证沙盒；希望在不安装 Python 或 C 头文件的前提下直接解析 SQLite3+WAL 与 <code>bplist00</code>；需要同时覆盖 HarmonyOS（<code>hdc</code>）、Android（<code>adb</code>）、macOS（<code>xcrun simctl</code>）与 QEMU（QMP）；或者想通过 <code>oakbox.kernel</code> / <code>oakbox.world</code> / <code>oakbox.verify</code> 将验证能力直接嵌入 Lin 应用。</li>
+          <li><strong>选择 simbox：</strong>如果你现有的 CI 流水线已深度绑定 Python 生态，且依赖自定义 Python 断言插件或钩子脚本，而非独立编译的二进制或 stdio MCP 集成。</li>
+        </ul>
+
+        <div class="subpage-links">
+          <a class="btn primary" href="../../guides/mcp-verification-loop/">阅读 MCP 验证闭环指南</a>
+          <a class="btn secondary" href="../../">返回 Oakbox 首页</a>
+          <a class="btn secondary" href="../../api/">API 文档</a>
+        </div>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <a class="footer-brand" href="../../">
+        <img src="../../assets/oakbox.svg" alt="" width="24" height="24">
+        <div>
+          <strong>Oakbox __OAKBOX_VERSION__（橡盒）</strong>
+          <span>100% 纯 Lin &middot; 0 C FFI &middot; Apache-2.0</span>
+        </div>
+      </a>
+      <nav class="footer-links" aria-label="页脚链接">
+        <a href="../../">首页</a>
+        <a href="../../en/">English</a>
+        <a href="../../guides/mcp-verification-loop/">MCP 指南</a>
+        <a href="../../api/">API 文档</a>
+        <a href="../../llms.txt">llms.txt</a>
+        <a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove</a>
+        <a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor</a>
+        <a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn</a>
+        <a href="https://linlang-dev.github.io/packages/" target="_blank" rel="noopener noreferrer">Lin Packages</a>
+        <a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">Lin 语言</a>
+      </nav>
+    </div>
+  </footer>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="../../index.js"></script>
+</body>
+</html>

@@ -1,0 +1,121 @@
+//! `oakbox` CLI entrypoint (`cmd/oakbox`).
+//!
+//! Exit codes:
+//! - `0`: command succeeded / verification passed
+//! - `1`: semantic diff, invariant failure, bisection/shrink non-pass, or lease fence error
+//! - `2`: invalid input, missing file, or execution error
+
+import oakbox.world
+import std.fs
+import std.json
+import std.os
+
+fun PrintUsage() {
+	let text = "oakbox " + world.VERSION + " — 100% Pure-Lin deterministic verification sandbox\n\n" +
+		"Usage:\n  oakbox <command> [subcommand] [options]\n\n" + "World & Fault Commands:\n" +
+		"  init-spec [dir]                  Create starter oakbox.oakspec + .sha256 pin\n" +
+		"  snap <dir> [--epoch-ms N]        Seal content-addressed <digest>.oakworld snapshot\n" +
+		"  fork <digest> <label>            Create writable isolated fork\n" +
+		"  restore <digest> <target-dir>    Verify and restore sealed snapshot\n" +
+		"  recover-staging                  Clean abandoned staging artifacts\n" +
+		"  crash-plan <before> <after>      Generate SplitMix64 SQLite WAL crash plan\n" +
+		"  chaos --upstream-port P          Inspect/arm deterministic fault rule engine\n" + """
+		  play <motion.json> [--step N]    Replay deterministic sensor/motion recording
+
+
+		""" + "Verification Commands:\n" + "  diff <world-a> <world-b>         Unified semantic diff (SQLite/JSON/TOML/YAML/Plist/PNG)\n" + "  verify <spec> <actual-world>     Evaluate SHA-256 pinned .oakspec oracle\n" + "  equiv <base> <work> ...          Differential baseline vs candidate equivalence\n" + "  shrink <base> <work> <trace> ... 1-minimal ddmin trace shrinker\n" + "  bisect <history.json> <spec>     Monotone pinned history bisection\n\n" + "MCP, Drivers, Fabric & Mesh:\n" + "  mcp [--home DIR]                 Serve 19-tool MCP JSON-RPC 2.0 over stdio\n" + "  driver {probe|route|devices|capture|restore|teardown|reconcile}\n" + "  fabric {init|validate|nodes|route|plan|up|status|down|artifact}\n" + "  up | down                        Bring fabric nodes up / down\n" + "  workflow {list|run}              List or run oakbox.toml workflows\n" + "  sweep [oakbox.toml]              Expand sweep matrix & render zero-CDN HTML report\n" + "  state {capture|restore|diff|inspect}  Manage .oakstate portable fixtures\n" + "  serve | join | mesh {status|nodes|token}\n" + "  interop {simlock|maestro|agent-device}\n\n" + "Diagnostics:\n" + "  demo [--json]                    Run self-contained E2E verification demo\n" + "  doctor [--json]                  Probe host toolchains and sandbox readiness\n" + "  status [--json]                  Show OAKBOX_HOME snapshots/forks summary\n" + "  completion {bash|zsh|fish}       Print shell completion script\n" + "  version | help                   Print version or this help message\n"
+	os.WriteStdout(text)
+}
+
+fun CmdVersion(a: CliArgs) -> I64 {
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("name", json.Value.Str("oakbox"))
+	out.Set("version", json.Value.Str(world.VERSION))
+	out.Set("pure_lin", json.Value.Bool(true))
+	EmitOk(a.jsonMode, out, "oakbox " + world.VERSION + " (pure-lin)")
+}
+
+fun CountDirFiles(dir: String) -> I64 {
+	match fs.ListEntries(dir) {
+		.Ok(list) => {
+			var n: I64 = 0
+			for name in list {
+				if name != "." && name != ".." {
+					n += 1
+				}
+			}
+			n
+		}
+		.Err(_) => 0
+	}
+}
+
+fun CmdStatus(a: CliArgs) -> I64 {
+	let home = a.homeDir
+	let worlds = CountDirFiles(home + "/worlds")
+	let forks = CountDirFiles(home + "/forks")
+	let blobs = CountDirFiles(home + "/blobs")
+	let leases = CountDirFiles(home + "/leases")
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("home_dir", json.Value.Str(home))
+	out.Set("initialized", json.Value.Bool(fs.IsDir(home)))
+	out.Set("worlds", json.Value.Int(worlds))
+	out.Set("forks", json.Value.Int(forks))
+	out.Set("blobs", json.Value.Int(blobs))
+	out.Set("leases", json.Value.Int(leases))
+	let summary = "oakbox status: home=" + home + " worlds=" + worlds.ToString() + " forks=" +
+		forks.ToString() + " blobs=" + blobs.ToString() + " leases=" + leases.ToString()
+	EmitOk(a.jsonMode, out, summary)
+}
+
+pub fun Main() -> I64 {
+	let argv = os.Args()
+	if argv.Len() <= 1 {
+		PrintUsage()
+		return 0
+	}
+	let cmd = argv[1]
+	let rest = SliceArgs(argv, 2)
+	match cmd {
+		"help" | "-h" | "--help" => {
+			PrintUsage()
+			0
+		}
+		"version" | "-v" | "--version" => CmdVersion(ParseCliArgs(rest))
+		"status" => CmdStatus(ParseCliArgs(rest))
+		"doctor" => CmdDoctor(ParseCliArgs(rest))
+		"completion" => CmdCompletion(rest)
+		"interop" => CmdInterop(rest)
+		"demo" => CmdDemo(ParseCliArgs(rest))
+		"init-spec" => CmdInitSpec(ParseCliArgs(rest))
+		"snap" => CmdSnap(ParseCliArgs(rest))
+		"fork" => CmdFork(ParseCliArgs(rest))
+		"restore" => CmdRestore(ParseCliArgs(rest))
+		"recover-staging" => CmdRecoverStaging(ParseCliArgs(rest))
+		"crash-plan" => CmdCrashPlan(ParseCliArgs(rest))
+		"chaos" => CmdChaos(ParseCliArgs(rest))
+		"play" => CmdPlay(ParseCliArgs(rest))
+		"diff" => CmdDiff(ParseCliArgs(rest))
+		"verify" => CmdVerify(ParseCliArgs(rest))
+		"equiv" => CmdEquiv(ParseCliArgs(rest))
+		"shrink" => CmdShrink(ParseCliArgs(rest))
+		"bisect" => CmdBisect(ParseCliArgs(rest))
+		"mcp" => CmdMcp(ParseCliArgs(rest))
+		"driver" => CmdDriver(rest)
+		"fabric" => CmdFabric(rest)
+		"up" => CmdTopUp(ParseCliArgs(rest))
+		"down" => CmdTopDown(ParseCliArgs(rest))
+		"workflow" => CmdWorkflow(rest)
+		"sweep" => CmdSweep(ParseCliArgs(rest))
+		"state" => CmdState(rest)
+		"serve" => CmdServe(ParseCliArgs(rest))
+		"join" => CmdJoin(ParseCliArgs(rest))
+		"mesh" => CmdMesh(rest)
+		_ => {
+			let a = ParseCliArgs(rest)
+			EmitFail(a.jsonMode, 2, "InvalidInput", "unknown command: " + cmd + " (run 'oakbox help')", [:])
+		}
+	}
+}

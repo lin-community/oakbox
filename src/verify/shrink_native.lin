@@ -1,0 +1,79 @@
+//! Native subprocess probe executor for `shrink.lin` (`oakbox.verify`).
+//! Writes candidate JSON trace array to a fresh file, sets `OAKBOX_TRACE`, pipes the
+//! identical JSON array into child `stdin`, runs on an isolated world copy, and evaluates
+//! exit status + optional pinned `.oakspec`.
+
+@file:When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS)
+
+import oakbox.kernel
+import oakbox.world
+import std.fs
+import std.json
+
+fun PlatRunShrinkProbe(
+	cfg: ShrinkConfig,
+	pinnedSpec: ?PinnedSpec,
+	workRoot: String,
+	probeSeq: I64,
+	candidate: List[json.Value],
+) -> ProbeResult ! world.OakError {
+	let probeDir = JoinDirRel(workRoot, "probe_" + probeSeq.ToString())
+	let worldDir = JoinDirRel(probeDir, "world")
+	let traceFile = JoinDirRel(probeDir, "trace.json")
+	match fs.EnsureDir(probeDir) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(world.OakError.New(.IoError, "shrink probe mkdir failed: " + e.ToString()))
+	}
+	defer {
+		_ = fs.RemoveAll(probeDir)
+	}
+	if cfg.baseWorldDir.Trim().Len() > 0 {
+		try CopyWorldIsolated(cfg.baseWorldDir, worldDir)
+	} else {
+		match fs.EnsureDir(worldDir) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(world.OakError.New(.IoError, "shrink probe world mkdir failed: " + e.ToString()))
+		}
+	}
+	let traceJson = kernel.CanonicalJsonString(json.Value.Arr(candidate))
+	match fs.WriteText(traceFile, traceJson) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(world.OakError.New(.IoError, "shrink probe write trace failed: " + e.ToString()))
+	}
+	let receipt = try PlatRunCommand("shrink", cfg.command, worldDir, cfg.seed, .Some(traceFile), .Some(traceJson))
+	if receipt.exitCode != 0 {
+		let obj: Map[String, json.Value] = [:]
+		obj.Set("schema", json.Value.Str("oakbox.shrink.exit/v1"))
+		obj.Set("exit_code", json.Value.Int(receipt.exitCode))
+		obj.Set("stderr_sha256", json.Value.Str(receipt.stderrSha256))
+		let fid = kernel.Sha256Hex(kernel.CanonicalJsonString(json.Value.Obj(obj)).Bytes())
+		return .Ok(ProbeResult{
+			failed: true
+			failureId: fid
+			exitCode: receipt.exitCode
+			detail: "exit " + receipt.exitCode.ToString()
+		})
+	}
+	if let .Some(spec) = pinnedSpec {
+		let baseOpt: ?String = if cfg.baseWorldDir.Trim().Len() > 0 {
+			.Some(cfg.baseWorldDir)
+		} else {
+			.None
+		}
+		let rep = try EvaluateSpec(spec, worldDir, baseOpt)
+		if !rep.passed {
+			return .Ok(ProbeResult{
+				failed: true
+				failureId: rep.failureId
+				exitCode: 0
+				detail: "spec failed"
+			})
+		}
+	}
+	.Ok(ProbeResult{
+		failed: false
+		failureId: ""
+		exitCode: 0
+		detail: "passed"
+	})
+}

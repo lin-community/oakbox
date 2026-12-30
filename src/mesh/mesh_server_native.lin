@@ -1,0 +1,200 @@
+//! Native `smart_http.SmartHttpServer` implementation for `MeshBroker`.
+
+@file:When(BuildTarget.HAS_THREADS)
+
+import oakbox.world
+import smart_http
+import std.json
+import std.strings
+import std.time
+
+struct BrokerHandle {
+	server: smart_http.SmartHttpServer
+	boundPort: U16
+}
+
+fun PlatBrokerPort(h: BrokerHandle) -> U16 {
+	h.boundPort
+}
+
+fun PlatStopBroker(var h: BrokerHandle) {
+	h.server.Shutdown()
+}
+
+fun PlatStartBroker(cfg: MeshBrokerConfig, state: MeshBrokerState) -> BrokerHandle ! world.OakError {
+	let httpCfg = smart_http.HttpServerConfig{
+		serverHeader: "oakbox-mesh/0.1"
+		readIdleMs: 10_000
+		maxConnections: 256
+	}
+	var server = smart_http.SmartHttpServer.New(httpCfg) { var ctx => HandleBrokerRequest(state, var ctx) }
+	match server.Listen(cfg.listenHost, cfg.listenPort) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(world.OakError.New(.NetworkError, "mesh broker listen failed: " + e.ToString()))
+	}
+	match server.Start() {
+		.Ok(_) => {}
+		.Err(e) => {
+			server.Shutdown()
+			return .Err(world.OakError.New(.NetworkError, "mesh broker start failed: " + e.ToString()))
+		}
+	}
+	.Ok(BrokerHandle{ server: server; boundPort: server.BoundPort() })
+}
+
+fun HandleBrokerRequest(state: MeshBrokerState, var ctx: smart_http.RequestCtx) {
+	let method = ctx.Method()
+	let path = ctx.Path()
+	if path == "/healthz" && method == .Get {
+		WriteJsonReply(
+			var ctx,
+			200,
+			#"{"ok":true,"nodes":"# + state.NodeCount().ToString() + #","jobs":"# + state.JobCount().ToString() + "}",
+		)
+		return
+	}
+	if path == "/api/join" && method == .Post {
+		HandleJoin(state, var ctx)
+		return
+	}
+	let caller = RequireBearer(state, var ctx)
+	if caller.Len() == 0 {
+		WriteJsonReply(var ctx, 401, #"{"error":"unauthorized"}"#)
+		return
+	}
+	if path == "/api/jobs" && method == .Post {
+		let req = match DecodeJobRequest(ctx.BodyString()) {
+			.Ok(r) => r
+			.Err(e) => {
+				WriteJsonReply(var ctx, 400, #"{"error":""# + EscapeJsonMsg(e.message) + "\"}")
+				return
+			}
+		}
+		match state.EnqueueJob(req) {
+			.Ok(rec) => WriteJsonReply(var ctx, 201, EncodeJobRecord(rec))
+			.Err(e) => {
+				let code = if e.kind == .LimitExceeded { 429 } else { 409 }
+				WriteJsonReply(var ctx, code, #"{"error":""# + EscapeJsonMsg(e.message) + "\"}")
+			}
+		}
+		return
+	}
+	if path == "/api/worker/lease" && method == .Post {
+		let nowMs = NowUnixMs()
+		match state.LeaseNextJob(caller, nowMs) {
+			.Some(job) => WriteJsonReply(var ctx, 200, EncodeJobRecord(job))
+			.None => {
+				ctx.SetStatus(204)
+				ctx.SetContentType("application/json")
+			}
+		}
+		return
+	}
+	if path == "/api/worker/complete" && method == .Post {
+		let res = match DecodeJobResult(ctx.BodyString()) {
+			.Ok(r) => r
+			.Err(e) => {
+				WriteJsonReply(var ctx, 400, #"{"error":""# + EscapeJsonMsg(e.message) + "\"}")
+				return
+			}
+		}
+		match state.CompleteJob(res) {
+			.Ok(rec) => WriteJsonReply(var ctx, 200, EncodeJobRecord(rec))
+			.Err(e) => {
+				let code = if e.kind == .NotFound { 404 } else { 409 }
+				WriteJsonReply(var ctx, code, #"{"error":""# + EscapeJsonMsg(e.message) + "\"}")
+			}
+		}
+		return
+	}
+	if path == "/api/worker/frame" {
+		if method == .Post {
+			let ct = ctx.Header("content-type") ?? "application/octet-stream"
+			let etag = state.SetFrame(ct, ctx.Body(), NowUnixMs())
+			ctx.SetStatus(200)
+			ctx.SetContentType("application/json")
+			ctx.SetHeader("ETag", etag)
+			ctx.WriteString(#"{"etag":""# + EscapeJsonMsg(etag) + "\"}")
+			return
+		}
+		if method == .Get || method == .Head {
+			let frame = state.GetFrame()
+			if frame.etag.Len() == 0 {
+				WriteJsonReply(var ctx, 404, #"{"error":"no frame available"}"#)
+				return
+			}
+			let inm = ctx.Header("if-none-match") ?? ""
+			if EtagMatchesIfNoneMatch(inm, frame.etag) {
+				ctx.SetStatus(304)
+				ctx.SetHeader("ETag", frame.etag)
+				ctx.SetHeader("Cache-Control", "no-store")
+				return
+			}
+			ctx.SetStatus(200)
+			ctx.SetContentType(frame.contentType)
+			ctx.SetHeader("ETag", frame.etag)
+			ctx.SetHeader("Cache-Control", "no-store")
+			if method == .Get {
+				ctx.WriteBytes(frame.data.AsSlice())
+			}
+			return
+		}
+	}
+	WriteJsonReply(var ctx, 404, #"{"error":"not found"}"#)
+}
+
+fun HandleJoin(state: MeshBrokerState, var ctx: smart_http.RequestCtx) {
+	let parsed = match json.Parse(ctx.BodyString()) {
+		.Ok(v) => v
+		.Err(e) => {
+			WriteJsonReply(var ctx, 400, #"{"error":""# + EscapeJsonMsg(e.ToString()) + "\"}")
+			return
+		}
+	}
+	let code = parsed.GetStr("code") ?? ""
+	let nodeId = parsed.GetStr("node_id") ?? ""
+	let workerToken = parsed.GetStr("worker_token") ?? ""
+	match state.RedeemJoinCode(code, nodeId, workerToken, NowUnixMs()) {
+		.Ok(rec) => {
+			WriteJsonReply(
+				var ctx,
+				201,
+				#"{"node_id":""# + EscapeJsonMsg(rec.nodeId) + #"","provenance":""# +
+					EscapeJsonMsg(rec.provenance) + "\"}",
+			)
+		}
+		.Err(e) => {
+			WriteJsonReply(var ctx, 403, #"{"error":""# + EscapeJsonMsg(e.message) + "\"}")
+		}
+	}
+}
+
+fun RequireBearer(state: MeshBrokerState, var ctx: smart_http.RequestCtx) -> String {
+	let raw = match ctx.Header("authorization") {
+		.Some(v) => v.Trim()
+		.None => return ""
+	}
+	if raw.Len() < 8 {
+		return ""
+	}
+	let prefix = String.FromBytes(raw.Bytes()[0..7]).ToAsciiLower()
+	if prefix != "bearer " {
+		return ""
+	}
+	let token = String.FromBytes(raw.Bytes()[7..raw.Len()]).Trim()
+	state.VerifyBearer(token) ?? ""
+}
+
+fun WriteJsonReply(var ctx: smart_http.RequestCtx, status: I64, body: String) {
+	ctx.SetStatus(status)
+	ctx.SetContentType("application/json")
+	ctx.WriteString(body)
+}
+
+fun EscapeJsonMsg(s: String) -> String {
+	s.Replace("\\", #"\\"#).Replace("\"", #"\""#).Replace("\n", " ").Replace("\r", " ")
+}
+
+fun NowUnixMs() -> I64 {
+	time.SystemTime.Now().UnixNanos() / 1_000_000
+}

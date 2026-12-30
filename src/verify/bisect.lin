@@ -1,0 +1,397 @@
+//! Monotone history bisection over a pinned `history.json` (`oakbox.verify`).
+//!
+//! Validates `checkpoint_sha256`, `spec_sha256`, and ordered `revisions` (each with
+//! `artifact_sha256` and optional `world`), performs boundary rechecks, and returns typed
+//! `Exact` / `Range` / `Inconclusive` verdicts.
+
+import oakbox.kernel
+import oakbox.world
+import std.fs
+import std.json
+import std.strings
+
+/// Single ordered revision entry inside a pinned `history.json`.
+pub struct HistoryRevision {
+	pub id: String
+	pub artifactSha256: String
+	pub world: String = ""
+	pub metadata: Map[String, String] = [:]
+}
+
+/// Pinned bisection history manifest (`history.json`).
+pub struct HistoryFile {
+	pub historySha256: String
+	pub checkpointSha256: String
+	pub specSha256: String
+	pub revisions: List[HistoryRevision]
+}
+
+/// Result of evaluating a single revision during bisection.
+pub enum RevisionEval {
+	Pass
+	Fail(String)
+	Inconclusive(String)
+}
+
+/// Record of a single revision probe performed during bisection.
+pub struct BisectProbe {
+	pub index: I64
+	pub revisionId: String
+	pub status: String
+	pub detail: String
+}
+
+/// Typed outcome of `BisectHistory`.
+pub enum BisectVerdict {
+	Exact
+	Range
+	Inconclusive
+}
+
+def BisectVerdict {
+	/// Returns the canonical name of this bisection verdict.
+	pub fun Name(self) -> String {
+		match self {
+			.Exact => "Exact"
+			.Range => "Range"
+			.Inconclusive => "Inconclusive"
+		}
+	}
+}
+
+def BisectVerdict: Eq {
+	pub fun Eq(self, other: BisectVerdict) -> Bool {
+		self.Name() == other.Name()
+	}
+}
+
+/// Full report returned by `BisectHistory`.
+pub struct BisectResult {
+	pub verdict: BisectVerdict
+	pub lastGoodIndex: I64 = -1
+	pub firstBadIndex: I64 = -1
+	pub lastGood: ?HistoryRevision = .None
+	pub firstBad: ?HistoryRevision = .None
+	pub suspectRevisions: List[HistoryRevision] = []
+	pub failureId: String = ""
+	pub reason: String = ""
+	pub probes: List[BisectProbe] = []
+}
+
+/// Loads and validates a pinned `history.json` file (enforcing SHA-256 pin if provided or
+/// if `<historyPath>.sha256` sidecar exists, and validating all embedded digests fail-closed).
+pub fun LoadPinnedHistory(historyPath: String, explicitSha256: ?String) -> HistoryFile ! world.OakError {
+	if historyPath.Trim().Len() == 0 {
+		return .Err(world.OakError.New(.InvalidPath, "bisect: historyPath cannot be empty"))
+	}
+	let rawBytes = match fs.ReadBytes(historyPath) {
+		.Ok(b) => b
+		.Err(e) => return .Err(world.OakError.New(.NotFound, "bisect: read history.json failed: " + e.ToString()))
+	}
+	let actualSha = kernel.Sha256Hex(rawBytes.AsSlice())
+	match explicitSha256 {
+		.Some(exp) => {
+			let pin = exp.Trim().ToAsciiLower()
+			if !kernel.IsValidHex64(pin) || pin != actualSha {
+				return .Err(world.OakError.New(.VerifyFailed, "bisect: history.json SHA-256 pin mismatch"))
+			}
+		}
+		.None => {
+			let sidecar = historyPath + ".sha256"
+			if fs.Exists(sidecar) {
+				let rawPin = match fs.ReadText(sidecar) {
+					.Ok(s) => s
+					.Err(e) => return .Err(world.OakError.New(.IoError, "bisect: read history sidecar failed: " + e.ToString()))
+				}
+				let pin = ExtractHexPin(rawPin)
+				if !kernel.IsValidHex64(pin) || pin != actualSha {
+					return .Err(world.OakError.New(.VerifyFailed, "bisect: history.json sidecar SHA-256 mismatch"))
+				}
+			}
+		}
+	}
+	ParseHistoryJson(String.FromBytes(rawBytes.AsSlice()), actualSha)
+}
+
+/// Parses a `history.json` text payload and verifies required pinned SHA-256 fields.
+pub fun ParseHistoryJson(rawText: String, historySha256: String) -> HistoryFile ! world.OakError {
+	let val = match json.Parse(rawText) {
+		.Ok(v) => v
+		.Err(e) => return .Err(world.OakError.New(.JsonError, "bisect: invalid history.json: " + e.ToString()))
+	}
+	let cpSha = match val.GetStr("checkpoint_sha256") {
+		.Some(s) => s.Trim().ToAsciiLower()
+		.None => return .Err(world.OakError.New(.InvalidInput, "bisect: missing checkpoint_sha256"))
+	}
+	if !kernel.IsValidHex64(cpSha) {
+		return .Err(world.OakError.New(.VerifyFailed, "bisect: invalid checkpoint_sha256"))
+	}
+	let specSha = match val.GetStr("spec_sha256") {
+		.Some(s) => s.Trim().ToAsciiLower()
+		.None => return .Err(world.OakError.New(.InvalidInput, "bisect: missing spec_sha256"))
+	}
+	if !kernel.IsValidHex64(specSha) {
+		return .Err(world.OakError.New(.VerifyFailed, "bisect: invalid spec_sha256"))
+	}
+	let revArr = match val.GetArr("revisions") {
+		.Some(a) => a
+		.None => return .Err(world.OakError.New(.InvalidInput, "bisect: missing revisions array"))
+	}
+	if revArr.Len() < 2 {
+		return .Err(world.OakError.New(.InvalidInput, "bisect: revisions must contain at least 2 entries"))
+	}
+	let revs: List[HistoryRevision] = List[HistoryRevision].WithCapacity(revArr.Len())
+	let seenIds: Map[String, Bool] = [:]
+	for item in revArr {
+		let id = match item.GetStr("id") {
+			.Some(s) => s.Trim()
+			.None => return .Err(world.OakError.New(.InvalidInput, "bisect: revision missing 'id'"))
+		}
+		if id.Len() == 0 || seenIds.Get(id) != .None {
+			return .Err(world.OakError.New(.InvalidInput, "bisect: empty or duplicate revision id '" + id + "'"))
+		}
+		seenIds.Set(id, true)
+		let artSha = match item.GetStr("artifact_sha256") {
+			.Some(s) => s.Trim().ToAsciiLower()
+			.None => return .Err(world.OakError.New(.InvalidInput, "bisect: revision '" + id + "' missing artifact_sha256"))
+		}
+		if !kernel.IsValidHex64(artSha) {
+			return .Err(world.OakError.New(.VerifyFailed, "bisect: invalid artifact_sha256 for revision '" + id + "'"))
+		}
+		let worldPath = item.GetStr("world") ?? ""
+		let meta: Map[String, String] = [:]
+		if let .Some(mObj) = item.GetObj("metadata") {
+			for mk, mv in mObj {
+				meta.Set(mk, mv.AsStr() ?? mv.Stringify())
+			}
+		}
+		revs.Push(HistoryRevision{
+			id: id
+			artifactSha256: artSha
+			world: worldPath
+			metadata: meta
+		})
+	}
+	.Ok(HistoryFile{
+		historySha256: historySha256
+		checkpointSha256: cpSha
+		specSha256: specSha
+		revisions: revs
+	})
+}
+
+/// Runs monotone bisection over `history` against a pinned `spec` using each revision's
+/// `world` directory. Performs boundary verification and recheck.
+pub fun BisectHistory(
+	history: HistoryFile,
+	spec: PinnedSpec,
+	baselineWorldDir: ?String,
+) -> BisectResult ! world.OakError {
+	BisectHistoryWithEval(history, spec) { rev =>
+		if rev.world.Trim().Len() == 0 {
+			return .Ok(.Inconclusive("revision has no world directory"))
+		}
+		if !fs.IsDir(rev.world) {
+			return .Ok(.Inconclusive("revision world directory missing: " + rev.world))
+		}
+		let rep = try EvaluateSpec(spec, rev.world, baselineWorldDir)
+		if rep.passed {
+			.Ok(.Pass)
+		} else {
+			.Ok(.Fail(rep.failureId))
+		}
+	}
+}
+
+/// Runs monotone bisection over `history` against a pinned `spec` with a custom revision evaluator.
+/// Performs boundary verification and final adjacent-pair boundary recheck.
+pub fun BisectHistoryWithEval(
+	history: HistoryFile,
+	spec: PinnedSpec,
+	evalFn: (HistoryRevision) -> Result[RevisionEval, world.OakError],
+) -> BisectResult ! world.OakError {
+	if history.specSha256 != spec.sha256 {
+		return .Err(world.OakError.New(
+			.VerifyFailed,
+			"bisect: history spec_sha256 (" + history.specSha256 + ") does not match pinned spec (" + spec.sha256 + ")",
+		))
+	}
+	let n = history.revisions.Len()
+	if n < 2 {
+		return .Err(world.OakError.New(.InvalidInput, "bisect: need at least 2 revisions"))
+	}
+
+	let probes: List[BisectProbe] = []
+	let inconclusiveSet: Map[I64, Bool] = [:]
+
+	// Evaluate lower and upper boundaries first.
+	var lo: I64 = 0
+	var hi: I64 = n - 1
+
+	let loEval = try EvalRevision(history.revisions[lo], lo, evalFn, probes)
+	if !IsEvalPass(loEval) {
+		return .Ok(BisectResult{
+			verdict: .Inconclusive
+			reason: "lower boundary revision '" + history.revisions[lo].id + "' did not pass (" + EvalSummary(loEval) + ")"
+			probes: probes
+		})
+	}
+	let hiEval = try EvalRevision(history.revisions[hi], hi, evalFn, probes)
+	var badFailId = ""
+	match hiEval {
+		.Fail(fid) => badFailId = fid
+		_ => {
+			return .Ok(BisectResult{
+				verdict: .Inconclusive
+				reason: "upper boundary revision '" + history.revisions[hi].id + "' did not fail (" + EvalSummary(hiEval) + ")"
+				probes: probes
+			})
+		}
+	}
+
+	// Binary search over (lo, hi), stepping around inconclusive revisions.
+	for hi - lo > 1 {
+		let mid = PickBisectCandidate(lo, hi, inconclusiveSet)
+		if mid < 0 {
+			// All intermediate revisions are inconclusive -> typed Range verdict.
+			let suspects: List[HistoryRevision] = []
+			var si = lo + 1
+			for si <= hi {
+				suspects.Push(history.revisions[si])
+				si += 1
+			}
+			return .Ok(BisectResult{
+				verdict: .Range
+				lastGoodIndex: lo
+				firstBadIndex: hi
+				lastGood: .Some(history.revisions[lo])
+				firstBad: .Some(history.revisions[hi])
+				suspectRevisions: suspects
+				failureId: badFailId
+				reason: "intermediate revisions inconclusive; narrowed to " + suspects.Len().ToString() + " suspect revisions"
+				probes: probes
+			})
+		}
+		let ev = try EvalRevision(history.revisions[mid], mid, evalFn, probes)
+		match ev {
+			.Pass => lo = mid
+			.Fail(fid) => {
+				hi = mid
+				badFailId = fid
+			}
+			.Inconclusive(_) => {
+				inconclusiveSet.Set(mid, true)
+			}
+		}
+	}
+
+	// Mandatory boundary recheck on final adjacent pair (lo, hi) to catch non-determinism / flips.
+	let recheckLo = try EvalRevision(history.revisions[lo], lo, evalFn, probes)
+	let recheckHi = try EvalRevision(history.revisions[hi], hi, evalFn, probes)
+	if !IsEvalPass(recheckLo) {
+		return .Ok(BisectResult{
+			verdict: .Inconclusive
+			lastGoodIndex: lo
+			firstBadIndex: hi
+			reason: "boundary recheck failed: lastGood '" + history.revisions[lo].id + "' did not remain passing"
+			probes: probes
+		})
+	}
+	match recheckHi {
+		.Fail(fid) => {
+			if badFailId.Len() > 0 && fid != badFailId {
+				return .Ok(BisectResult{
+					verdict: .Inconclusive
+					lastGoodIndex: lo
+					firstBadIndex: hi
+					reason: "boundary recheck failed: firstBad failure_id drifted (" + badFailId + " -> " + fid + ")"
+					probes: probes
+				})
+			}
+			.Ok(BisectResult{
+				verdict: .Exact
+				lastGoodIndex: lo
+				firstBadIndex: hi
+				lastGood: .Some(history.revisions[lo])
+				firstBad: .Some(history.revisions[hi])
+				suspectRevisions: [history.revisions[hi]]
+				failureId: fid
+				reason: "exact first failing revision identified and boundary-rechecked"
+				probes: probes
+			})
+		}
+		_ => .Ok(BisectResult{
+			verdict: .Inconclusive
+			lastGoodIndex: lo
+			firstBadIndex: hi
+			reason: "boundary recheck failed: firstBad '" + history.revisions[hi].id + "' did not remain failing"
+			probes: probes
+		})
+	}
+}
+
+fun PickBisectCandidate(lo: I64, hi: I64, skip: Map[I64, Bool]) -> I64 {
+	let mid = lo + (hi - lo) / 2
+	if skip.Get(mid) == .None {
+		return mid
+	}
+	var delta: I64 = 1
+	for true {
+		let right = mid + delta
+		let left = mid - delta
+		var inRange = false
+		if right < hi {
+			inRange = true
+			if skip.Get(right) == .None {
+				return right
+			}
+		}
+		if left > lo {
+			inRange = true
+			if skip.Get(left) == .None {
+				return left
+			}
+		}
+		if !inRange {
+			return -1
+		}
+		delta += 1
+	}
+	-1
+}
+
+fun EvalRevision(
+	rev: HistoryRevision,
+	idx: I64,
+	evalFn: (HistoryRevision) -> Result[RevisionEval, world.OakError],
+	probes: List[BisectProbe],
+) -> RevisionEval ! world.OakError {
+	let res = try evalFn(rev)
+	let status = match res {
+		.Pass => "pass"
+		.Fail(_) => "fail"
+		.Inconclusive(_) => "inconclusive"
+	}
+	probes.Push(BisectProbe{
+		index: idx
+		revisionId: rev.id
+		status: status
+		detail: EvalSummary(res)
+	})
+	.Ok(res)
+}
+
+fun IsEvalPass(ev: RevisionEval) -> Bool {
+	match ev {
+		.Pass => true
+		_ => false
+	}
+}
+
+fun EvalSummary(ev: RevisionEval) -> String {
+	match ev {
+		.Pass => "pass"
+		.Fail(fid) => "fail:" + fid
+		.Inconclusive(reason) => "inconclusive:" + reason
+	}
+}

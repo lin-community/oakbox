@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="zh-CN" data-base="../../" data-default-lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>MCP 验证闭环实战指南 · Oakbox __OAKBOX_VERSION__（Lin 语言 Lin Programming Language）</title>
+  <meta name="description" content="分步实战指南：在 Lin 语言 (Lin Programming Language) 中配置 oakbox mcp stdio JSON-RPC 服务，并完整运行确定性验证闭环（world_snap、fault_arm drop_after_commit、oakbox_diff、oakbox_shrink、oakbox_bisect、oakbox_verify）。">
+  <link rel="canonical" href="https://lin-community.github.io/oakbox/guides/mcp-verification-loop/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/oakbox/guides/mcp-verification-loop/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/oakbox/guides/mcp-verification-loop/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="Oakbox · Lin 语言 (Lin Programming Language)">
+  <meta property="og:title" content="MCP 验证闭环实战指南 · Oakbox __OAKBOX_VERSION__">
+  <meta property="og:description" content="配置 oakbox mcp stdio 并执行 world_snap -> fault_arm (drop_after_commit) -> oakbox_diff -> oakbox_shrink -> oakbox_bisect -> oakbox_verify。">
+  <meta property="og:url" content="https://lin-community.github.io/oakbox/guides/mcp-verification-loop/">
+  <meta property="og:image" content="https://lin-community.github.io/oakbox/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:locale" content="zh_CN">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="MCP 验证闭环实战指南 · Oakbox（Lin 语言）">
+  <meta name="twitter:description" content="配置 oakbox mcp 并完整复现、对比、缩减、二分定位与验证确定性故障。">
+  <meta name="twitter:image" content="https://lin-community.github.io/oakbox/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "inLanguage": "zh-CN",
+    "headline": "MCP 验证闭环实战指南 — Oakbox（Lin 语言 Lin Programming Language）",
+    "description": "配置 oakbox mcp stdio JSON-RPC 服务并执行快照、故障注入、结构化对比、缩减、二分定位与规格复验闭环。",
+    "url": "https://lin-community.github.io/oakbox/guides/mcp-verification-loop/",
+    "about": {
+      "@type": "SoftwareApplication",
+      "name": "Oakbox",
+      "softwareVersion": "__OAKBOX_VERSION__",
+      "programmingLanguage": "Lin",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "codeRepository": "https://github.com/lin-community/oakbox",
+      "url": "https://lin-community.github.io/oakbox/"
+    }
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../../assets/oakbox.svg">
+  <link rel="preload" href="../../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-lang" viewBox="0 0 24 24"><path d="M3 5h11M8 3v2m4 0C11 10 8 13 3 15m2-7c1 2.5 4 5 6.5 6M12 21l4.5-11 4.5 11m-7-4h5"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+  </svg>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img class="brand-logo" src="../../assets/oakbox.svg" width="32" height="32" alt="Oakbox 标志">
+        <span class="brand-word">Oakbox</span>
+        <span class="brand-ver">v__OAKBOX_VERSION__</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="主导航">
+        <a href="../../">首页</a>
+        <a href="../../vs/simbox/">对比 simbox</a>
+        <a href="../../api/">API 文档</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <a class="lang-btn" id="langBtn" href="../../en/" data-lang-target="../../en/" aria-label="Switch to English">
+          <svg class="icon" aria-hidden="true"><use href="#i-lang"></use></svg>
+          <span>EN</span>
+        </a>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="切换主题">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="展开菜单" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon icon-menu" aria-hidden="true"><use href="#i-menu"></use></svg>
+          <svg class="icon icon-close" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="subpage-main">
+    <div class="container">
+      <article class="subpage-article">
+        <div class="subpage-crumb">
+          <a href="../../">Oakbox 首页</a>
+          <span>/</span>
+          <span>实战指南</span>
+        </div>
+        <h1>MCP 确定性验证闭环</h1>
+        <p class="subpage-lead">
+          通过 stdio JSON-RPC 2.0 将 <code>oakbox mcp</code> 接入编码 Agent，只需 6 次确定性工具调用，即可将偶发的“提交后断连重复扣款”故障转化为已缩减、已二分定位并经不变量复验的修复方案。
+        </p>
+
+        <h2>0. 配置 <code>oakbox mcp</code>（stdio）</h2>
+        <p>
+          <code>oakbox mcp</code> 在 <code>stdin</code>/<code>stdout</code> 上使用换行分隔的 JSON-RPC 2.0 协议（单行上限 1 MiB）。运行日志不会污染 <code>stdout</code>，所有输出均经过 <code>Redactor</code> 脱敏：
+        </p>
+        <pre class="subpage-pre"><code>{
+  "mcpServers": {
+    "oakbox": {
+      "command": "oakbox",
+      "args": ["mcp"]
+    }
+  }
+}</code></pre>
+        <p>
+          首次接入前，建议先执行 <code>oakbox doctor --json</code> 探测当前宿主机的驱动可用性，或直接运行 <code>oakbox demo --json</code> 体验内置的离线报销重复扣款示例。
+        </p>
+
+        <h2>1. <code>world_snap</code> — 捕获内容寻址基线</h2>
+        <p>
+          首先将目标应用目录（SQLite 数据库、WAL 边车、XML/<code>bplist00</code> plist 与产物文件）打包为规范化 BLAKE3 + SHA-256 双哈希的 <code>&lt;digest&gt;.oakworld</code> 快照：
+        </p>
+        <pre class="subpage-pre"><code>{
+  "name": "world_snap",
+  "arguments": {
+    "sourceDir": "./app-data",
+    "label": "baseline"
+  }
+}</code></pre>
+        <p>
+          需要并行实验时，可继续调用 <code>world_fork</code> 从基线摘要分叉出独立子世界，确保原始快照始终不可变。
+        </p>
+
+        <h2>2. <code>fault_arm</code> — 注入 <code>drop_after_commit</code> 故障</h2>
+        <p>
+          在本地回环 HTTP/TCP <code>FaultProxy</code> 上装载故障规则：允许上游事务提交成功，但在客户端收到 HTTP 200 前切断响应。缺乏幂等键的客户端通常会重试并造成重复扣款：
+        </p>
+        <pre class="subpage-pre"><code>{
+  "name": "fault_arm",
+  "arguments": {
+    "id": "drop-charge-1",
+    "method": "POST",
+    "pathPrefix": "/v1/charges",
+    "targetSeq": 1,
+    "action": "drop_after_commit"
+  }
+}</code></pre>
+        <div class="callout">
+          <strong>提示：</strong>可配合原子 CAS 栅栏驱动的 <code>clock_advance</code> 确定性触发退避重试，并调用 <code>fault_events</code> 读取 4,096 容量环形缓冲（支持游标丢失检测）。实验结束后调用 <code>fault_stop</code> 干净退出监听。
+        </div>
+
+        <h2>3. <code>oakbox_diff</code> — 检查结构化状态分叉</h2>
+        <p>
+          对基线快照与故障后的世界目录运行 <code>oakbox_diff</code>。由于 <code>oakbox.verify</code> 以纯 Lin 直接解析 SQLite3+WAL、XML plist、二进制 <code>bplist00</code> 与 PNG 图像，返回结果是精确到表、行、键和像素比例的结构化差异：
+        </p>
+        <pre class="subpage-pre"><code>{
+  "name": "oakbox_diff",
+  "arguments": {
+    "worldA": "./worlds/baseline",
+    "worldB": "./worlds/after-fault"
+  }
+}</code></pre>
+
+        <h2>4. <code>oakbox_shrink</code> — 缩减失败轨迹</h2>
+        <p>
+          将录制的 <code>.oaktrace</code> 与 SHA-256 锁定的 <code>.oakspec</code> 传入 <code>oakbox_shrink</code>。Delta Debugging 会在保持不变量失败的前提下移除无关事件，得到 1-最小可复现序列：
+        </p>
+        <pre class="subpage-pre"><code>{
+  "name": "oakbox_shrink",
+  "arguments": {
+    "tracePath": "./run.oaktrace",
+    "specPath": "./oakbox.oakspec"
+  }
+}</code></pre>
+
+        <h2>5. <code>oakbox_bisect</code> — 二分定位回归边界</h2>
+        <p>
+          在带 SHA-256 校验和边车的历史清单上执行二分查找，精确定位从基线通过到故障引入的提交/版本边界：
+        </p>
+        <pre class="subpage-pre"><code>{
+  "name": "oakbox_bisect",
+  "arguments": {
+    "historyPath": "./history.json",
+    "specPath": "./oakbox.oakspec"
+  }
+}</code></pre>
+
+        <h2>6. <code>oakbox_verify</code> — 复验全部 10 类锁定不变量</h2>
+        <p>
+          修复重试幂等逻辑后，回放最小化复现场景并对照 SHA-256 锁定的 <code>.oakspec</code> 复验。如果校验和文件缺失或被篡改，<code>oakbox_verify</code> 会严格 fail-closed：
+        </p>
+        <pre class="subpage-pre"><code>{
+  "name": "oakbox_verify",
+  "arguments": {
+    "worldDir": "./worlds/after-fix",
+    "specPath": "./oakbox.oakspec"
+  }
+}</code></pre>
+        <p>
+          <code>oakbox.verify</code> 支持的全部 10 类不变量：
+          <code>sqlite_row_count</code>、<code>sqlite_query_assert</code>、<code>sqlite_rows_preserved</code>、
+          <code>json_field_equals</code>、<code>prefs_preserved</code>、<code>http_at_most_once</code>、
+          <code>world_converged</code>、<code>file_exists</code>、<code>file_absent</code> 与 <code>png_max_diff_ratio</code>。
+        </p>
+
+        <h2>等价 CLI 命令</h2>
+        <pre class="subpage-pre"><code>oakbox init-spec --out oakbox.oakspec
+oakbox snap --src ./app-data --out ./worlds/baseline
+oakbox diff --a ./worlds/baseline --b ./worlds/after-fault --json
+oakbox shrink --trace ./run.oaktrace --oracle ./oakbox.oakspec
+oakbox bisect --history ./history.json --spec ./oakbox.oakspec
+oakbox verify --world ./worlds/after-fix --spec ./oakbox.oakspec</code></pre>
+
+        <div class="subpage-links">
+          <a class="btn primary" href="../../#mcp-tools">浏览全部 19 个 MCP 工具</a>
+          <a class="btn secondary" href="../../vs/simbox/">对比 simbox</a>
+          <a class="btn secondary" href="../../api/">API 文档</a>
+        </div>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <a class="footer-brand" href="../../">
+        <img src="../../assets/oakbox.svg" alt="" width="24" height="24">
+        <div>
+          <strong>Oakbox __OAKBOX_VERSION__（橡盒）</strong>
+          <span>100% 纯 Lin &middot; 0 C FFI &middot; Apache-2.0</span>
+        </div>
+      </a>
+      <nav class="footer-links" aria-label="页脚链接">
+        <a href="../../">首页</a>
+        <a href="../../en/">English</a>
+        <a href="../../vs/simbox/">对比 simbox</a>
+        <a href="../../api/">API 文档</a>
+        <a href="../../llms.txt">llms.txt</a>
+        <a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove</a>
+        <a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor</a>
+        <a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn</a>
+        <a href="https://linlang-dev.github.io/packages/" target="_blank" rel="noopener noreferrer">Lin Packages</a>
+        <a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">Lin 语言</a>
+      </nav>
+    </div>
+  </footer>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="../../index.js"></script>
+</body>
+</html>

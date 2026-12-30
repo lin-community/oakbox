@@ -1,0 +1,16 @@
+//! Non-process / `wasm32-wasi` fallback backend for `shrink.lin` (`oakbox.verify`).
+
+@file:When(!(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS))
+
+import oakbox.world
+import std.json
+
+fun PlatRunShrinkProbe(
+	_cfg: ShrinkConfig,
+	_pinnedSpec: ?PinnedSpec,
+	_workRoot: String,
+	_probeSeq: I64,
+	_candidate: List[json.Value],
+) -> ProbeResult ! world.OakError {
+	.Err(world.OakError.New(.Unsupported, "shrink: subprocess probing requires BuildTarget.HAS_PROCESS && HAS_THREADS"))
+}

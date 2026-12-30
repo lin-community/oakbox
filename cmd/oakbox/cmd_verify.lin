@@ -1,0 +1,274 @@
+//! Verification CLI commands: `diff`, `verify`, `equiv`, `shrink`, `bisect`.
+
+import oakbox.verify
+import std.json
+import std.strings
+
+fun CmdDiff(a: CliArgs) -> I64 {
+	let worldA = if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		FlagStr(a, "world-a", "")
+	}
+	let worldB = if a.positionals.Len() > 1 {
+		a.positionals[1]
+	} else {
+		FlagStr(a, "world-b", "")
+	}
+	if worldA.Len() == 0 || worldB.Len() == 0 {
+		return EmitFail(
+			a.jsonMode,
+			2,
+			"InvalidInput",
+			"usage: oakbox diff <world-a> <world-b> [--png-max-diff-ratio F] [--ignore PATH]",
+			[:],
+		)
+	}
+	let opts = verify.DiffOptions{
+		pngMaxDiffRatio: ParseFloatSafe(FlagStr(a, "png-max-diff-ratio", "0.0"), 0.0)
+		ignorePaths: FlagList(a, "ignore")
+		maxDifferences: FlagInt(a, "max-differences", 256)
+	}
+	let res = match verify.DiffWorldDirs(worldA, worldB, opts) {
+		.Ok(r) => r
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let arr: List[json.Value] = []
+	for d in res.differences {
+		let obj: Map[String, json.Value] = [:]
+		obj.Set("kind", json.Value.Str(d.kind.Name()))
+		obj.Set("path", json.Value.Str(d.path))
+		obj.Set("pointer", json.Value.Str(d.pointer))
+		obj.Set("summary", json.Value.Str(d.summary))
+		obj.Set("expected", json.Value.Str(d.expected))
+		obj.Set("actual", json.Value.Str(d.actual))
+		arr.Push(json.Value.Obj(obj))
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(res.identical))
+	out.Set("identical", json.Value.Bool(res.identical))
+	out.Set("diff_count", json.Value.Int(res.differences.Len()))
+	out.Set("failure_id", json.Value.Str(res.failureId))
+	out.Set("differences", json.Value.Arr(arr))
+	if !res.identical {
+		let firstMsg = match res.firstDifference {
+			.Some(fd) => fd.kind.Name() + " " + fd.path + ": " + fd.summary
+			.None => "worlds differ"
+		}
+		return EmitFail(a.jsonMode, 1, "Diff", firstMsg, out)
+	}
+	EmitOk(a.jsonMode, out, "worlds identical")
+}
+
+fun CmdVerify(a: CliArgs) -> I64 {
+	let specPath = if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		FlagStr(a, "spec", "")
+	}
+	let actualDir = if a.positionals.Len() > 1 {
+		a.positionals[1]
+	} else {
+		FlagStr(a, "actual", "")
+	}
+	if specPath.Len() == 0 || actualDir.Len() == 0 {
+		return EmitFail(
+			a.jsonMode,
+			2,
+			"InvalidInput",
+			"usage: oakbox verify <spec.oakspec> <actual-world> [--baseline DIR] [--spec-sha256 HEX]",
+			[:],
+		)
+	}
+	let pinned = match verify.LoadPinnedSpec(specPath, FlagOpt(a, "spec-sha256")) {
+		.Ok(p) => p
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let rep = match verify.EvaluateSpec(pinned, actualDir, FlagOpt(a, "baseline")) {
+		.Ok(r) => r
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let arr: List[json.Value] = []
+	for ir in rep.results {
+		let ro: Map[String, json.Value] = [:]
+		ro.Set("id", json.Value.Str(ir.id))
+		ro.Set("kind", json.Value.Str(ir.kind.Name()))
+		ro.Set("passed", json.Value.Bool(ir.passed))
+		ro.Set("message", json.Value.Str(ir.message))
+		ro.Set("failure_id", json.Value.Str(ir.failureId))
+		arr.Push(json.Value.Obj(ro))
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(rep.passed))
+	out.Set("passed", json.Value.Bool(rep.passed))
+	out.Set("spec_sha256", json.Value.Str(rep.specSha256))
+	out.Set("total_count", json.Value.Int(rep.totalCount))
+	out.Set("passed_count", json.Value.Int(rep.passedCount))
+	out.Set("failed_count", json.Value.Int(rep.failedCount))
+	out.Set("failure_id", json.Value.Str(rep.failureId))
+	out.Set("results", json.Value.Arr(arr))
+	let summary = "verify: " + rep.passedCount.ToString() + "/" + rep.totalCount.ToString() + " invariants passed"
+	if !rep.passed {
+		return EmitFail(a.jsonMode, 1, "VerifyFailed", summary + " (failure_id=" + rep.failureId + ")", out)
+	}
+	EmitOk(a.jsonMode, out, summary)
+}
+
+fun CmdEquiv(a: CliArgs) -> I64 {
+	let baseWorld = FlagStr(a, "base-world", if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		""
+	})
+	let workDir = FlagStr(a, "work-dir", if a.positionals.Len() > 1 {
+		a.positionals[1]
+	} else {
+		""
+	})
+	let baseProg = FlagStr(a, "baseline-program", "")
+	let candProg = FlagStr(a, "candidate-program", "")
+	if baseWorld.Len() == 0 || workDir.Len() == 0 || baseProg.Len() == 0 || candProg.Len() == 0 {
+		return EmitFail(
+			a.jsonMode,
+			2,
+			"InvalidInput",
+			"usage: oakbox equiv --base-world DIR --work-dir DIR --baseline-program BIN --candidate-program BIN",
+			[:],
+		)
+	}
+	let cfg = verify.EquivConfig{
+		baseWorldDir: baseWorld
+		workRootDir: workDir
+		seed: FlagInt(a, "seed", 0)
+		baselineCmd: verify.CommandSpec{ program: baseProg; args: FlagList(a, "baseline-arg") }
+		candidateCmd: verify.CommandSpec{ program: candProg; args: FlagList(a, "candidate-arg") }
+		specPath: FlagOpt(a, "spec")
+		specSha256: FlagOpt(a, "spec-sha256")
+	}
+	let res = match verify.RunEquiv(cfg) {
+		.Ok(r) => r
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(res.verdict == .Equivalent))
+	out.Set("verdict", json.Value.Str(res.verdict.Name()))
+	out.Set("failure_id", json.Value.Str(res.failureId))
+	out.Set("summary", json.Value.Str(res.summary))
+	if res.verdict != .Equivalent {
+		let code = if res.verdict == .InvalidBaseline {
+			2
+		} else {
+			1
+		}
+		return EmitFail(a.jsonMode, code, res.verdict.Name(), res.summary, out)
+	}
+	EmitOk(a.jsonMode, out, "equiv: Equivalent")
+}
+
+fun CmdShrink(a: CliArgs) -> I64 {
+	let baseWorld = FlagStr(a, "base-world", if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		""
+	})
+	let workDir = FlagStr(a, "work-dir", if a.positionals.Len() > 1 {
+		a.positionals[1]
+	} else {
+		""
+	})
+	let tracePath = FlagStr(a, "trace", if a.positionals.Len() > 2 {
+		a.positionals[2]
+	} else {
+		""
+	})
+	let prog = FlagStr(a, "program", "")
+	if baseWorld.Len() == 0 || workDir.Len() == 0 || tracePath.Len() == 0 || prog.Len() == 0 {
+		return EmitFail(
+			a.jsonMode,
+			2,
+			"InvalidInput",
+			"usage: oakbox shrink --base-world DIR --work-dir DIR --trace FILE --program BIN",
+			[:],
+		)
+	}
+	let cfg = verify.ShrinkConfig{
+		baseWorldDir: baseWorld
+		workRootDir: workDir
+		tracePath: tracePath
+		command: verify.CommandSpec{ program: prog; args: FlagList(a, "arg") }
+		seed: FlagInt(a, "seed", 0)
+		retries: FlagInt(a, "retries", 1)
+		maxProbes: FlagInt(a, "max-probes", verify.SHRINK_MAX_PROBES)
+		maxDurationMs: FlagInt(a, "max-duration-ms", verify.SHRINK_DEFAULT_MAX_DURATION_MS)
+		specPath: FlagOpt(a, "spec")
+		specSha256: FlagOpt(a, "spec-sha256")
+	}
+	let res = match verify.ShrinkTrace(cfg) {
+		.Ok(r) => r
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("target_failure_id", json.Value.Str(res.targetFailureId))
+	out.Set("original_len", json.Value.Int(res.originalLen))
+	out.Set("minimized_len", json.Value.Int(res.minimizedLen))
+	out.Set("minimized_json", json.Value.Str(res.minimizedJson))
+	out.Set("probes_executed", json.Value.Int(res.probesExecuted))
+	out.Set("is_one_minimal", json.Value.Bool(res.isOneMinimal))
+	EmitOk(a.jsonMode, out, "shrink: " + res.originalLen.ToString() + " -> " + res.minimizedLen.ToString() +
+		" events (1-minimal=" + res.isOneMinimal.ToString() + ")")
+}
+
+fun CmdBisect(a: CliArgs) -> I64 {
+	let histPath = if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		FlagStr(a, "history", "")
+	}
+	let specPath = if a.positionals.Len() > 1 {
+		a.positionals[1]
+	} else {
+		FlagStr(a, "spec", "")
+	}
+	if histPath.Len() == 0 || specPath.Len() == 0 {
+		return EmitFail(
+			a.jsonMode,
+			2,
+			"InvalidInput",
+			"usage: oakbox bisect <history.json> <spec.oakspec> [--history-sha256 HEX] [--spec-sha256 HEX] [--baseline DIR]",
+			[:],
+		)
+	}
+	let hist = match verify.LoadPinnedHistory(histPath, FlagOpt(a, "history-sha256")) {
+		.Ok(h) => h
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let spec = match verify.LoadPinnedSpec(specPath, FlagOpt(a, "spec-sha256")) {
+		.Ok(s) => s
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let res = match verify.BisectHistory(hist, spec, FlagOpt(a, "baseline")) {
+		.Ok(r) => r
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let lg = match res.lastGood {
+		.Some(r) => r.id
+		.None => ""
+	}
+	let fb = match res.firstBad {
+		.Some(r) => r.id
+		.None => ""
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(res.verdict == .Exact))
+	out.Set("verdict", json.Value.Str(res.verdict.Name()))
+	out.Set("last_good_id", json.Value.Str(lg))
+	out.Set("first_bad_id", json.Value.Str(fb))
+	out.Set("failure_id", json.Value.Str(res.failureId))
+	out.Set("reason", json.Value.Str(res.reason))
+	out.Set("probe_count", json.Value.Int(res.probes.Len()))
+	if res.verdict != .Exact {
+		return EmitFail(a.jsonMode, 1, res.verdict.Name(), res.reason, out)
+	}
+	EmitOk(a.jsonMode, out, "bisect Exact: " + lg + " -> " + fb + " (" + res.probes.Len().ToString() + " probes)")
+}

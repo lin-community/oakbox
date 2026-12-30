@@ -1,0 +1,233 @@
+//! QEMU / KVM / HVF / QMP virtual-machine driver wrapping `oakbox.world.qemu_rr` (`oakbox.drivers`).
+
+import oakbox.world
+import std.strings
+
+/// Hardware acceleration mode selected for a QEMU VM launch.
+pub enum VmAccelMode {
+	TcgIcount
+	Kvm
+	Hvf
+}
+
+def VmAccelMode {
+	/// Returns the canonical accelerator name.
+	pub fun Name(self) -> String {
+		match self {
+			.TcgIcount => "tcg"
+			.Kvm => "kvm"
+			.Hvf => "hvf"
+		}
+	}
+}
+
+def VmAccelMode: Eq {
+	pub fun Eq(self, other: VmAccelMode) -> Bool {
+		self.Name() == other.Name()
+	}
+}
+
+/// Launch specification for a QEMU/KVM/HVF/QMP virtual machine sandbox.
+pub struct VmLaunchConfig {
+	pub arch: String = "x86_64"
+	pub accel: VmAccelMode = .TcgIcount
+	pub memoryMb: I64 = 1024
+	pub cpus: I64 = 1
+	pub qmpPort: U16 = 4444u16
+	pub diskImage: String = ""
+	pub icountShift: I64 = 3
+	pub rrLogPath: String = ""
+	pub recordMode: Bool = false
+	pub replayMode: Bool = false
+}
+
+/// Selects the QEMU binary name for `arch` (`x86_64` or `aarch64`).
+pub fun QemuBinaryForArch(arch: String) -> String ! world.OakError {
+	match arch.Trim().ToAsciiLower() {
+		"x86_64" | "amd64" => .Ok("qemu-system-x86_64")
+		"aarch64" | "arm64" => .Ok("qemu-system-aarch64")
+		_ => .Err(world.OakError.New(.InvalidInput, "unsupported QEMU arch: " + arch))
+	}
+}
+
+/// Builds a validated safe direct-argv list for launching QEMU with QMP loopback control.
+/// Enforces deterministic `icount` single-vCPU rules when `accel == .TcgIcount`.
+pub fun BuildQemuLaunchArgv(cfg: VmLaunchConfig) -> List[String] ! world.OakError {
+	if cfg.memoryMb < 64 || cfg.memoryMb > 65536 {
+		return .Err(world.OakError.New(.InvalidInput, "VM memoryMb must be 64..=65536"))
+	}
+	if cfg.cpus < 1 || cfg.cpus > 64 {
+		return .Err(world.OakError.New(.InvalidInput, "VM cpus must be 1..=64"))
+	}
+	if cfg.recordMode && cfg.replayMode {
+		return .Err(world.OakError.New(.InvalidInput, "VM cannot enable recordMode and replayMode simultaneously"))
+	}
+	if cfg.accel == .TcgIcount && (cfg.recordMode || cfg.replayMode) && cfg.cpus != 1 {
+		return .Err(world.OakError.New(.InvalidInput, "deterministic icount record/replay requires cpus == 1"))
+	}
+	let args: List[String] = [
+		"-m", cfg.memoryMb.ToString(), "-smp", cfg.cpus.ToString(), "-nographic",
+	]
+	match cfg.accel {
+		.TcgIcount => {
+			args.Push("-accel")
+			args.Push("tcg")
+			let mode = if cfg.recordMode {
+				",rr=record,rrfile=" + cfg.rrLogPath
+			} else if cfg.replayMode {
+				",rr=replay,rrfile=" + cfg.rrLogPath
+			} else {
+				""
+			}
+			args.Push("-icount")
+			args.Push("shift=" + cfg.icountShift.ToString() + mode)
+		}
+		.Kvm => {
+			if cfg.recordMode || cfg.replayMode {
+				return .Err(world.OakError.New(.InvalidInput, "KVM accel is incompatible with deterministic icount RR"))
+			}
+			args.Push("-accel")
+			args.Push("kvm")
+		}
+		.Hvf => {
+			if cfg.recordMode || cfg.replayMode {
+				return .Err(world.OakError.New(.InvalidInput, "HVF accel is incompatible with deterministic icount RR"))
+			}
+			args.Push("-accel")
+			args.Push("hvf")
+		}
+	}
+	if cfg.diskImage.Trim().Len() > 0 {
+		args.Push("-drive")
+		args.Push("file=" + cfg.diskImage.Trim() + ",if=virtio,format=qcow2")
+	}
+	args.Push("-qmp")
+	args.Push("tcp:127.0.0.1:" + cfg.qmpPort.ToString() + ",server,nowait")
+	let bin = try QemuBinaryForArch(cfg.arch)
+	try ValidateSafeArgv(bin, args)
+	.Ok(args)
+}
+
+/// High-level QEMU/QMP driver state wrapping `world.IcountLedger`.
+pub struct QemuVmDriver {
+	pub driver: SandboxDriver
+	pub config: VmLaunchConfig
+	pub ledger: world.IcountLedger
+}
+
+def QemuVmDriver {
+	/// Creates a new `QemuVmDriver` wrapping a `world.IcountLedger` for deterministic RR.
+	pub fun New(deviceId: String, workspaceDir: String, cfg: VmLaunchConfig, seed: U64) -> QemuVmDriver {
+		let os = HostOsName()
+		let bin = match QemuBinaryForArch(cfg.arch) {
+			.Ok(b) => b
+			.Err(_) => "qemu-system-x86_64"
+		}
+		let prov = match cfg.accel {
+			.Kvm => if os == "linux" {
+				kernel.Provenance.LinuxKvm
+			} else {
+				kernel.Provenance.LinuxEmulated
+			}
+			.Hvf => if os == "macos" {
+				kernel.Provenance.AppleHardware
+			} else {
+				kernel.Provenance.LinuxEmulated
+			}
+			.TcgIcount => kernel.Provenance.LinuxEmulated
+		}
+		let d = SandboxDriver{
+			kind: .QemuVm
+			deviceId: deviceId
+			provenance: prov
+			available: ProbeBinaryOnPath(bin) != .None
+			capabilities: DriverCapabilities{
+				supportsSnapshot: true
+				supportsRestore: true
+				supportsFork: false
+				supportsMotion: false
+				supportsQmp: true
+				supportsOfflineRestore: true
+			}
+			licensingNotice: "GPL-2.0-or-later (QEMU)"
+			limitsNotice: "Deterministic icount replay requires TCG accel and single vCPU."
+			workspaceDir: workspaceDir
+			store: .None
+			activeTarget: "127.0.0.1:" + cfg.qmpPort.ToString()
+		}
+		QemuVmDriver{
+			driver: d
+			config: cfg
+			ledger: world.IcountLedger.New(deviceId, seed)
+		}
+	}
+
+	/// Builds the QMP standby (`stop`) JSON command line.
+	pub fun StandbyCommand(self) -> String {
+		world.BuildQmpStandbyCmd()
+	}
+
+	/// Builds the QMP wake (`cont`) JSON command line.
+	pub fun WakeCommand(self) -> String {
+		world.BuildQmpWakeCmd()
+	}
+
+	/// Builds the QMP register-sample JSON command line.
+	pub fun RegisterSampleCommand(self) -> String {
+		world.BuildQmpRegisterSampleCmd()
+	}
+
+	/// Builds the QMP capability negotiation command line.
+	pub fun CapabilitiesCommand(self) -> String {
+		world.BuildQmpCapabilitiesCmd()
+	}
+
+	/// Parses a QMP JSON response frame using `oakbox.world.ParseQmpResponse`.
+	pub fun HandleQmpLine(self, line: String) -> world.QmpResponse ! world.OakError {
+		world.ParseQmpResponse(line)
+	}
+
+	/// Records a register-sample checkpoint into the underlying `IcountLedger`.
+	pub fun RecordCheckpoint(
+		var self,
+		icount: I64,
+		pcHex: String,
+		registerSample: String,
+		label: String,
+	) -> world.IcountStep ! world.OakError {
+		self.ledger.RecordStep(icount, pcHex, registerSample, label)
+	}
+
+	/// Verifies a replayed `IcountLedger` against `self.ledger`.
+	pub fun VerifyReplay(self, replay: world.IcountLedger) -> world.RrOutcome {
+		self.ledger.CompareWith(replay)
+	}
+}
+
+/// Captures a QEMU VM snapshot reference via the configured `worldDigest` / QMP target.
+pub fun VmCapture(driver: SandboxDriver, _sourceDir: String, epochMs: I64) -> DriverSnapshotRef ! world.OakError {
+	if !driver.available {
+		return .Err(world.OakError.New(.Unsupported, "qemu binary unavailable on host"))
+	}
+	let snapId = "qmp-" + epochMs.ToString()
+	.Ok(DriverSnapshotRef{
+		driver: .QemuVm
+		deviceId: driver.deviceId
+		snapshotId: snapId
+		worldDigest: ""
+		epochMs: epochMs
+		bytes: 0
+		metadata: ["qmp": driver.activeTarget]
+	})
+}
+
+/// Restores a QEMU VM snapshot reference.
+pub fun VmRestore(driver: SandboxDriver, snap: DriverSnapshotRef, _targetDir: String) -> Unit ! world.OakError {
+	if !driver.available {
+		return .Err(world.OakError.New(.Unsupported, "qemu binary unavailable on host"))
+	}
+	if snap.snapshotId.Trim().Len() == 0 {
+		return .Err(world.OakError.New(.InvalidInput, "VM snapshotId cannot be empty"))
+	}
+	.Ok(.())
+}

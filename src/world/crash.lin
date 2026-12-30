@@ -1,0 +1,410 @@
+//! Deterministic power-loss & crash-consistency plan generator (`CrashPlan`) (`oakbox.world`).
+//!
+//! Generates up to `8,192` SplitMix64-seeded crash states between a `before` and `after`
+//! `WorldSnapshot`: `Before`, SQLite `-wal` 32B header + 24B frame boundary & mid-frame torn
+//! writes (preserving unchanged base DB), `PendingRename`, `Upgrade` (grouping `-wal`/`-shm`/
+//! `-journal` sidecars atomically), and `After`, plus `Materialize(store, index, label)`.
+
+import std.fs
+import std.strings
+
+/// Maximum number of crash cases generated in a single `CrashPlan`.
+pub const MAX_CRASH_CASES: I64 = 8_192
+
+/// SQLite3 WAL file header length in bytes.
+pub const SQLITE_WAL_HEADER_BYTES: I64 = 32
+
+/// SQLite3 WAL per-frame header length in bytes.
+pub const SQLITE_WAL_FRAME_HEADER_BYTES: I64 = 24
+
+/// Kind of synthesized crash-consistency state.
+pub enum CrashCaseKind {
+	Before
+	WalHeaderOnly
+	WalFrameBoundary
+	WalMidFrameTorn
+	PendingRename
+	Upgrade
+	After
+}
+
+def CrashCaseKind {
+	/// Returns the canonical name of this crash case kind.
+	pub fun Name(self) -> String {
+		match self {
+			.Before => "before"
+			.WalHeaderOnly => "wal-header-only"
+			.WalFrameBoundary => "wal-frame-boundary"
+			.WalMidFrameTorn => "wal-mid-frame-torn"
+			.PendingRename => "pending-rename"
+			.Upgrade => "upgrade"
+			.After => "after"
+		}
+	}
+}
+
+def CrashCaseKind: Eq {
+	pub fun Eq(self, other: CrashCaseKind) -> Bool {
+		self.Name() == other.Name()
+	}
+}
+
+/// File operation applied on top of the `before` snapshot to materialize a crash case.
+pub struct CrashFileOp {
+	pub path: String
+	/// Empty string deletes `path`; otherwise blob BLAKE3 hex from `store` to copy (truncated to `truncateBytes` if `>= 0`).
+	pub sourceBlake3: String
+	pub sourceSha256: String
+	pub truncateBytes: I64 = -1
+}
+
+/// Single deterministic crash state inside a `CrashPlan`.
+pub struct CrashCase {
+	pub index: I64
+	pub kind: CrashCaseKind
+	pub description: String
+	pub targetPath: String
+	pub useAfterBase: Bool = false
+	pub ops: List[CrashFileOp]
+}
+
+/// Seeded collection of crash-consistency test cases between `before` and `after` worlds.
+pub struct CrashPlan {
+	pub seed: U64
+	pub beforeDigest: String
+	pub afterDigest: String
+	pub cases: List[CrashCase]
+}
+
+fun ReadBigEndianU32(data: Slice[U8], off: I64) -> I64 {
+	if off < 0 || off + 4 > data.Len() {
+		return 0
+	}
+	((data[off] as I64) << 24) | ((data[off + 1] as I64) << 16) | ((data[off + 2] as I64) << 8) | (data[off + 3] as I64)
+}
+
+fun SqliteWalPageSize(walBytes: Slice[U8]) -> I64 {
+	if walBytes.Len() < SQLITE_WAL_HEADER_BYTES {
+		return 4096
+	}
+	// SQLite WAL header bytes 8..12 hold big-endian database page size.
+	let ps = ReadBigEndianU32(walBytes, 8)
+	if ps >= 512 && ps <= 65536 {
+		return ps
+	}
+	4096
+}
+
+fun BaseDbPathOfSidecar(relPath: String) -> ?String {
+	if relPath.EndsWith("-wal") {
+		return .Some(String.FromBytes(relPath.Bytes()[0..relPath.Len() - 4]))
+	}
+	if relPath.EndsWith("-shm") {
+		return .Some(String.FromBytes(relPath.Bytes()[0..relPath.Len() - 4]))
+	}
+	if relPath.EndsWith("-journal") {
+		return .Some(String.FromBytes(relPath.Bytes()[0..relPath.Len() - 8]))
+	}
+	.None
+}
+
+fun IsSidecarPath(relPath: String) -> Bool {
+	BaseDbPathOfSidecar(relPath) != .None
+}
+
+def CrashPlan {
+	/// Builds a deterministic SplitMix64-seeded `CrashPlan` between `before` and `after`
+	/// snapshots stored in `store`, capped at `min(maxCases, 8192)`.
+	pub fun Between(
+		store: WorldStore,
+		before: WorldSnapshot,
+		after: WorldSnapshot,
+		seed: U64,
+		maxCases: I64,
+	) -> CrashPlan ! OakError {
+		let cap = if maxCases <= 0 || maxCases > MAX_CRASH_CASES {
+			MAX_CRASH_CASES
+		} else {
+			maxCases
+		}
+		let beforeMap: Map[String, WorldFileEntry] = [:]
+		for f in before.files {
+			beforeMap.Set(f.path, f)
+		}
+		let afterMap: Map[String, WorldFileEntry] = [:]
+		for f in after.files {
+			afterMap.Set(f.path, f)
+		}
+
+		var rng = SplitMix64.New(seed)
+		let cases: List[CrashCase] = []
+
+		// 1. Before baseline.
+		if cases.Len() < cap {
+			cases.Push(CrashCase{
+				index: cases.Len()
+				kind: .Before
+				description: "clean pre-transition world state"
+				targetPath: ""
+				useAfterBase: false
+				ops: []
+			})
+		}
+
+		// 2. Inspect SQLite `-wal` files for 32B header, 24B+pageSize frame boundaries,
+		//    and mid-frame torn writes (always preserving unchanged base DB from `before`!).
+		for af in after.files {
+			if cases.Len() >= cap {
+				break
+			}
+			if !af.path.EndsWith("-wal") {
+				continue
+			}
+			let walBytes = try store.ReadBlobVerified(af.blake3, af.sha256)
+			if walBytes.Len() < SQLITE_WAL_HEADER_BYTES {
+				continue
+			}
+			let pageSize = SqliteWalPageSize(walBytes.AsSlice())
+			let frameStride = SQLITE_WAL_FRAME_HEADER_BYTES + pageSize
+
+			// 2a. WAL header only (32 bytes written, 0 frames).
+			if cases.Len() < cap {
+				cases.Push(CrashCase{
+					index: cases.Len()
+					kind: .WalHeaderOnly
+					description: "SQLite WAL 32B header written with 0 frames (base DB preserved)"
+					targetPath: af.path
+					useAfterBase: false
+					ops: [
+						CrashFileOp{
+							path: af.path
+							sourceBlake3: af.blake3
+							sourceSha256: af.sha256
+							truncateBytes: SQLITE_WAL_HEADER_BYTES
+						},
+					]
+				})
+			}
+
+			// 2b. WAL frame boundaries & mid-frame torn writes.
+			let bodyBytes = walBytes.Len() - SQLITE_WAL_HEADER_BYTES
+			let fullFrames = if frameStride > 0 {
+				bodyBytes / frameStride
+			} else {
+				0
+			}
+			var frameIdx: I64 = 0
+			for frameIdx < fullFrames && cases.Len() < cap {
+				let frameStart = SQLITE_WAL_HEADER_BYTES + frameIdx * frameStride
+				// Torn inside the 24B frame header OR mid-page payload (seeded deterministic offset).
+				let roll = (rng.NextU64() % frameStride as U64) as I64
+				let tornOff = if roll <= 0 {
+					12
+				} else if roll >= frameStride {
+					frameStride - 1
+				} else {
+					roll
+				}
+				let tornCut = frameStart + tornOff
+				cases.Push(CrashCase{
+					index: cases.Len()
+					kind: .WalMidFrameTorn
+					description: "SQLite WAL mid-frame torn write at frame " + frameIdx.ToString() + " (" +
+						tornCut.ToString() + " bytes; base DB preserved)"
+					targetPath: af.path
+					useAfterBase: false
+					ops: [
+						CrashFileOp{
+							path: af.path
+							sourceBlake3: af.blake3
+							sourceSha256: af.sha256
+							truncateBytes: tornCut
+						},
+					]
+				})
+				if cases.Len() >= cap {
+					break
+				}
+				let boundaryCut = frameStart + frameStride
+				cases.Push(CrashCase{
+					index: cases.Len()
+					kind: .WalFrameBoundary
+					description: "SQLite WAL exact frame boundary after frame " + frameIdx.ToString() +
+						" (" + boundaryCut.ToString() + " bytes; base DB preserved)"
+					targetPath: af.path
+					useAfterBase: false
+					ops: [
+						CrashFileOp{
+							path: af.path
+							sourceBlake3: af.blake3
+							sourceSha256: af.sha256
+							truncateBytes: boundaryCut
+						},
+					]
+				})
+				frameIdx += 1
+			}
+		}
+
+		// 3. PendingRename: temp staging copy written alongside untouched original file.
+		for af in after.files {
+			if cases.Len() >= cap {
+				break
+			}
+			if IsSidecarPath(af.path) {
+				continue
+			}
+			let changed = match beforeMap.Get(af.path) {
+				.None => true
+				.Some(bf) => bf.blake3 != af.blake3
+			}
+			if changed {
+				cases.Push(CrashCase{
+					index: cases.Len()
+					kind: .PendingRename
+					description: "temp file written before atomic rename to " + af.path
+					targetPath: af.path
+					useAfterBase: false
+					ops: [
+						CrashFileOp{
+							path: af.path + ".tmp"
+							sourceBlake3: af.blake3
+							sourceSha256: af.sha256
+							truncateBytes: -1
+						},
+					]
+				})
+			}
+		}
+
+		// 4. Upgrade groups: group each base file together with its `-wal`/`-shm`/`-journal` sidecars!
+		let groupedBase: Map[String, Bool] = [:]
+		for af in after.files {
+			if cases.Len() >= cap {
+				break
+			}
+			let basePath = match BaseDbPathOfSidecar(af.path) {
+				.Some(bp) => bp
+				.None => af.path
+			}
+			if groupedBase.Get(basePath) != .None {
+				continue
+			}
+			groupedBase.Set(basePath, true)
+			let groupOps: List[CrashFileOp] = []
+			for candidate in [basePath, basePath + "-wal", basePath + "-shm", basePath + "-journal"] {
+				match afterMap.Get(candidate) {
+					.Some(entry) => {
+						let changed = match beforeMap.Get(candidate) {
+							.None => true
+							.Some(prev) => prev.blake3 != entry.blake3
+						}
+						if changed {
+							groupOps.Push(CrashFileOp{
+								path: entry.path
+								sourceBlake3: entry.blake3
+								sourceSha256: entry.sha256
+								truncateBytes: -1
+							})
+						}
+					}
+					.None => {
+						if beforeMap.Get(candidate) != .None {
+							groupOps.Push(CrashFileOp{
+								path: candidate
+								sourceBlake3: ""
+								sourceSha256: ""
+								truncateBytes: -1
+							})
+						}
+					}
+				}
+			}
+			if groupOps.Len() > 0 {
+				cases.Push(CrashCase{
+					index: cases.Len()
+					kind: .Upgrade
+					description: "atomic upgrade group for " + basePath + " (with sidecars)"
+					targetPath: basePath
+					useAfterBase: false
+					ops: groupOps
+				})
+			}
+		}
+
+		// 5. After final state.
+		if cases.Len() < cap {
+			cases.Push(CrashCase{
+				index: cases.Len()
+				kind: .After
+				description: "clean post-transition world state"
+				targetPath: ""
+				useAfterBase: true
+				ops: []
+			})
+		}
+
+		.Ok(CrashPlan{
+			seed: seed
+			beforeDigest: before.digest
+			afterDigest: after.digest
+			cases: cases
+		})
+	}
+
+	/// Convenience helper: snapshots `beforeDir` and `afterDir` into `store` and builds a `CrashPlan`.
+	pub fun Capture(
+		store: WorldStore,
+		beforeDir: String,
+		afterDir: String,
+		beforeEpochMs: I64,
+		afterEpochMs: I64,
+		seed: U64,
+		maxCases: I64,
+	) -> CrashPlan ! OakError {
+		let beforeSnap = try store.Snap(beforeDir, beforeEpochMs)
+		let afterSnap = try store.Snap(afterDir, afterEpochMs)
+		CrashPlan.Between(store, beforeSnap, afterSnap, seed, maxCases)
+	}
+
+	/// Materializes crash case `index` into an isolated writable fork `<home>/forks/<label>`.
+	pub fun Materialize(self, store: WorldStore, index: I64, label: String) -> WorldFork ! OakError {
+		if index < 0 || index >= self.cases.Len() {
+			return .Err(OakError.New(.InvalidInput, "crash case index out of range"))
+		}
+		let c = self.cases[index]
+		let baseDigest = if c.useAfterBase {
+			self.afterDigest
+		} else {
+			self.beforeDigest
+		}
+		let fork = try store.Fork(baseDigest, label)
+		for op in c.ops {
+			_ = try ValidateRelPath(op.path, store.limits.maxPathLen)
+			try CheckNoSymlinkChain(fork.workDir, op.path)
+			let dest = JoinPath(fork.workDir, op.path)
+			if op.sourceBlake3.Len() == 0 {
+				_ = fs.Remove(dest)
+				continue
+			}
+			let raw = try store.ReadBlobVerified(op.sourceBlake3, op.sourceSha256)
+			let cut = if op.truncateBytes >= 0 && op.truncateBytes < raw.Len() {
+				op.truncateBytes
+			} else {
+				raw.Len()
+			}
+			let parentRel = ParentDirOfRel(op.path)
+			if parentRel.Len() > 0 {
+				match fs.EnsureDir(JoinPath(fork.workDir, parentRel)) {
+					.Ok(_) => {}
+					.Err(e) => return .Err(OakError.New(.IoError, "mkdir failed during materialize: " + e.ToString()))
+				}
+			}
+			match fs.WriteBytes(dest, raw.AsSlice()[0..cut]) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(OakError.New(.IoError, "write failed during materialize: " + e.ToString()))
+			}
+		}
+		.Ok(fork)
+	}
+}

@@ -1,0 +1,19 @@
+//! Non-threaded / `wasm32-wasi` fallback backend for `mesh_worker.lin`.
+
+@file:When(!BuildTarget.HAS_THREADS)
+
+import oakbox.world
+
+fun PlatWorkerRequest(
+	_host: String,
+	_port: U16,
+	_method: String,
+	_path: String,
+	_bearer: String,
+	_ifNoneMatch: String,
+	_contentType: String,
+	_body: Slice[U8],
+	_timeoutMs: I64,
+) -> WorkerHttpReply ! world.OakError {
+	.Err(world.OakError.New(.Unsupported, "MeshWorkerClient requires threaded networking (BuildTarget.HAS_THREADS)"))
+}

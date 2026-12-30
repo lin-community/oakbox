@@ -1,0 +1,269 @@
+//! Interoperability helpers (`oakbox.fabric`):
+//! - `simlock`: file-based advisory device lock manager
+//! - `maestro`: YAML flow validator (`lin-community/yaml`) + native subset runner
+//! - `agent-device`: safe allowlisted direct-argv command builder (zero shell injection)
+
+import oakbox.drivers
+import oakbox.world
+import std.fs
+import std.json
+import std.strings
+import yaml
+
+// --- 1. `simlock` File Lease Manager ---
+
+/// Record stored in a `.simlock` file.
+pub struct SimlockEntry {
+	pub deviceId: String
+	pub owner: String
+	pub expiresAtMs: I64
+}
+
+/// File-based `simlock` device lease manager.
+pub struct SimlockManager {
+	pub lockDir: String
+}
+
+def SimlockManager {
+	/// Opens or initializes a `SimlockManager` directory.
+	pub fun Open(lockDir: String) -> SimlockManager ! world.OakError {
+		if lockDir.Trim().Len() == 0 {
+			return .Err(world.OakError.New(.InvalidPath, "simlock dir cannot be empty"))
+		}
+		match fs.EnsureDir(lockDir) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(world.OakError.New(.IoError, "simlock mkdir failed: " + e.ToString()))
+		}
+		.Ok(SimlockManager{ lockDir: lockDir.Trim() })
+	}
+
+	/// Acquires a lock for `deviceId` (fails if held by another unexpired owner).
+	pub fun Acquire(self, deviceId: String, owner: String, nowMs: I64, ttlMs: I64) -> SimlockEntry ! world.OakError {
+		try drivers.ValidateSafeToken(deviceId, "simlock deviceId")
+		if owner.Trim().Len() == 0 || ttlMs <= 0 {
+			return .Err(world.OakError.New(.InvalidInput, "simlock owner must be non-empty and ttlMs > 0"))
+		}
+		let path = self.LockPath(deviceId)
+		if fs.Exists(path) {
+			match self.Read(deviceId) {
+				.Ok(existing) => {
+					if nowMs < existing.expiresAtMs && existing.owner != owner {
+						return .Err(world.OakError.New(.AlreadyExists, "simlock held by " + existing.owner))
+					}
+				}
+				.Err(_) => {}
+			}
+		}
+		let entry = SimlockEntry{ deviceId: deviceId; owner: owner; expiresAtMs: nowMs + ttlMs }
+		let obj: Map[String, json.Value] = [:]
+		obj.Set("device_id", json.Value.Str(entry.deviceId))
+		obj.Set("owner", json.Value.Str(entry.owner))
+		obj.Set("expires_at_ms", json.Value.Int(entry.expiresAtMs))
+		match fs.WriteText(path, json.Value.Obj(obj).Stringify()) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(world.OakError.New(.IoError, "simlock write failed: " + e.ToString()))
+		}
+		.Ok(entry)
+	}
+
+	/// Reads the current `simlock` entry for `deviceId`.
+	pub fun Read(self, deviceId: String) -> SimlockEntry ! world.OakError {
+		try drivers.ValidateSafeToken(deviceId, "simlock deviceId")
+		let raw = match fs.ReadText(self.LockPath(deviceId)) {
+			.Ok(s) => s
+			.Err(e) => return .Err(world.OakError.New(.NotFound, "simlock not found: " + e.ToString()))
+		}
+		let v = match json.Parse(raw) {
+			.Ok(val) => val
+			.Err(e) => return .Err(world.OakError.New(.JsonError, "simlock parse failed: " + e.ToString()))
+		}
+		.Ok(SimlockEntry{
+			deviceId: v.GetStr("device_id") ?? deviceId
+			owner: v.GetStr("owner") ?? ""
+			expiresAtMs: v.GetInt("expires_at_ms") ?? 0
+		})
+	}
+
+	/// Releases `deviceId` lock if currently held by `owner`.
+	pub fun Release(self, deviceId: String, owner: String) -> Unit ! world.OakError {
+		let cur = try self.Read(deviceId)
+		if cur.owner != owner {
+			return .Err(world.OakError.New(.InvalidInput, "simlock owner mismatch"))
+		}
+		match fs.Remove(self.LockPath(deviceId)) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(world.OakError.New(.IoError, "simlock remove failed: " + e.ToString()))
+		}
+	}
+
+	fun LockPath(self, deviceId: String) -> String {
+		self.lockDir + "/" + deviceId.Replace(":", "_").Replace("/", "_") + ".simlock"
+	}
+}
+
+// --- 2. `maestro` YAML Flow Validator & Native Subset Runner ---
+
+/// Single validated step inside a `maestro` YAML flow document.
+pub struct MaestroStep {
+	pub action: String
+	pub value: String
+}
+
+/// Parsed and validated `maestro` YAML flow.
+pub struct MaestroFlow {
+	pub appId: String
+	pub steps: List[MaestroStep]
+}
+
+/// Execution summary returned by `RunMaestroSubset`.
+pub struct MaestroRunResult {
+	pub appId: String
+	pub executed: I64
+	pub ok: Bool
+	pub log: List[String]
+}
+
+/// Parses and validates a `maestro` YAML flow document using `lin-community/yaml`.
+/// Supports the safe native subset: `launchApp`, `stopApp`, `tapOn`, `inputText`,
+/// `assertVisible`, `back`, `scroll`, and `waitForAnimationToEnd`.
+pub fun ValidateMaestroYaml(rawYaml: String) -> MaestroFlow ! world.OakError {
+	let docs = match yaml.ParseAll(rawYaml) {
+		.Ok(ds) => ds
+		.Err(e) => return .Err(world.OakError.New(.InvalidInput, "maestro YAML parse failed: " + e.message))
+	}
+	if docs.Len() == 0 {
+		return .Err(world.OakError.New(.InvalidInput, "maestro YAML document is empty"))
+	}
+	var appId = ""
+	let steps: List[MaestroStep] = []
+	for doc in docs {
+		match doc {
+			.Map(m) => {
+				match m.Get("appId") {
+					.Some(.Str(s)) => appId = s.Trim()
+					.Some(_) => return .Err(world.OakError.New(.InvalidInput, "maestro appId must be string"))
+					.None => {}
+				}
+			}
+			.Seq(items) => {
+				for item in items {
+					let step = try ParseMaestroStep(item)
+					steps.Push(step)
+				}
+			}
+			_ => return .Err(world.OakError.New(.InvalidInput, "maestro YAML section must be map or sequence"))
+		}
+	}
+	if appId.Len() == 0 {
+		return .Err(world.OakError.New(.InvalidInput, "maestro flow missing required appId"))
+	}
+	if steps.Len() == 0 {
+		return .Err(world.OakError.New(.InvalidInput, "maestro flow must define at least one step"))
+	}
+	.Ok(MaestroFlow{ appId: appId; steps: steps })
+}
+
+/// Executes a validated `MaestroFlow` against an in-memory set of visible UI labels (native subset).
+pub fun RunMaestroSubset(flow: MaestroFlow, visibleLabels: List[String]) -> MaestroRunResult {
+	let log: List[String] = []
+	var executed: I64 = 0
+	for st in flow.steps {
+		executed += 1
+		match st.action {
+			"launchApp" => log.Push("launchApp " + flow.appId)
+			"stopApp" => log.Push("stopApp " + flow.appId)
+			"tapOn" => log.Push("tapOn " + st.value)
+			"inputText" => log.Push("inputText " + st.value)
+			"back" => log.Push("back")
+			"scroll" => log.Push("scroll")
+			"waitForAnimationToEnd" => log.Push("waitForAnimationToEnd")
+			"assertVisible" => {
+				var found = false
+				for lbl in visibleLabels {
+					if lbl == st.value || lbl.Contains(st.value) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					log.Push("FAIL assertVisible '" + st.value + "'")
+					return MaestroRunResult{
+						appId: flow.appId
+						executed: executed
+						ok: false
+						log: log
+					}
+				}
+				log.Push("PASS assertVisible '" + st.value + "'")
+			}
+			_ => {
+				log.Push("FAIL unsupported action: " + st.action)
+				return MaestroRunResult{
+					appId: flow.appId
+					executed: executed
+					ok: false
+					log: log
+				}
+			}
+		}
+	}
+	MaestroRunResult{
+		appId: flow.appId
+		executed: executed
+		ok: true
+		log: log
+	}
+}
+
+fun ParseMaestroStep(node: yaml.Value) -> MaestroStep ! world.OakError {
+	match node {
+		.Str(cmd) => {
+			if cmd == "launchApp" || cmd == "stopApp" || cmd == "back" || cmd == "scroll" ||
+					cmd == "waitForAnimationToEnd" {
+				return .Ok(MaestroStep{ action: cmd; value: "" })
+			}
+			.Err(world.OakError.New(.InvalidInput, "unsupported maestro step: " + cmd))
+		}
+		.Map(m) => {
+			if m.Len() != 1 {
+				return .Err(world.OakError.New(.InvalidInput, "maestro step map must have exactly one action key"))
+			}
+			for k, v in m {
+				if k != "tapOn" && k != "inputText" && k != "assertVisible" && k != "launchApp" && k != "stopApp" {
+					return .Err(world.OakError.New(.InvalidInput, "unsupported maestro action: " + k))
+				}
+				let valStr = match v {
+					.Str(s) => s
+					.Int(n) => n.ToString()
+					.Bool(b) => if b { "true" } else { "false" }
+					.Null => ""
+					_ => ""
+				}
+				return .Ok(MaestroStep{ action: k; value: valStr })
+			}
+			.Err(world.OakError.New(.InvalidInput, "empty maestro step"))
+		}
+		_ => .Err(world.OakError.New(.InvalidInput, "invalid maestro step node"))
+	}
+}
+
+// --- 3. `agent-device` Safe Allowlisted Argv Builder ---
+
+/// Builds a strictly allowlisted safe direct-argv slice for `agent-device` CLI invocation.
+pub fun BuildAgentDeviceArgv(subcommand: String, args: List[String]) -> List[String] ! world.OakError {
+	let sub = subcommand.Trim().ToAsciiLower()
+	let allowed = sub == "devices" || sub == "screenshot" || sub == "tap" || sub == "input" ||
+		sub == "snapshot" || sub == "a11y" || sub == "launch" || sub == "terminate"
+	if !allowed {
+		return .Err(world.OakError.New(.InvalidInput, "disallowed agent-device subcommand: " + subcommand))
+	}
+	let argv: List[String] = [sub]
+	for a in args {
+		if a.Contains(";") || a.Contains("|") || a.Contains("&") || a.Contains("`") || a.Contains("$(") {
+			return .Err(world.OakError.New(.InvalidInput, "unsafe shell metacharacter in agent-device arg"))
+		}
+		argv.Push(a)
+	}
+	try drivers.ValidateSafeArgv("agent-device", argv)
+	.Ok(argv)
+}

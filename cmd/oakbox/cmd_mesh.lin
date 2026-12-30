@@ -1,0 +1,175 @@
+//! Mesh broker & outbound worker CLI commands:
+//! `serve`, `join`, `mesh {status, nodes, token}`.
+
+import oakbox.kernel
+import oakbox.mesh
+import std.fs
+import std.json
+import std.os
+import std.strings
+import std.time
+
+fun CmdServe(a: CliArgs) -> I64 {
+	let host = FlagStr(a, "host", "127.0.0.1")
+	let portI = FlagInt(a, "port", 0)
+	if portI < 0 || portI > 65535 {
+		return EmitFail(a.jsonMode, 2, "InvalidInput", "port must be in 0..65535", [:])
+	}
+	let token = FlagStr(a, "token", os.LookupEnv("OAKBOX_BROKER_TOKEN") ?? "")
+	let devEph = FlagBool(a, "dev-ephemeral")
+	let storePath = FlagStr(a, "node-store", a.homeDir + "/mesh/nodes.json")
+	let durationMs = FlagInt(a, "duration-ms", 0)
+
+	let cfg = mesh.MeshBrokerConfig{
+		listenHost: host
+		listenPort: portI as U16
+		bearerToken: token
+		devEphemeral: devEph
+		nodeStorePath: storePath
+		loopbackOnly: !FlagBool(a, "allow-non-loopback")
+	}
+	var broker = match mesh.StartMeshBroker(cfg) {
+		.Ok(b) => b
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let origin = broker.Origin()
+	let boundPort = broker.Port()
+
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("origin", json.Value.Str(origin))
+	out.Set("port", json.Value.Int(boundPort as I64))
+	out.Set("dev_ephemeral", json.Value.Bool(devEph))
+	out.Set("node_store", json.Value.Str(storePath))
+	if durationMs > 0 {
+		time.SleepMillis(durationMs)
+		broker.Stop()
+		out.Set("stopped", json.Value.Bool(true))
+		return EmitOk(a.jsonMode, out, "mesh broker served on " + origin + " for " + durationMs.ToString() + "ms")
+	}
+	_ = EmitOk(a.jsonMode, out, "mesh broker listening on " + origin + " (Ctrl+C to stop)")
+	for true {
+		time.SleepMillis(1000)
+	}
+	0
+}
+
+fun CmdJoin(a: CliArgs) -> I64 {
+	let origin = FlagStr(a, "broker", if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		""
+	})
+	let code = FlagStr(a, "code", if a.positionals.Len() > 1 {
+		a.positionals[1]
+	} else {
+		""
+	})
+	let nodeId = FlagStr(a, "node-id", "worker-1")
+	let workerTok = FlagStr(a, "worker-token", os.LookupEnv("OAKBOX_WORKER_TOKEN") ?? "")
+	if origin.Len() == 0 || code.Len() == 0 || workerTok.Len() == 0 {
+		return EmitFail(
+			a.jsonMode,
+			2,
+			"InvalidInput",
+			"usage: oakbox join --broker http://127.0.0.1:PORT --code CODE --node-id ID --worker-token TOKEN",
+			[:],
+		)
+	}
+	let client = match mesh.MeshWorkerClient.New(mesh.MeshWorkerConfig{
+		brokerOrigin: origin
+		nodeId: nodeId
+		bearerToken: workerTok
+		loopbackOnly: !FlagBool(a, "allow-non-loopback")
+	}) {
+		.Ok(c) => c
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let reply = match client.JoinWithCode(code, workerTok) {
+		.Ok(r) => r
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(reply.status >= 200 && reply.status < 300))
+	out.Set("status", json.Value.Int(reply.status))
+	out.Set("node_id", json.Value.Str(nodeId))
+	if reply.status < 200 || reply.status >= 300 {
+		return EmitFail(a.jsonMode, 1, "JoinFailed", "broker rejected join with HTTP " + reply.status.ToString(), out)
+	}
+	EmitOk(a.jsonMode, out, "joined mesh broker " + origin + " as " + nodeId)
+}
+
+fun CmdMesh(rawArgs: List[String]) -> I64 {
+	if rawArgs.Len() == 0 {
+		return EmitFail(false, 2, "InvalidInput", "usage: oakbox mesh <status|nodes|token> [args...]", [:])
+	}
+	let sub = rawArgs[0]
+	let a = ParseCliArgs(SliceArgs(rawArgs, 1))
+	match sub {
+		"status" => CmdMeshStatus(a)
+		"nodes" => CmdMeshNodes(a)
+		"token" => CmdMeshToken(a)
+		_ => EmitFail(a.jsonMode, 2, "InvalidInput", "unknown mesh subcommand: " + sub, [:])
+	}
+}
+
+fun CmdMeshStatus(a: CliArgs) -> I64 {
+	let storePath = FlagStr(a, "node-store", a.homeDir + "/mesh/nodes.json")
+	let exists = fs.Exists(storePath)
+	var nodeCount: I64 = 0
+	if exists {
+		if let .Ok(raw) = fs.ReadText(storePath) {
+			if let .Ok(v) = json.Parse(raw) {
+				if let .Some(arr) = v.GetArr("nodes") {
+					nodeCount = arr.Len()
+				}
+			}
+		}
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("node_store", json.Value.Str(storePath))
+	out.Set("initialized", json.Value.Bool(exists))
+	out.Set("registered_nodes", json.Value.Int(nodeCount))
+	EmitOk(a.jsonMode, out, "mesh status: store=" + storePath + " nodes=" + nodeCount.ToString())
+}
+
+fun CmdMeshNodes(a: CliArgs) -> I64 {
+	let storePath = FlagStr(a, "node-store", a.homeDir + "/mesh/nodes.json")
+	let nodesArr: List[json.Value] = []
+	if fs.Exists(storePath) {
+		if let .Ok(raw) = fs.ReadText(storePath) {
+			if let .Ok(v) = json.Parse(raw) {
+				if let .Some(arr) = v.GetArr("nodes") {
+					for it in arr {
+						nodesArr.Push(it)
+					}
+				}
+			}
+		}
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("count", json.Value.Int(nodesArr.Len()))
+	out.Set("nodes", json.Value.Arr(nodesArr))
+	EmitOk(a.jsonMode, out, "mesh nodes: " + nodesArr.Len().ToString())
+}
+
+fun CmdMeshToken(a: CliArgs) -> I64 {
+	let seedStr = FlagStr(a, "seed", NowEpochMs().ToString() + "-oakbox-mesh-token")
+	let rawHash = kernel.Blake3Hex(seedStr.Bytes())
+	let valid = match mesh.ValidateBrokerToken(rawHash) {
+		.Ok(_) => true
+		.Err(_) => false
+	}
+	let digestHex = kernel.Digest32ToHex(kernel.HashGrantToken(rawHash))
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(valid))
+	out.Set("digest_sha256", json.Value.Str(digestHex))
+	out.Set("min_length", json.Value.Int(mesh.MIN_BROKER_TOKEN_LEN))
+	out.Set(
+		"note",
+		json.Value.Str("digest-only verification ready; set OAKBOX_BROKER_TOKEN to a >=24-byte random secret"),
+	)
+	EmitOk(a.jsonMode, out, "mesh token digest_sha256=" + digestHex)
+}

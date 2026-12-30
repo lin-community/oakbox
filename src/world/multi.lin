@@ -1,0 +1,269 @@
+//! Multi-participant coordinated world snapshots (`MultiWorld`) with pause checks,
+//! atomic generation publish, and fail-closed `Cut.InconsistentLimitation` rollback
+//! preserving the previous published generation (`oakbox.world`).
+
+import oakbox.kernel
+import std.fs
+import std.json
+import std.strings
+
+/// Minimum participants required in a `MultiWorld` cut.
+pub const MIN_MULTI_PARTICIPANTS: I64 = 2
+
+/// Maximum participants allowed in a `MultiWorld` cut.
+pub const MAX_MULTI_PARTICIPANTS: I64 = 32
+
+/// Single local participant participating in a coordinated `MultiWorld` cut.
+pub struct MultiParticipant {
+	pub id: String
+	pub workDir: String
+	pub paused: Bool = true
+}
+
+/// Sealed snapshot entry for one participant inside a published multi-world generation.
+pub struct ParticipantSnap {
+	pub participantId: String
+	pub worldDigest: String
+	pub totalFiles: I64
+	pub totalBytes: I64
+}
+
+/// Published atomic generation across all participants in a `MultiWorld`.
+pub struct MultiGeneration {
+	pub generation: I64
+	pub epochMs: I64
+	pub cutDigest: String
+	pub participants: List[ParticipantSnap]
+}
+
+/// Outcome of a coordinated `MultiWorld.Snapshot` cut.
+pub enum Cut {
+	Consistent(MultiGeneration)
+	InconsistentLimitation(String, String)
+}
+
+/// Coordinates atomic multi-participant snapshots over a shared `WorldStore`.
+pub struct MultiWorld {
+	pub store: WorldStore
+	pub multiDir: String
+}
+
+def MultiWorld {
+	/// Opens or initializes a `MultiWorld` coordinator backed by `store`.
+	pub fun Open(store: WorldStore) -> MultiWorld ! OakError {
+		let dir = JoinPath(store.homeDir, "multi")
+		match fs.EnsureDir(dir) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(OakError.New(.IoError, "create multi dir failed: " + e.ToString()))
+		}
+		.Ok(MultiWorld{ store: store; multiDir: dir })
+	}
+
+	fun CurrentPath(self) -> String {
+		JoinPath(self.multiDir, "current.json")
+	}
+
+	fun GenerationPath(self, gen: I64) -> String {
+		JoinPath(self.multiDir, "gen-" + gen.ToString() + ".json")
+	}
+
+	/// Loads the currently published `MultiGeneration`, or `.None` if none published yet.
+	pub fun CurrentGeneration(self) -> ?MultiGeneration ! OakError {
+		let p = self.CurrentPath()
+		if !fs.Exists(p) {
+			return .Ok(.None)
+		}
+		let raw = match fs.ReadText(p) {
+			.Ok(s) => s
+			.Err(e) => return .Err(OakError.New(.IoError, "read multi current.json failed: " + e.ToString()))
+		}
+		let gen = try DecodeGeneration(raw)
+		.Ok(.Some(gen))
+	}
+
+	/// Captures an atomic cut across `2..=32` local participants at `epochMs`.
+	///
+	/// Every participant MUST be paused (`paused == true`) and snapshotted cleanly before the
+	/// next generation is atomically published. If any participant is unpaused, missing, or fails
+	/// capture (e.g., symlink/limit/IO failure), any staged artifacts are rolled back, the previous
+	/// generation remains untouched on disk, and `Cut.InconsistentLimitation(participant, reason)` is returned.
+	pub fun Snapshot(self, participants: List[MultiParticipant], epochMs: I64) -> Cut ! OakError {
+		let count = participants.Len()
+		if count < MIN_MULTI_PARTICIPANTS || count > MAX_MULTI_PARTICIPANTS {
+			return .Err(OakError.New(.InvalidInput, "MultiWorld requires between 2 and 32 participants, got " + count.ToString()))
+		}
+		if epochMs < 0 {
+			return .Err(OakError.New(.InvalidInput, "epochMs must be non-negative"))
+		}
+
+		// Validate unique participant IDs and strict pause precondition BEFORE mutating anything.
+		let seenIds: Map[String, Bool] = [:]
+		for p in participants {
+			if p.id.Trim().Len() == 0 {
+				return .Err(OakError.New(.InvalidInput, "participant id cannot be empty"))
+			}
+			if seenIds.Get(p.id) != .None {
+				return .Err(OakError.New(.InvalidInput, "duplicate participant id: " + p.id))
+			}
+			seenIds.Set(p.id, true)
+			if !p.paused {
+				return .Ok(.InconsistentLimitation(p.id, "participant is not paused; refusing inconsistent cut"))
+			}
+		}
+
+		let prevOpt = try self.CurrentGeneration()
+		let nextGenNum = match prevOpt {
+			.Some(prev) => prev.generation + 1
+			.None => 1
+		}
+
+		// Capture each participant into staging snapshots; on any failure abort BEFORE publishing.
+		let snaps: List[ParticipantSnap] = List[ParticipantSnap].WithCapacity(count)
+		for p in participants {
+			match self.store.Snap(p.workDir, epochMs) {
+				.Ok(ws) => {
+					snaps.Push(ParticipantSnap{
+						participantId: p.id
+						worldDigest: ws.digest
+						totalFiles: ws.totalFiles
+						totalBytes: ws.totalBytes
+					})
+				}
+				.Err(e) => {
+					// Rollback: do NOT publish nextGenNum; previous generation stays intact!
+					return .Ok(.InconsistentLimitation(p.id, "snapshot failed: " + e.ToString()))
+				}
+			}
+		}
+
+		let cutDigest = ComputeCutDigest(nextGenNum, epochMs, snaps)
+		let gen = MultiGeneration{
+			generation: nextGenNum
+			epochMs: epochMs
+			cutDigest: cutDigest
+			participants: snaps
+		}
+		let payload = EncodeGeneration(gen) + "\n"
+		let stageTmp = JoinPath(self.multiDir, "gen-" + nextGenNum.ToString() + ".staging.tmp")
+		let genPath = self.GenerationPath(nextGenNum)
+		match fs.WriteText(stageTmp, payload) {
+			.Ok(_) => {}
+			.Err(e) => {
+				_ = fs.Remove(stageTmp)
+				return .Ok(.InconsistentLimitation("__publish__", "staging write failed: " + e.ToString()))
+			}
+		}
+		match fs.Rename(stageTmp, genPath) {
+			.Ok(_) => {}
+			.Err(e) => {
+				_ = fs.Remove(stageTmp)
+				return .Ok(.InconsistentLimitation("__publish__", "generation rename failed: " + e.ToString()))
+			}
+		}
+		// Atomic pointer publish via staging + rename so previous current.json is never torn.
+		let curTmp = JoinPath(self.multiDir, "current.staging.tmp")
+		match fs.WriteText(curTmp, payload) {
+			.Ok(_) => {}
+			.Err(e) => {
+				_ = fs.Remove(curTmp)
+				_ = fs.Remove(genPath)
+				return .Ok(.InconsistentLimitation("__publish__", "current staging write failed: " + e.ToString()))
+			}
+		}
+		match fs.Rename(curTmp, self.CurrentPath()) {
+			.Ok(_) => .Ok(.Consistent(gen))
+			.Err(e) => {
+				_ = fs.Remove(curTmp)
+				_ = fs.Remove(genPath)
+				.Ok(.InconsistentLimitation("__publish__", "atomic publish failed: " + e.ToString()))
+			}
+		}
+	}
+}
+
+fun ComputeCutDigest(generation: I64, epochMs: I64, snaps: List[ParticipantSnap]) -> String {
+	let obj: Map[String, json.Value] = [:]
+	obj.Set("generation", json.Value.Int(generation))
+	obj.Set("epoch_ms", json.Value.Int(epochMs))
+	let arr: List[json.Value] = List[json.Value].WithCapacity(snaps.Len())
+	for s in snaps {
+		let po: Map[String, json.Value] = [:]
+		po.Set("participant_id", json.Value.Str(s.participantId))
+		po.Set("world_digest", json.Value.Str(s.worldDigest))
+		po.Set("total_files", json.Value.Int(s.totalFiles))
+		po.Set("total_bytes", json.Value.Int(s.totalBytes))
+		arr.Push(json.Value.Obj(po))
+	}
+	obj.Set("participants", json.Value.Arr(arr))
+	kernel.Blake3Hex(kernel.CanonicalJsonString(json.Value.Obj(obj)).Bytes())
+}
+
+fun EncodeGeneration(gen: MultiGeneration) -> String {
+	let obj: Map[String, json.Value] = [:]
+	obj.Set("generation", json.Value.Int(gen.generation))
+	obj.Set("epoch_ms", json.Value.Int(gen.epochMs))
+	obj.Set("cut_digest", json.Value.Str(gen.cutDigest))
+	let arr: List[json.Value] = List[json.Value].WithCapacity(gen.participants.Len())
+	for s in gen.participants {
+		let po: Map[String, json.Value] = [:]
+		po.Set("participant_id", json.Value.Str(s.participantId))
+		po.Set("world_digest", json.Value.Str(s.worldDigest))
+		po.Set("total_files", json.Value.Int(s.totalFiles))
+		po.Set("total_bytes", json.Value.Int(s.totalBytes))
+		arr.Push(json.Value.Obj(po))
+	}
+	obj.Set("participants", json.Value.Arr(arr))
+	kernel.CanonicalJsonString(json.Value.Obj(obj))
+}
+
+fun DecodeGeneration(raw: String) -> MultiGeneration ! OakError {
+	let val = match json.Parse(raw) {
+		.Ok(v) => v
+		.Err(e) => return .Err(OakError.New(.JsonError, "multi generation JSON corrupt: " + e.ToString()))
+	}
+	let generation = match val.GetInt("generation") {
+		.Some(v) => v
+		.None => return .Err(OakError.New(.JsonError, "missing generation"))
+	}
+	let epochMs = match val.GetInt("epoch_ms") {
+		.Some(v) => v
+		.None => return .Err(OakError.New(.JsonError, "missing epoch_ms"))
+	}
+	let cutDigest = match val.GetStr("cut_digest") {
+		.Some(v) => v
+		.None => return .Err(OakError.New(.JsonError, "missing cut_digest"))
+	}
+	let arr = match val.GetArr("participants") {
+		.Some(a) => a
+		.None => return .Err(OakError.New(.JsonError, "missing participants"))
+	}
+	let snaps: List[ParticipantSnap] = List[ParticipantSnap].WithCapacity(arr.Len())
+	for item in arr {
+		let pid = match item.GetStr("participant_id") {
+			.Some(s) => s
+			.None => return .Err(OakError.New(.JsonError, "participant missing participant_id"))
+		}
+		let wd = match item.GetStr("world_digest") {
+			.Some(s) => s
+			.None => return .Err(OakError.New(.JsonError, "participant missing world_digest"))
+		}
+		let tf = item.GetInt("total_files") ?? 0
+		let tb = item.GetInt("total_bytes") ?? 0
+		snaps.Push(ParticipantSnap{
+			participantId: pid
+			worldDigest: wd
+			totalFiles: tf
+			totalBytes: tb
+		})
+	}
+	let expectedDigest = ComputeCutDigest(generation, epochMs, snaps)
+	if expectedDigest != cutDigest {
+		return .Err(OakError.New(.VerifyFailed, "multi generation cut_digest mismatch"))
+	}
+	.Ok(MultiGeneration{
+		generation: generation
+		epochMs: epochMs
+		cutDigest: cutDigest
+		participants: snaps
+	})
+}

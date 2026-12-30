@@ -1,0 +1,261 @@
+//! Differential equivalence runner (`oakbox.verify`).
+//!
+//! Creates isolated writable copies of the base world for `baseline` and `candidate`,
+//! injects `OAKBOX_WORLD` and `OAKBOX_SEED`, executes commands directly via `argv` (zero
+//! shell expansion), records cryptographic command receipts, enforces baseline-nonzero =
+//! `InvalidBaseline` and candidate-nonzero = `Diff`, optionally evaluates a pinned `.oakspec`,
+//! and diffs the resulting worlds via `DiffWorlds`.
+
+import oakbox.kernel
+import oakbox.world
+import std.fs
+import std.json
+import std.strings
+
+/// Direct-argv command specification (zero shell expansion).
+pub struct CommandSpec {
+	pub program: String
+	pub args: List[String] = []
+	pub cwd: ?String = .None
+	pub env: Map[String, String] = [:]
+}
+
+/// Cryptographic receipt captured from a single process invocation.
+pub struct CommandReceipt {
+	pub role: String
+	pub program: String
+	pub args: List[String]
+	pub worldDir: String
+	pub seed: I64
+	pub exitCode: I64
+	pub stdoutSha256: String
+	pub stderrSha256: String
+	pub stdout: String
+	pub stderr: String
+	pub durationMs: I64
+}
+
+/// Typed verdict returned by `RunEquiv`.
+pub enum EquivVerdict {
+	Equivalent
+	Diff
+	InvalidBaseline
+	SpecFailed
+}
+
+def EquivVerdict {
+	/// Returns the canonical name of this equivalence verdict.
+	pub fun Name(self) -> String {
+		match self {
+			.Equivalent => "Equivalent"
+			.Diff => "Diff"
+			.InvalidBaseline => "InvalidBaseline"
+			.SpecFailed => "SpecFailed"
+		}
+	}
+}
+
+def EquivVerdict: Eq {
+	pub fun Eq(self, other: EquivVerdict) -> Bool {
+		self.Name() == other.Name()
+	}
+}
+
+/// Configuration for `RunEquiv`.
+pub struct EquivConfig {
+	pub baseWorldDir: String
+	pub workRootDir: String
+	pub seed: I64 = 0
+	pub baselineCmd: CommandSpec
+	pub candidateCmd: CommandSpec
+	pub specPath: ?String = .None
+	pub specSha256: ?String = .None
+	pub diffOptions: DiffOptions = DiffOptions{}
+}
+
+/// Full outcome returned by `RunEquiv`.
+pub struct EquivResult {
+	pub verdict: EquivVerdict
+	pub baselineReceipt: CommandReceipt
+	pub candidateReceipt: ?CommandReceipt = .None
+	pub diff: ?WorldDiffResult = .None
+	pub specReport: ?OracleReport = .None
+	pub failureId: String = ""
+	pub summary: String = ""
+}
+
+/// Runs a differential equivalence verification between `baselineCmd` and `candidateCmd`
+/// on fresh isolated copies of `cfg.baseWorldDir`.
+pub fun RunEquiv(cfg: EquivConfig) -> EquivResult ! world.OakError {
+	if cfg.baselineCmd.program.Trim().Len() == 0 {
+		return .Err(world.OakError.New(.InvalidInput, "equiv: baselineCmd.program cannot be empty"))
+	}
+	if cfg.candidateCmd.program.Trim().Len() == 0 {
+		return .Err(world.OakError.New(.InvalidInput, "equiv: candidateCmd.program cannot be empty"))
+	}
+	// Pre-validate optional pinned spec before executing anything (fail-closed).
+	var pinnedSpec: ?PinnedSpec = .None
+	if let .Some(sp) = cfg.specPath {
+		pinnedSpec = .Some(try LoadPinnedSpec(sp, cfg.specSha256))
+	}
+
+	let workRoot = TrimEndSlash(cfg.workRootDir)
+	match fs.EnsureDir(workRoot) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(world.OakError.New(.IoError, "equiv: create workRootDir failed: " + e.ToString()))
+	}
+	let baselineDir = JoinDirRel(workRoot, "baseline")
+	let candidateDir = JoinDirRel(workRoot, "candidate")
+	try CopyWorldIsolated(cfg.baseWorldDir, baselineDir)
+	try CopyWorldIsolated(cfg.baseWorldDir, candidateDir)
+
+	let baseReceipt = try PlatRunCommand("baseline", cfg.baselineCmd, baselineDir, cfg.seed, .None, .None)
+	if baseReceipt.exitCode != 0 {
+		let fid = ComputeEquivFailureId("invalid_baseline", baseReceipt.exitCode, baseReceipt.stderrSha256)
+		return .Ok(EquivResult{
+			verdict: .InvalidBaseline
+			baselineReceipt: baseReceipt
+			failureId: fid
+			summary: "baseline command exited nonzero (" + baseReceipt.exitCode.ToString() + "); differential test invalid"
+		})
+	}
+
+	let candReceipt = try PlatRunCommand("candidate", cfg.candidateCmd, candidateDir, cfg.seed, .None, .None)
+	if candReceipt.exitCode != 0 {
+		let fid = ComputeEquivFailureId("candidate_nonzero", candReceipt.exitCode, candReceipt.stderrSha256)
+		return .Ok(EquivResult{
+			verdict: .Diff
+			baselineReceipt: baseReceipt
+			candidateReceipt: .Some(candReceipt)
+			failureId: fid
+			summary: "candidate command exited nonzero (" + candReceipt.exitCode.ToString() + ") while baseline succeeded"
+		})
+	}
+
+	if let .Some(spec) = pinnedSpec {
+		let rep = try EvaluateSpec(spec, candidateDir, .Some(baselineDir))
+		if !rep.passed {
+			return .Ok(EquivResult{
+				verdict: .SpecFailed
+				baselineReceipt: baseReceipt
+				candidateReceipt: .Some(candReceipt)
+				specReport: .Some(rep)
+				failureId: rep.failureId
+				summary: "candidate failed pinned spec (" + rep.failedCount.ToString() + "/" +
+					rep.totalCount.ToString() + " invariants failed)"
+			})
+		}
+		let diffRes = try DiffWorldDirs(baselineDir, candidateDir, cfg.diffOptions)
+		if !diffRes.identical {
+			return .Ok(EquivResult{
+				verdict: .Diff
+				baselineReceipt: baseReceipt
+				candidateReceipt: .Some(candReceipt)
+				diff: .Some(diffRes)
+				specReport: .Some(rep)
+				failureId: diffRes.failureId
+				summary: FormatDiffSummary(diffRes)
+			})
+		}
+		return .Ok(EquivResult{
+			verdict: .Equivalent
+			baselineReceipt: baseReceipt
+			candidateReceipt: .Some(candReceipt)
+			diff: .Some(diffRes)
+			specReport: .Some(rep)
+			summary: "worlds are semantically equivalent and satisfy pinned spec"
+		})
+	}
+
+	let diffRes = try DiffWorldDirs(baselineDir, candidateDir, cfg.diffOptions)
+	if !diffRes.identical {
+		return .Ok(EquivResult{
+			verdict: .Diff
+			baselineReceipt: baseReceipt
+			candidateReceipt: .Some(candReceipt)
+			diff: .Some(diffRes)
+			failureId: diffRes.failureId
+			summary: FormatDiffSummary(diffRes)
+		})
+	}
+	.Ok(EquivResult{
+		verdict: .Equivalent
+		baselineReceipt: baseReceipt
+		candidateReceipt: .Some(candReceipt)
+		diff: .Some(diffRes)
+		summary: "worlds are semantically equivalent"
+	})
+}
+
+/// Safely creates an isolated writable copy of `srcDir` into `dstDir` (cleaning any prior
+/// `dstDir` contents and rejecting symlinks or traversal paths fail-closed).
+pub fun CopyWorldIsolated(srcDir: String, dstDir: String) -> Unit ! world.OakError {
+	let cleanSrc = TrimEndSlash(srcDir)
+	let cleanDst = TrimEndSlash(dstDir)
+	let files = try CollectWorldFiles(cleanSrc)
+	if fs.Exists(cleanDst) {
+		let dstMeta = match fs.Lstat(cleanDst) {
+			.Ok(m) => m
+			.Err(e) => return .Err(world.OakError.New(.IoError, "lstat dstDir failed: " + e.ToString()))
+		}
+		if dstMeta.isSymlink {
+			return .Err(world.OakError.New(.SymlinkRejected, "dstDir cannot be a symlink"))
+		}
+		match fs.RemoveAll(cleanDst) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(world.OakError.New(.IoError, "clean dstDir failed: " + e.ToString()))
+		}
+	}
+	match fs.EnsureDir(cleanDst) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(world.OakError.New(.IoError, "create dstDir failed: " + e.ToString()))
+	}
+	var sortedPaths: List[String] = []
+	for rel, _ in files {
+		sortedPaths.Push(rel)
+	}
+	world.SortStrings(var sortedPaths)
+	for rel in sortedPaths {
+		let srcFile = JoinDirRel(cleanSrc, rel)
+		let dstFile = JoinDirRel(cleanDst, rel)
+		let parentRel = ParentRelPath(rel)
+		if parentRel.Len() > 0 {
+			match fs.EnsureDir(JoinDirRel(cleanDst, parentRel)) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(world.OakError.New(.IoError, "ensure parent dir failed: " + e.ToString()))
+			}
+		}
+		let data = match fs.ReadBytes(srcFile) {
+			.Ok(b) => b
+			.Err(e) => return .Err(world.OakError.New(.IoError, "read world file failed: " + e.ToString()))
+		}
+		match fs.WriteBytes(dstFile, data.AsSlice()) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(world.OakError.New(.IoError, "write isolated world file failed: " + e.ToString()))
+		}
+	}
+	.Ok(.())
+}
+
+fun ParentRelPath(rel: String) -> String {
+	match rel.LastIndexOf("/") {
+		.Some(idx) => String.FromBytes(rel.Bytes()[0..idx])
+		.None => ""
+	}
+}
+
+fun FormatDiffSummary(d: WorldDiffResult) -> String {
+	match d.firstDifference {
+		.Some(fd) => "semantic diff (" + fd.kind.Name() + ") at " + fd.path + " " + fd.pointer + ": " + fd.summary
+		.None => "worlds differ"
+	}
+}
+
+fun ComputeEquivFailureId(kind: String, exitCode: I64, stderrSha: String) -> String {
+	let obj: Map[String, json.Value] = [:]
+	obj.Set("schema", json.Value.Str("oakbox.equiv.fail/v1"))
+	obj.Set("kind", json.Value.Str(kind))
+	obj.Set("exit_code", json.Value.Int(exitCode))
+	obj.Set("stderr_sha256", json.Value.Str(stderrSha))
+	kernel.Sha256Hex(kernel.CanonicalJsonString(json.Value.Obj(obj)).Bytes())
+}

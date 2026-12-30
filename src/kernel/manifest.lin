@@ -1,0 +1,225 @@
+//! Safe archive path preflight and recursively sorted compact UTF-8 canonical JSON hashing
+//! (SHA-256 + BLAKE3) for `oakbox.kernel`.
+
+import blake3
+import core.sort
+import std.crypto
+import std.json
+import std.strings
+
+/// Default maximum path length permitted in archive/manifest preflight.
+pub const DEFAULT_MAX_ARCHIVE_PATH_LEN: I64 = 1024
+
+/// Default maximum single-file byte budget (1 GiB).
+pub const DEFAULT_MAX_ARCHIVE_FILE_BYTES: I64 = 1_073_741_824
+
+/// Default maximum cumulative archive byte budget (4 GiB).
+pub const DEFAULT_MAX_ARCHIVE_TOTAL_BYTES: I64 = 4_294_967_296
+
+/// Default maximum archive entries (250,000).
+pub const DEFAULT_MAX_ARCHIVE_ENTRIES: I64 = 250_000
+
+const HEX_LOWER: String = "0123456789abcdef"
+
+/// Dual cryptographic digest pairing SHA-256 and BLAKE3 (64-char lowercase hex each).
+pub struct DualDigest {
+	pub sha256: String
+	pub blake3: String
+}
+
+def DualDigest: Eq {
+	pub fun Eq(self, other: DualDigest) -> Bool {
+		self.sha256 == other.sha256 && self.blake3 == other.blake3
+	}
+}
+
+/// Formats a 32-byte digest array into a 64-character lowercase hex string.
+pub fun Digest32ToHex(digest: Array[U8, 32]) -> String {
+	let sb = StringBuilder.WithCapacity(64)
+	var i: I64 = 0
+	for i < 32 {
+		let b = digest[i] as I64
+		sb.AppendByte(HEX_LOWER.ByteAt((b >> 4) & 0xF))
+		sb.AppendByte(HEX_LOWER.ByteAt(b & 0xF))
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Computes lowercase hex SHA-256 of `data`.
+pub fun Sha256Hex(data: Slice[U8]) -> String {
+	Digest32ToHex(crypto.Sha256(data))
+}
+
+/// Computes lowercase hex BLAKE3 of `data`.
+pub fun Blake3Hex(data: Slice[U8]) -> String {
+	Digest32ToHex(blake3.Hash(data))
+}
+
+/// Computes both SHA-256 and BLAKE3 digests of `data`.
+pub fun HashDual(data: Slice[U8]) -> DualDigest {
+	DualDigest{ sha256: Sha256Hex(data); blake3: Blake3Hex(data) }
+}
+
+/// Validates a 64-character lowercase hex digest string.
+pub fun IsValidHex64(hex: String) -> Bool {
+	if hex.Len() != 64 {
+		return false
+	}
+	var i: I64 = 0
+	for i < 64 {
+		let b = hex.ByteAt(i)
+		let ok = (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f')
+		if !ok {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Validates a single path segment against `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`
+/// while rejecting `.` and `..`.
+pub fun IsValidArchiveSegment(seg: String) -> Bool {
+	let n = seg.Len()
+	if n < 1 || n > 128 {
+		return false
+	}
+	if seg == "." || seg == ".." {
+		return false
+	}
+	let first = seg.ByteAt(0)
+	let firstOk = (first >= b'A' && first <= b'Z') || (first >= b'a' && first <= b'z') ||
+		(first >= b'0' && first <= b'9')
+	if !firstOk {
+		return false
+	}
+	var i: I64 = 1
+	for i < n {
+		let b = seg.ByteAt(i)
+		let ok = (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') ||
+			b == b'_' || b == b'.' || b == b'-'
+		if !ok {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Validates a safe archive relative path fail-closed:
+/// rejects empty paths, NUL/control bytes, absolute paths, Windows drive prefixes,
+/// backslashes, `..`/`.` traversal, and enforces `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$` per segment.
+pub fun ValidateArchivePath(path: String, maxPathLen: I64) -> String ! KernelError {
+	let n = path.Len()
+	if n == 0 {
+		return .Err(KernelError.New(.InvalidPath, "archive path cannot be empty"))
+	}
+	if n > maxPathLen {
+		return .Err(KernelError.New(.LimitExceeded, "archive path exceeds maxPathLen"))
+	}
+	let first = path.ByteAt(0)
+	if first == b'/' || first == b'\\' {
+		return .Err(KernelError.New(.InvalidPath, "absolute archive path rejected: " + path))
+	}
+	if n >= 2 && path.ByteAt(1) == b':' {
+		return .Err(KernelError.New(.InvalidPath, "drive-prefixed archive path rejected: " + path))
+	}
+	var i: I64 = 0
+	for i < n {
+		let b = path.ByteAt(i)
+		if b == 0u8 || b < 0x20u8 || b == 0x7Fu8 {
+			return .Err(KernelError.New(.InvalidPath, "control/NUL byte rejected in archive path"))
+		}
+		if b == b'\\' {
+			return .Err(KernelError.New(.InvalidPath, "backslash rejected in archive path: " + path))
+		}
+		i += 1
+	}
+	let segs = path.Split("/")
+	for seg in segs {
+		if !IsValidArchiveSegment(seg) {
+			return .Err(KernelError.New(.InvalidPath, "invalid archive path segment '" + seg + "' in: " + path))
+		}
+	}
+	.Ok(path)
+}
+
+/// Metadata entry submitted to archive preflight validation.
+pub struct ArchiveEntryPreflight {
+	pub path: String
+	pub size: I64
+	pub isSymlink: Bool = false
+	pub isHardlink: Bool = false
+}
+
+/// Resource budget for archive preflight validation.
+pub struct ArchiveBudget {
+	pub maxEntries: I64 = DEFAULT_MAX_ARCHIVE_ENTRIES
+	pub maxFileBytes: I64 = DEFAULT_MAX_ARCHIVE_FILE_BYTES
+	pub maxTotalBytes: I64 = DEFAULT_MAX_ARCHIVE_TOTAL_BYTES
+	pub maxPathLen: I64 = DEFAULT_MAX_ARCHIVE_PATH_LEN
+}
+
+/// Preflights archive entries fail-closed: validates every path, rejects symlinks,
+/// hardlinks, duplicates, negative sizes, and checks overflow-free cumulative byte budget.
+pub fun PreflightArchiveEntries(entries: List[ArchiveEntryPreflight], budget: ArchiveBudget) -> I64 ! KernelError {
+	if budget.maxEntries <= 0 || budget.maxFileBytes <= 0 || budget.maxTotalBytes <= 0 || budget.maxPathLen <= 0 {
+		return .Err(KernelError.New(.InvalidInput, "ArchiveBudget limits must be positive"))
+	}
+	if entries.Len() > budget.maxEntries {
+		return .Err(KernelError.New(.LimitExceeded, "archive entry count exceeds maxEntries"))
+	}
+	let seen: Map[String, Bool] = [:]
+	var totalBytes: I64 = 0
+	for e in entries {
+		if e.isSymlink {
+			return .Err(KernelError.New(.SymlinkRejected, "symlink entry rejected: " + e.path))
+		}
+		if e.isHardlink {
+			return .Err(KernelError.New(.HardlinkRejected, "hardlink entry rejected: " + e.path))
+		}
+		_ = try ValidateArchivePath(e.path, budget.maxPathLen)
+		if seen.Get(e.path) != .None {
+			return .Err(KernelError.New(.InvalidPath, "duplicate archive path: " + e.path))
+		}
+		seen.Set(e.path, true)
+		if e.size < 0 {
+			return .Err(KernelError.New(.InvalidInput, "negative file size for: " + e.path))
+		}
+		if e.size > budget.maxFileBytes {
+			return .Err(KernelError.New(.LimitExceeded, "file size exceeds maxFileBytes: " + e.path))
+		}
+		// Overflow-free cumulative budget check.
+		if e.size > budget.maxTotalBytes - totalBytes {
+			return .Err(KernelError.New(.LimitExceeded, "archive total bytes exceed maxTotalBytes"))
+		}
+		totalBytes += e.size
+	}
+	.Ok(totalBytes)
+}
+
+/// Encodes `val` as recursively sorted, compact UTF-8 canonical JSON.
+pub fun CanonicalJsonString(val: json.Value) -> String {
+	val.StringifyWith(json.StringifyConfig{ sortKeys: true; indent: 0; maxDepth: 128 })
+}
+
+/// Computes SHA-256 and BLAKE3 digests over the recursively sorted compact UTF-8 JSON of `val`.
+pub fun HashCanonicalJson(val: json.Value) -> DualDigest {
+	let canonical = CanonicalJsonString(val)
+	HashDual(canonical.Bytes())
+}
+
+/// Parses `rawJson`, canonicalizes it with recursive key sorting, and returns dual digests.
+pub fun HashCanonicalJsonString(rawJson: String) -> DualDigest ! KernelError {
+	let val = match json.Parse(rawJson) {
+		.Ok(v) => v
+		.Err(e) => return .Err(KernelError.New(.JsonError, "canonical JSON parse failed: " + e.ToString()))
+	}
+	.Ok(HashCanonicalJson(val))
+}
+
+/// Utility: sorts a `List[String]` lexicographically in place.
+pub fun SortStrings(var items: List[String]) {
+	sort.Sort[List[String], String](var items)
+}

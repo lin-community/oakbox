@@ -1,0 +1,538 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.atomic
+import oakbox.kernel
+import std.fs
+import std.json
+import std.net
+import std.process
+import std.strings
+import std.sync
+import std.testing
+import std.time
+
+@Test
+fun TestVirtualClockFreezeSetAndStaleCasRejection(t: ^testing.Test) {
+	let clock = t.AssertOk(VirtualClock.New(1000))
+	t.Equal(clock.NowMs(), 1000)
+	t.Equal(t.AssertOk(clock.Tick(250)), 1250)
+
+	// CAS succeeds when expectation matches.
+	t.Equal(t.AssertOk(clock.AdvanceIfExpected(1250, 50)), 1300)
+	// Stale CAS fails WITHOUT mutating clock.
+	let staleErr = t.AssertErr(clock.AdvanceIfExpected(1250, 99))
+	t.Equal(staleErr.kind, .StaleClock)
+	t.Equal(clock.NowMs(), 1300)
+
+	// Freeze blocks Tick and AdvanceIfExpected; SetMs still works for replay restore.
+	clock.Freeze()
+	t.Assert(clock.IsFrozen(), "clock should be frozen")
+	t.Equal(t.AssertErr(clock.Tick(10)).kind, .ClockFrozen)
+	t.Equal(t.AssertErr(clock.AdvanceIfExpected(1300, 10)).kind, .ClockFrozen)
+	t.Equal(t.AssertOk(clock.SetMs(5000)), 5000)
+	clock.Unfreeze()
+	t.Equal(t.AssertOk(clock.Tick(10)), 5010)
+	t.Equal(t.AssertErr(clock.Tick(-1)).kind, .InvalidInput)
+
+	// Concurrent race-safe ticking.
+	let wg = sync.WaitGroup.New()
+	var w: I64 = 0
+	for w < 4 {
+		wg.Add(1)
+		_ = spawn {
+			defer wg.Done()
+			var i: I64 = 0
+			for i < 25 {
+				_ = clock.Tick(1)
+				i += 1
+			}
+		}
+		w += 1
+	}
+	wg.Wait()
+	t.Equal(clock.NowMs(), 5110)
+}
+
+@Test
+fun TestRedactorHeadersFormUrlJsonAndOpaqueClassification(t: ^testing.Test) {
+	let r = Redactor.Default()
+	let hdrs: Map[String, String] = [:]
+	hdrs.Set("Authorization", "Bearer tok_secret")
+	hdrs.Set("Cookie", "sid=111")
+	hdrs.Set("Set-Cookie", "sid=222")
+	hdrs.Set("X-Api-Key", "key_333")
+	hdrs.Set("Proxy-Authorization", "Basic dXNlcjpwYXNz")
+	hdrs.Set("Accept", "application/json")
+	let scrubbed = r.RedactHeaders(hdrs)
+	t.Equal(scrubbed.Get("Authorization") ?? "", "[REDACTED]")
+	t.Equal(scrubbed.Get("Cookie") ?? "", "[REDACTED]")
+	t.Equal(scrubbed.Get("Set-Cookie") ?? "", "[REDACTED]")
+	t.Equal(scrubbed.Get("X-Api-Key") ?? "", "[REDACTED]")
+	t.Equal(scrubbed.Get("Proxy-Authorization") ?? "", "[REDACTED]")
+	t.Equal(scrubbed.Get("Accept") ?? "", "application/json")
+
+	let urlOut = r.RedactUrlQuery("/v1/pay?token=abc123&order=42&api_key=k9")
+	t.Assert(!urlOut.Contains("abc123") && !urlOut.Contains("k9"), "URL credentials scrubbed")
+	t.Assert(urlOut.Contains("order=42"), "non-secret query param kept")
+
+	let formOut = r.RedactFormBody("user=alice&password=hunter2&client_secret=xyz")
+	t.Assert(!formOut.Contains("hunter2") && !formOut.Contains("xyz"), "form secrets scrubbed")
+	t.Assert(formOut.Contains("user=alice"), "form user preserved")
+
+	let jOut = t.AssertOk(r.RedactJson(#"{"ok":true,"nested":{"access_token":"at_99"}}"#))
+	t.Assert(!jOut.Contains("at_99"), "nested JSON token scrubbed")
+
+	t.Equal(ClassifyPayload("application/octet-stream", "abc".Bytes()), .OpaqueBinary)
+	t.Equal(ClassifyPayload("text/plain", [0x41u8, 0x00u8, 0x42u8].AsSlice()), .OpaqueBinary)
+	t.Equal(ClassifyPayload("application/json", #"{"a":1}"#.Bytes()), .Json)
+}
+
+@Test
+fun TestWorldStoreSnapForkRestoreAndRecoverStaging(t: ^testing.Test) {
+	let base = t.TempDir()
+	let store = t.AssertOk(WorldStore.Open(base + "/oakhome"))
+	let work = base + "/work"
+	t.AssertOk(fs.EnsureDir(work + "/sub"))
+	t.AssertOk(fs.WriteText(work + "/a.txt", "alpha"))
+	t.AssertOk(fs.WriteText(work + "/sub/b.json", #"{"k":1}"#))
+
+	let snap = t.AssertOk(store.Snap(work, 1700_000_000))
+	t.Equal(snap.totalFiles, 2)
+	t.Assert(kernel.IsValidHex64(snap.digest), "valid hex64 world digest")
+	t.Assert(fs.Exists(base + "/oakhome/worlds/" + snap.digest + ".oakworld"), "sealed .oakworld exists")
+
+	// Fork creates isolated writable copy, rejects duplicate label, keeps parent immutable.
+	let fork = t.AssertOk(store.Fork(snap.digest, "exp-1"))
+	t.Equal(t.AssertErr(store.Fork(snap.digest, "exp-1")).kind, .AlreadyExists)
+	t.AssertOk(fs.WriteText(fork.workDir + "/a.txt", "mutated-in-fork"))
+
+	let restoreDir = base + "/restored"
+	_ = t.AssertOk(store.Restore(snap.digest, restoreDir))
+	t.Equal(t.AssertOk(fs.ReadText(restoreDir + "/a.txt")), "alpha")
+
+	// RecoverStaging cleans unlocked stale files while preserving lock-held active staging files.
+	let stDir = base + "/oakhome/staging"
+	t.AssertOk(fs.WriteText(stDir + "/orphan.tmp", "stale"))
+	t.AssertOk(fs.WriteText(stDir + "/active.tmp", "in-flight"))
+	t.AssertOk(fs.WriteText(stDir + "/active.tmp.lock", "locked"))
+	let cleaned = t.AssertOk(store.RecoverStaging())
+	t.Equal(cleaned, 1)
+	t.Assert(!fs.Exists(stDir + "/orphan.tmp"), "unlocked orphan removed")
+	t.Assert(fs.Exists(stDir + "/active.tmp"), "locked staging entry preserved")
+
+	// Path traversal rejected fail-closed.
+	t.Equal(t.AssertErr(ValidateRelPath("../secret", 256)).kind, .InvalidPath)
+	t.Equal(t.AssertErr(ValidateRelPath("/etc/passwd", 256)).kind, .InvalidPath)
+}
+
+@When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS && BuildTarget.OS != .Windows)
+@Test
+fun TestWorldStoreRejectsSymlink(t: ^testing.Test) {
+	let base = t.TempDir()
+	let store = t.AssertOk(WorldStore.Open(base + "/oakhome"))
+	let work = base + "/work"
+	t.AssertOk(fs.EnsureDir(work))
+	t.AssertOk(fs.WriteText(base + "/outside.txt", "outside"))
+	var lnCmd = process.Command.New("ln")
+	_ = lnCmd.Arg("-s")
+	_ = lnCmd.Arg(base + "/outside.txt")
+	_ = lnCmd.Arg(work + "/link")
+	let out = t.AssertOk(lnCmd.Output())
+	t.Equal(out.status, 0)
+	t.Equal(t.AssertErr(store.Snap(work, 10)).kind, .SymlinkRejected)
+}
+
+@Test
+fun TestMultiWorldAtomicPublishAndRollback(t: ^testing.Test) {
+	let base = t.TempDir()
+	let store = t.AssertOk(WorldStore.Open(base + "/oakhome"))
+	let mw = t.AssertOk(MultiWorld.Open(store))
+	let p1Dir = base + "/p1"
+	let p2Dir = base + "/p2"
+	t.AssertOk(fs.EnsureDir(p1Dir))
+	t.AssertOk(fs.EnsureDir(p2Dir))
+	t.AssertOk(fs.WriteText(p1Dir + "/state.txt", "v1"))
+	t.AssertOk(fs.WriteText(p2Dir + "/state.txt", "v1"))
+
+	// Fewer than 2 participants rejected.
+	t.Equal(
+		t.AssertErr(mw.Snapshot([MultiParticipant{ id: "p1"; workDir: p1Dir; paused: true }], 100)).kind,
+		.InvalidInput,
+	)
+
+	// Consistent generation 1 published.
+	let c1 = t.AssertOk(mw.Snapshot(
+		[
+			MultiParticipant{ id: "p1"; workDir: p1Dir; paused: true },
+			MultiParticipant{ id: "p2"; workDir: p2Dir; paused: true },
+		],
+		100,
+	))
+	var gen1Digest = ""
+	match c1 {
+		.Consistent(g) => {
+			t.Equal(g.generation, 1)
+			t.Equal(g.participants.Len(), 2)
+			gen1Digest = g.cutDigest
+		}
+		.InconsistentLimitation(pid, msg) => t.Fail("unexpected inconsistent cut: " + pid + " " + msg)
+	}
+
+	// Unpaused participant triggers Cut.InconsistentLimitation and preserves gen 1!
+	let c2 = t.AssertOk(mw.Snapshot(
+		[
+			MultiParticipant{ id: "p1"; workDir: p1Dir; paused: true },
+			MultiParticipant{ id: "p2"; workDir: p2Dir; paused: false },
+		],
+		200,
+	))
+	match c2 {
+		.InconsistentLimitation(pid, _) => t.Equal(pid, "p2")
+		.Consistent(_) => t.Fail("unpaused participant must fail cut")
+	}
+
+	// Missing workDir mid-cut rolls back and keeps gen 1 intact!
+	let c3 = t.AssertOk(mw.Snapshot(
+		[
+			MultiParticipant{ id: "p1"; workDir: p1Dir; paused: true },
+			MultiParticipant{ id: "p2"; workDir: base + "/does-not-exist"; paused: true },
+		],
+		300,
+	))
+	match c3 {
+		.InconsistentLimitation(pid, _) => t.Equal(pid, "p2")
+		.Consistent(_) => t.Fail("failed participant must rollback cut")
+	}
+
+	let cur = t.AssertSome(t.AssertOk(mw.CurrentGeneration()))
+	t.Equal(cur.generation, 1)
+	t.Equal(cur.cutDigest, gen1Digest)
+}
+
+fun BuildSyntheticWal(pageSize: I64, frameCount: I64) -> List[U8] {
+	let frameStride = SQLITE_WAL_FRAME_HEADER_BYTES + pageSize
+	let total = SQLITE_WAL_HEADER_BYTES + frameCount * frameStride
+	let buf: List[U8] = List[U8].WithCapacity(total)
+	var i: I64 = 0
+	for i < total {
+		buf.Push((i & 0xFF) as U8)
+		i += 1
+	}
+	// SQLite WAL magic 0x377f0682 + page size at offset 8..12 (big endian).
+	buf[0] = 0x37u8
+	buf[1] = 0x7Fu8
+	buf[2] = 0x06u8
+	buf[3] = 0x82u8
+	buf[8] = ((pageSize >> 24) & 0xFF) as U8
+	buf[9] = ((pageSize >> 16) & 0xFF) as U8
+	buf[10] = ((pageSize >> 8) & 0xFF) as U8
+	buf[11] = (pageSize & 0xFF) as U8
+	buf
+}
+
+@Test
+fun TestCrashPlanSqliteWalTornFrameAndMaterialize(t: ^testing.Test) {
+	let base = t.TempDir()
+	let store = t.AssertOk(WorldStore.Open(base + "/oakhome"))
+	let beforeDir = base + "/before"
+	let afterDir = base + "/after"
+	t.AssertOk(fs.EnsureDir(beforeDir))
+	t.AssertOk(fs.EnsureDir(afterDir))
+
+	t.AssertOk(fs.WriteText(beforeDir + "/app.db", "BASE-DB-V1"))
+	t.AssertOk(fs.WriteText(afterDir + "/app.db", "BASE-DB-V2"))
+	let walBytes = BuildSyntheticWal(512, 2)
+	t.AssertOk(fs.WriteBytes(afterDir + "/app.db-wal", walBytes.AsSlice()))
+	t.AssertOk(fs.WriteText(afterDir + "/app.db-shm", "SHM-INDEX"))
+
+	let plan = t.AssertOk(CrashPlan.Capture(store, beforeDir, afterDir, 10, 20, 777u64, 64))
+	var tornIdx: I64 = -1
+	var boundaryIdx: I64 = -1
+	var upgradeIdx: I64 = -1
+	var pendingIdx: I64 = -1
+	var idx: I64 = 0
+	for c in plan.cases {
+		if c.kind == .WalMidFrameTorn && tornIdx < 0 {
+			tornIdx = idx
+		} else if c.kind == .WalFrameBoundary && boundaryIdx < 0 {
+			boundaryIdx = idx
+		} else if c.kind == .Upgrade && upgradeIdx < 0 {
+			upgradeIdx = idx
+		} else if c.kind == .PendingRename && pendingIdx < 0 {
+			pendingIdx = idx
+		}
+		idx += 1
+	}
+	t.Assert(tornIdx >= 0 && boundaryIdx >= 0 && upgradeIdx >= 0 && pendingIdx >= 0, "all crash case kinds generated")
+
+	// Materializing mid-frame torn WAL MUST preserve unchanged base DB from `before`!
+	let tornFork = t.AssertOk(plan.Materialize(store, tornIdx, "crash-torn"))
+	t.Equal(t.AssertOk(fs.ReadText(tornFork.workDir + "/app.db")), "BASE-DB-V1")
+	let matWal = t.AssertOk(fs.ReadBytes(tornFork.workDir + "/app.db-wal"))
+	t.Assert(
+		matWal.Len() > SQLITE_WAL_HEADER_BYTES && matWal.Len() < SQLITE_WAL_HEADER_BYTES + 24 + 512,
+		"mid-frame torn size",
+	)
+
+	// Materializing frame boundary preserves base DB and writes exact 32 + 24 + 512 bytes.
+	let bndFork = t.AssertOk(plan.Materialize(store, boundaryIdx, "crash-boundary"))
+	t.Equal(t.AssertOk(fs.ReadText(bndFork.workDir + "/app.db")), "BASE-DB-V1")
+	t.Equal(t.AssertOk(fs.ReadBytes(bndFork.workDir + "/app.db-wal")).Len(), SQLITE_WAL_HEADER_BYTES + 24 + 512)
+
+	// Upgrade groups app.db + -wal + -shm together.
+	let upFork = t.AssertOk(plan.Materialize(store, upgradeIdx, "crash-upgrade"))
+	t.Equal(t.AssertOk(fs.ReadText(upFork.workDir + "/app.db")), "BASE-DB-V2")
+	t.Assert(fs.Exists(upFork.workDir + "/app.db-shm"), "sidecar grouped in Upgrade")
+}
+
+@Test
+fun TestFaultRingBufferGapDetectionCassetteAndQemuRr(t: ^testing.Test) {
+	// 4,096-event ring buffer + cursor-gap detection.
+	let eng = FaultEngine.New(12u64, [], VirtualClock.Zero())
+	var i: I64 = 0
+	for i < FAULT_RING_CAPACITY + 50 {
+		_ = eng.Evaluate("GET", "/ping")
+		i += 1
+	}
+	let slice = eng.EventsSince(10)
+	t.Assert(slice.gapDetected, "cursor behind 4096 ring must detect gap")
+	t.Equal(slice.droppedCount, 40)
+	t.Equal(slice.events.Len(), FAULT_RING_CAPACITY)
+	t.Equal(slice.nextCursor, FAULT_RING_CAPACITY + 50)
+
+	// Cassette opaque refusal WITHOUT advancing cursor.
+	let rec = CassetteRecorder.New(Redactor.Default())
+	_ = t.AssertOk(rec.Record(
+		100,
+		"POST",
+		"/pay?token=sec",
+		[:],
+		"application/json",
+		#"{"amount":10,"secret":"s"}"#.Bytes(),
+		200,
+		[:],
+		"application/json",
+		#"{"ok":true}"#.Bytes(),
+	))
+	let decoded = t.AssertOk(DecodeCassetteJson(rec.EncodeJson()))
+	t.Equal(decoded.Len(), 1)
+	t.Assert(!decoded[0].requestBody.Contains(#""s""#), "cassette request secret redacted")
+	let matcher = CassetteMatcher.New(decoded, Redactor.Default())
+	let opaqueErr = t.AssertErr(matcher.MatchNext("POST", "/pay?token=sec", "application/octet-stream", [0u8, 1u8].AsSlice()))
+	t.Equal(opaqueErr.kind, .OpaqueRefused)
+	t.Equal(matcher.Cursor(), 0)
+	let matched = t.AssertOk(matcher.MatchNext("POST", "/pay?token=other", "application/json", #"{"amount":10,"secret":"diff"}"#.Bytes()))
+	t.Equal(matched.responseStatus, 200)
+	t.Equal(matcher.Cursor(), 1)
+
+	// QMP codec + IcountLedger Matched & Diverged.
+	let qOk = t.AssertOk(ParseQmpResponse(#"{"return":{"running":false,"status":"paused"}}"#))
+	t.Assert(qOk.ok, "QMP return parsed")
+	let qErr = t.AssertOk(ParseQmpResponse(#"{"error":{"class":"GenericError","desc":"bad cmd"}}"#))
+	t.Assert(!qErr.ok && qErr.errorClass == "GenericError", "QMP error parsed")
+
+	var golden = IcountLedger.New("run-1", 42u64)
+	_ = t.AssertOk(golden.RecordStep(100, "0x1000", "RAX=01 RBX=02", "boot"))
+	_ = t.AssertOk(golden.RecordStep(250, "0x1040", "RAX=03 RBX=04", "commit"))
+	let rt = t.AssertOk(IcountLedger.DecodeNdjson("run-1", 42u64, golden.EncodeNdjson()))
+	match golden.CompareWith(rt) {
+		.Matched(n) => t.Equal(n, 2)
+		.Diverged(_, _, _) => t.Fail("identical ledger must match")
+	}
+	var diverged = IcountLedger.New("run-2", 42u64)
+	_ = t.AssertOk(diverged.RecordStep(100, "0x1000", "RAX=01 RBX=02", "boot"))
+	_ = t.AssertOk(diverged.RecordStep(250, "0x1040", "RAX=FF RBX=04", "commit"))
+	match golden.CompareWith(diverged) {
+		.Diverged(step, ic, plan) => {
+			t.Equal(step, 2)
+			t.Equal(ic, 250)
+			t.Equal(plan.rewindToStep, 1)
+			t.Equal(plan.rewindToIcount, 100)
+		}
+		.Matched(_) => t.Fail("divergent register digest must return Diverged")
+	}
+}
+
+@When(BuildTarget.HAS_THREADS)
+fun SendRawTcpHttp(port: U16, rawReq: String) -> String ! OakError {
+	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)
+	var conn = match net.TcpStream.ConnectWith(addr, net.ConnectConfig{
+		timeout: time.Duration.FromMillis(3000)
+		noDelay: true
+		keepAlive: false
+	}) {
+		.Ok(s) => s
+		.Err(e) => return .Err(OakError.New(.NetworkError, e.ToString()))
+	}
+	defer conn.Close()
+	conn.SetReadTimeout(time.Duration.FromMillis(3000))
+	conn.SetWriteTimeout(time.Duration.FromMillis(3000))
+	try WriteAllTcp(var conn, rawReq.Bytes())
+	let out: List[U8] = []
+	for true {
+		let n = match conn.Read(out, 4096) {
+			.Ok(k) => k
+			.Err(_) => break
+		}
+		if n == 0 {
+			break
+		}
+	}
+	.Ok(String.FromBytes(out.AsSlice()))
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestLiveLoopbackFaultProxyDropAfterCommitTcpAndReplay(t: ^testing.Test) {
+	// SSRF guard blocks non-loopback upstream.
+	t.Equal(
+		t.AssertErr(FaultProxy.Start(
+			ProxyConfig{
+				listenHost: "127.0.0.1"
+				upstreamHost: "169.254.169.254"
+				upstreamPort: 80u16
+			},
+			FaultEngine.New(1u64, [], VirtualClock.Zero()),
+		)).kind,
+		.SsrfBlocked,
+	)
+
+	// Real loopback upstream HTTP/1.1 server echoing virtual time header & counting commits.
+	var upListener = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+	let upPort = upListener.Port()
+	let commits = box atomic.I64.New(0)
+	let upStop = box atomic.Bool.New(false)
+	let upWg = sync.WaitGroup.New()
+	upWg.Add(1)
+	_ = spawn {
+		defer upWg.Done()
+		for !upStop.Load() {
+			let c = match upListener.Accept() {
+				.Ok(s) => s
+				.Err(_) => {
+					if upStop.Load() {
+						return
+					}
+					continue
+				}
+			}
+			var sc = c
+			defer sc.Close()
+			match ReadHttpRequest(var sc, 65536) {
+				.Ok(req) => {
+					let count = commits.FetchAdd(1) + 1
+					let vt = FindHeaderValue(req.headers, "x-oakbox-virtual-time-ms")
+					let body = #"{"ok":true,"commit":"# + count.ToString() + #","vt":""# + vt + "\"}"
+					let wire = BuildHttpResponseBytes(200, "application/json", body.Bytes())
+					_ = WriteAllTcp(var sc, wire.AsSlice())
+				}
+				.Err(_) => {}
+			}
+		}
+	}
+	defer {
+		upStop.Store(true)
+		upListener.Close()
+		upWg.Wait()
+	}
+
+	let clock = t.AssertOk(VirtualClock.New(42_000))
+	let recorder = CassetteRecorder.New(Redactor.Default())
+	let rules: List[FaultRule] = [
+		FaultRule{
+			id: "r-pass"
+			method: "GET"
+			pathPrefix: "/pass"
+			action: .Pass
+		},
+		FaultRule{
+			id: "r-drop"
+			method: "POST"
+			pathPrefix: "/commit"
+			action: .DropAfterCommit
+		},
+		FaultRule{
+			id: "r-inj"
+			method: "GET"
+			pathPrefix: "/inject"
+			action: .InjectStatus(503, #"{"err":1}"#)
+		},
+		FaultRule{
+			id: "r-corrupt"
+			method: "GET"
+			pathPrefix: "/corrupt"
+			action: .CorruptJson
+		},
+	]
+	let eng = FaultEngine.New(7u64, rules, clock)
+	var proxy = t.AssertOk(StartProxy(
+		ProxyConfig{
+			listenHost: "127.0.0.1"
+			upstreamHost: "127.0.0.1"
+			upstreamPort: upPort
+		},
+		eng,
+		.Some(recorder),
+	))
+	defer proxy.Stop()
+
+	// 1. Pass injects X-Oakbox-Virtual-Time-Ms & records into cassette.
+	let rPass = t.AssertOk(SendRawTcpHttp(proxy.Port(), "GET /pass HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer topsecret\r\n\r\n"))
+	t.Assert(rPass.Contains("200 OK"), "Pass 200 OK")
+	t.Assert(rPass.Contains(#""vt":"42000""#), "virtual time header forwarded to upstream")
+	t.Equal(commits.Load(), 1)
+
+	// 2. Reject CONNECT (405) & Expect: 100-continue (417) without hitting upstream.
+	let rConn = t.AssertOk(SendRawTcpHttp(proxy.Port(), "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"))
+	t.Assert(rConn.Contains("405 Method Not Allowed"), "CONNECT rejected with 405")
+	let rExp = t.AssertOk(SendRawTcpHttp(
+		proxy.Port(),
+		"POST /pass HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n{}",
+	))
+	t.Assert(rExp.Contains("417 Expectation Failed"), "Expect: 100-continue rejected with 417")
+	t.Equal(commits.Load(), 1)
+
+	// 3. Signature DropAfterCommit: upstream commits (count -> 2), client gets 0 bytes!
+	let rDrop = t.AssertOk(SendRawTcpHttp(proxy.Port(), "POST /commit HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}"))
+	t.Equal(rDrop.Len(), 0)
+	t.Equal(commits.Load(), 2)
+
+	// 4. InjectStatus (upstream untouched) & CorruptJson (commits -> 3).
+	let rInj = t.AssertOk(SendRawTcpHttp(proxy.Port(), "GET /inject HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+	t.Assert(rInj.Contains("503 Service Unavailable"), "InjectStatus 503")
+	t.Equal(commits.Load(), 2)
+	let rBad = t.AssertOk(SendRawTcpHttp(proxy.Port(), "GET /corrupt HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+	let sep = t.AssertSome(rBad.IndexOf("\r\n\r\n"))
+	match json.Parse(String.FromBytes(rBad.Bytes()[sep + 4..rBad.Len()])) {
+		.Ok(_) => t.Fail("CorruptJson body must be invalid JSON")
+		.Err(_) => {}
+	}
+	t.Equal(commits.Load(), 3)
+
+	// 5. Offline cassette replay server (`StartReplay`) replays recorded `/pass` offline + refuses opaque!
+	let matcher = CassetteMatcher.New(recorder.Exchanges(), Redactor.Default())
+	var replaySrv = t.AssertOk(StartReplay(ReplayConfig{ listenHost: "127.0.0.1" }, matcher))
+	defer replaySrv.Stop()
+	let rOpaque = t.AssertOk(SendRawTcpHttp(
+		replaySrv.Port(),
+		"POST /pass HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: 2\r\n\r\nab",
+	))
+	t.Assert(rOpaque.Contains("415 Unsupported Media Type"), "opaque request refused with 415")
+	t.Equal(matcher.Cursor(), 0)
+	let rReplay = t.AssertOk(SendRawTcpHttp(replaySrv.Port(), "GET /pass HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+	t.Assert(rReplay.Contains("200 OK") && rReplay.Contains(#""commit":1"#), "offline replay matches recorded exchange")
+	t.Equal(matcher.Cursor(), 1)
+
+	// 6. Opaque TCP relay (`StartTcp`) forwards raw HTTP cleanly over loopback.
+	var relay = t.AssertOk(StartTcp(
+		TcpRelayConfig{
+			listenHost: "127.0.0.1"
+			upstreamHost: "127.0.0.1"
+			upstreamPort: upPort
+		},
+		FaultEngine.New(1u64, [], clock),
+	))
+	defer relay.Stop()
+	let rTcp = t.AssertOk(SendRawTcpHttp(relay.Port(), "GET /raw HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+	t.Assert(rTcp.Contains("200 OK"), "StartTcp relays loopback TCP traffic")
+}

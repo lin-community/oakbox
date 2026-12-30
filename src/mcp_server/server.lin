@@ -1,0 +1,277 @@
+//! `oakbox.mcp_server`: 19-tool Pure-Lin MCP server (`simbox mcp` parity) over
+//! `lin-community/mcp@0.1.6` with newline-delimited JSON-RPC 2.0 (1 MiB max line),
+//! `content` + `structuredContent` + `isError`, and automatic `Redactor` output scrubbing.
+
+import mcp
+import oakbox.drivers
+import oakbox.kernel
+import oakbox.world
+import std.json
+import std.strings
+import std.sync
+
+/// Maximum JSON-RPC stdio line length enforced by `oakbox mcp` (`1 MiB`).
+pub const MCP_MAX_LINE_BYTES: I64 = 1_048_576
+
+/// Canonical ordered list of all 19 MCP tool names exposed by `oakbox mcp`.
+pub const MCP_TOOL_NAMES: List[String] = [
+	"oakbox_discover", "world_snap", "world_fork", "fault_arm", "clock_advance", "fault_events",
+	"fault_replay", "fault_stop", "oakbox_diff", "oakbox_verify", "oakbox_equiv", "oakbox_shrink",
+	"oakbox_bisect", "driver_route", "driver_devices", "driver_capture", "driver_restore",
+	"driver_teardown", "driver_reconcile",
+]
+
+/// Configuration for `NewOakboxMcpServer` and `ServeOakboxMcpStdio`.
+pub struct OakboxMcpConfig {
+	pub homeDir: String = ".oakbox"
+	pub exposeInternalErrors: Bool = false
+	pub maxMessageBytes: I64 = MCP_MAX_LINE_BYTES
+}
+
+struct SessionState {
+	homeDir: String
+	clock: world.VirtualClock
+	activeProxy: ?world.FaultProxy = .None
+	activeEngine: ?world.FaultEngine = .None
+	activeRecorder: ?world.CassetteRecorder = .None
+	activeReplay: ?world.ReplayServer = .None
+	activeUpstream: String = ""
+	activeProxyPort: U16 = 0u16
+	activeReplayPort: U16 = 0u16
+	driverLeases: Map[String, drivers.DriverLeaseHandle] = [:]
+	driverSnapshots: Map[String, drivers.DriverSnapshotRef] = [:]
+}
+
+/// Shared thread-safe runtime session held by an `oakbox` MCP server instance.
+pub struct OakboxMcpSession {
+	redactor: world.Redactor
+	state: sync.RwLock[SessionState]
+}
+
+def OakboxMcpSession {
+	/// Creates a fresh MCP session rooted at `homeDir`.
+	pub fun New(homeDir: String) -> OakboxMcpSession {
+		let clean = if homeDir.Trim().Len() > 0 {
+			homeDir.Trim()
+		} else {
+			".oakbox"
+		}
+		OakboxMcpSession{
+			redactor: world.Redactor.Default()
+			state: sync.RwLock[SessionState].New(SessionState{ homeDir: clean; clock: world.VirtualClock.Zero() })
+		}
+	}
+
+	/// Returns the default `OAKBOX_HOME` directory for this session.
+	pub fun HomeDir(self) -> String {
+		self.state.WithRead { st => st.homeDir }
+	}
+
+	/// Returns the active deterministic `VirtualClock`.
+	pub fun Clock(self) -> world.VirtualClock {
+		self.state.WithRead { st => st.clock }
+	}
+
+	/// Stops any live fault proxy and replay server cleanly.
+	pub fun Close(self) {
+		var oldProxy: ?world.FaultProxy = .None
+		var oldReplay: ?world.ReplayServer = .None
+		{
+			var g = self.state.Write()
+			defer g.Unlock()
+			let st = g.Get()
+			oldProxy = st.activeProxy
+			oldReplay = st.activeReplay
+			st.activeProxy = .None
+			st.activeEngine = .None
+			st.activeRecorder = .None
+			st.activeReplay = .None
+			st.activeProxyPort = 0u16
+			st.activeReplayPort = 0u16
+			st.activeUpstream = ""
+		}
+		if let .Some(p) = oldProxy {
+			var pp = p
+			pp.Stop()
+		}
+		if let .Some(r) = oldReplay {
+			var rr = r
+			rr.Stop()
+		}
+	}
+}
+
+/// Handle pairing an initialized 19-tool `mcp.McpServer` with its `OakboxMcpSession`.
+pub struct OakboxMcpHandle {
+	pub server: mcp.McpServer
+	pub session: OakboxMcpSession
+}
+
+def OakboxMcpHandle {
+	/// Stops any background fault proxy or cassette replay servers owned by this MCP session.
+	pub fun Close(self) {
+		self.session.Close()
+	}
+}
+
+/// Constructs a 19-tool `oakbox` MCP server and returns both server and session handle.
+pub fun NewOakboxMcpHandle(cfg: OakboxMcpConfig) -> OakboxMcpHandle ! world.OakError {
+	let maxBytes = if cfg.maxMessageBytes <= 0 || cfg.maxMessageBytes > MCP_MAX_LINE_BYTES {
+		MCP_MAX_LINE_BYTES
+	} else {
+		cfg.maxMessageBytes
+	}
+	let limits = mcp.McpLimits{
+		maxMessageBytes: maxBytes
+		maxTools: 64
+		maxResources: 64
+		maxPrompts: 64
+		maxPendingRequests: 64
+	}
+	let opts = mcp.ServerOptions{
+		name: "oakbox"
+		version: world.VERSION
+		instructions: "Oakbox deterministic verification sandbox (19 tools: world, fault, verify, driver)."
+		limits: limits
+		exposeInternalErrors: cfg.exposeInternalErrors
+	}
+	let server = match mcp.McpServer.NewWith(opts) {
+		.Ok(s) => s
+		.Err(e) => return .Err(world.OakError.New(.InvalidInput, "mcp server init failed: " + e.ToString()))
+	}
+	let session = OakboxMcpSession.New(cfg.homeDir)
+	try RegisterWorldTools(server, session)
+	try RegisterVerifyTools(server, session)
+	try RegisterDriverTools(server, session)
+	.Ok(OakboxMcpHandle{ server: server; session: session })
+}
+
+/// Constructs a 19-tool `oakbox` `mcp.McpServer` ready for `HandleMessage` or stdio transport.
+pub fun NewOakboxMcpServer(cfg: OakboxMcpConfig) -> mcp.McpServer ! world.OakError {
+	let h = try NewOakboxMcpHandle(cfg)
+	.Ok(h.server)
+}
+
+/// Runs the blocking line-delimited JSON-RPC 2.0 MCP loop on stdin/stdout (1 MiB max line).
+/// Only JSON-RPC responses are written to stdout; background proxies are stopped on EOF.
+pub fun ServeOakboxMcpStdio(cfg: OakboxMcpConfig) -> Unit ! world.OakError {
+	let handle = try NewOakboxMcpHandle(cfg)
+	defer handle.Close()
+	PlatServeStdio(handle.server)
+}
+
+// --- Shared Redacted ToolResult & JSON Argument Helpers ---
+
+fun RegisterToolChecked(
+	server: mcp.McpServer,
+	name: String,
+	desc: String,
+	schema: String,
+	handler: mcp.ToolHandler,
+) -> Unit ! world.OakError {
+	match server.RegisterTool(mcp.NewTool(name, desc, schema), handler) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(world.OakError.New(.Internal, "register MCP tool '" + name + "' failed: " + e.ToString()))
+	}
+}
+
+fun RedactedOkResult(redactor: world.Redactor, payload: json.Value) -> mcp.ToolResult {
+	let safeVal = redactor.RedactJsonValue(payload)
+	let compact = kernel.CanonicalJsonString(safeVal)
+	mcp.ToolResult{
+		content: [mcp.ContentBlock.Text(compact)]
+		isError: false
+		structuredContent: .Some(safeVal)
+	}
+}
+
+fun RedactedErrResult(redactor: world.Redactor, code: String, message: String) -> mcp.ToolResult {
+	let safeMsg = redactor.RedactText(message)
+	let m: Map[String, json.Value] = [:]
+	m.Set("ok", json.Value.Bool(false))
+	m.Set("error_code", json.Value.Str(code))
+	m.Set("error", json.Value.Str(safeMsg))
+	let val = redactor.RedactJsonValue(json.Value.Obj(m))
+	let compact = kernel.CanonicalJsonString(val)
+	mcp.ToolResult{
+		content: [mcp.ContentBlock.Text(compact)]
+		isError: true
+		structuredContent: .Some(val)
+	}
+}
+
+fun OakErrToolResult(redactor: world.Redactor, err: world.OakError) -> mcp.ToolResult {
+	RedactedErrResult(redactor, err.kind.Name(), err.message)
+}
+
+fun ArgsObj(args: json.Value) -> Map[String, json.Value] {
+	match args {
+		.Obj(m) => m
+		_ => [:]
+	}
+}
+
+fun GetStrArg(m: Map[String, json.Value], key: String, fallback: String) -> String {
+	match m.Get(key) {
+		.Some(.Str(s)) => s
+		_ => fallback
+	}
+}
+
+fun GetOptStrArg(m: Map[String, json.Value], key: String) -> ?String {
+	match m.Get(key) {
+		.Some(.Str(s)) => {
+			if s.Trim().Len() > 0 { .Some(s) } else { .None }
+		}
+		_ => .None
+	}
+}
+
+fun GetIntArg(m: Map[String, json.Value], key: String, fallback: I64) -> I64 {
+	match m.Get(key) {
+		.Some(.Int(n)) => n
+		_ => fallback
+	}
+}
+
+fun GetOptIntArg(m: Map[String, json.Value], key: String) -> ?I64 {
+	match m.Get(key) {
+		.Some(.Int(n)) => .Some(n)
+		_ => .None
+	}
+}
+
+fun GetBoolArg(m: Map[String, json.Value], key: String, fallback: Bool) -> Bool {
+	match m.Get(key) {
+		.Some(.Bool(b)) => b
+		_ => fallback
+	}
+}
+
+fun GetFloatArg(m: Map[String, json.Value], key: String, fallback: F64) -> F64 {
+	match m.Get(key) {
+		.Some(.Float(f)) => f
+		.Some(.Int(n)) => n as F64
+		_ => fallback
+	}
+}
+
+fun GetStrListArg(m: Map[String, json.Value], key: String) -> List[String] {
+	let out: List[String] = []
+	match m.Get(key) {
+		.Some(.Arr(items)) => {
+			for it in items {
+				if let .Str(s) = it {
+					out.Push(s)
+				}
+			}
+		}
+		_ => {}
+	}
+	out
+}
+
+fun EffectiveHomeDir(session: OakboxMcpSession, m: Map[String, json.Value]) -> String {
+	let h = GetStrArg(m, "home_dir", "").Trim()
+	if h.Len() > 0 { h } else { session.HomeDir() }
+}

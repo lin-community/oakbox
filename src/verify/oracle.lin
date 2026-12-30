@@ -1,0 +1,414 @@
+//! Verification oracle evaluating all 7 Simbox invariants plus `file_exists`, `file_absent`,
+//! and `png_max_diff_ratio` against a candidate world (`oakbox.verify`).
+
+import oakbox.kernel
+import oakbox.world
+import std.fs
+import std.json
+import std.strings
+
+/// Evaluation outcome of a single invariant.
+pub struct InvariantResult {
+	pub id: String
+	pub kind: InvariantKind
+	pub passed: Bool
+	pub message: String
+	pub failureId: String
+}
+
+/// Aggregate verification report returned by `EvaluateSpec`.
+pub struct OracleReport {
+	pub specSha256: String
+	pub passed: Bool
+	pub totalCount: I64
+	pub passedCount: I64
+	pub failedCount: I64
+	pub results: List[InvariantResult]
+	pub failureId: String
+}
+
+/// Evaluates all invariants in `pinned` against `actualWorldDir` (and optional `baselineWorldDir`).
+pub fun EvaluateSpec(
+	pinned: PinnedSpec,
+	actualWorldDir: String,
+	baselineWorldDir: ?String,
+) -> OracleReport ! world.OakError {
+	let cleanActual = TrimEndSlash(actualWorldDir)
+	if !fs.IsDir(cleanActual) {
+		return .Err(world.OakError.New(.NotFound, "oracle: actualWorldDir not found: " + cleanActual))
+	}
+	let results: List[InvariantResult] = List[InvariantResult].WithCapacity(pinned.spec.invariants.Len())
+	var passedCount: I64 = 0
+	var failedCount: I64 = 0
+	var firstFailId = ""
+
+	for inv in pinned.spec.invariants {
+		let res = EvalSingleInvariant(inv, cleanActual, baselineWorldDir)
+		if res.passed {
+			passedCount += 1
+		} else {
+			failedCount += 1
+			if firstFailId.Len() == 0 {
+				firstFailId = res.failureId
+			}
+		}
+		results.Push(res)
+	}
+
+	let aggFailId = if failedCount == 0 {
+		""
+	} else {
+		ComputeOracleFailureId(pinned.sha256, results)
+	}
+	.Ok(OracleReport{
+		specSha256: pinned.sha256
+		passed: failedCount == 0
+		totalCount: results.Len()
+		passedCount: passedCount
+		failedCount: failedCount
+		results: results
+		failureId: aggFailId
+	})
+}
+
+fun EvalSingleInvariant(inv: InvariantSpec, actualDir: String, baselineDir: ?String) -> InvariantResult {
+	match inv.kind {
+		.SqliteRowCount => EvalSqliteRowCount(inv, actualDir)
+		.SqliteQueryAssert => EvalSqliteQueryAssert(inv, actualDir)
+		.SqliteRowsPreserved => EvalSqliteRowsPreserved(inv, actualDir, baselineDir)
+		.JsonFieldEquals => EvalJsonFieldEquals(inv, actualDir)
+		.PrefsPreserved => EvalPrefsPreserved(inv, actualDir, baselineDir)
+		.HttpAtMostOnce => EvalHttpAtMostOnce(inv, actualDir)
+		.WorldConverged => EvalWorldConverged(inv, actualDir, baselineDir)
+		.FileExists => EvalFileExists(inv, actualDir)
+		.FileAbsent => EvalFileAbsent(inv, actualDir)
+		.PngMaxDiffRatio => EvalPngMaxDiffRatio(inv, actualDir, baselineDir)
+	}
+}
+
+fun EvalSqliteRowCount(inv: InvariantSpec, actualDir: String) -> InvariantResult {
+	let dbPath = match SafeWorldFile(actualDir, inv.db) {
+		.Ok(p) => p
+		.Err(e) => return FailInv(inv, e.ToString())
+	}
+	let db = match ReadSqliteFile(dbPath) {
+		.Ok(d) => d
+		.Err(e) => return FailInv(inv, e.ToString())
+	}
+	let cnt = if inv.whereClause.Trim().Len() > 0 {
+		let q = "SELECT COUNT(*) FROM " + inv.table + " WHERE " + inv.whereClause
+		match SqliteQueryScalar(db, q) {
+			.Ok(v) => match v {
+				.Int(n) => n
+				_ => return FailInv(inv, "COUNT(*) did not return integer")
+			}
+			.Err(e) => return FailInv(inv, e.ToString())
+		}
+	} else {
+		match db.GetTable(inv.table) {
+			.Some(t) => t.rows.Len()
+			.None => return FailInv(inv, "table not found: " + inv.table)
+		}
+	}
+	if inv.hasEqualsInt && cnt != inv.equalsInt {
+		return FailInv(
+			inv,
+			"row count mismatch for " + inv.table + ": expected " + inv.equalsInt.ToString() + ", got " + cnt.ToString(),
+		)
+	}
+	if inv.hasMin && cnt < inv.minVal {
+		return FailInv(inv, "row count for " + inv.table + " (" + cnt.ToString() + ") < min (" + inv.minVal.ToString() + ")")
+	}
+	if inv.hasMax && cnt > inv.maxVal {
+		return FailInv(inv, "row count for " + inv.table + " (" + cnt.ToString() + ") > max (" + inv.maxVal.ToString() + ")")
+	}
+	PassInv(inv, "sqlite_row_count ok (" + cnt.ToString() + ")")
+}
+
+fun EvalSqliteQueryAssert(inv: InvariantSpec, actualDir: String) -> InvariantResult {
+	let dbPath = match SafeWorldFile(actualDir, inv.db) {
+		.Ok(p) => p
+		.Err(e) => return FailInv(inv, e.ToString())
+	}
+	let db = match ReadSqliteFile(dbPath) {
+		.Ok(d) => d
+		.Err(e) => return FailInv(inv, e.ToString())
+	}
+	let val = match SqliteQueryScalar(db, inv.query) {
+		.Ok(v) => v
+		.Err(e) => return FailInv(inv, e.ToString())
+	}
+	if let .Some(expJ) = inv.expectedJson {
+		let actJ = val.ToJson()
+		let expStr = kernel.CanonicalJsonString(expJ)
+		let actStr = kernel.CanonicalJsonString(actJ)
+		if expStr != actStr {
+			return FailInv(inv, "query assertion mismatch: expected " + expStr + ", got " + actStr)
+		}
+	}
+	if inv.hasMin || inv.hasMax {
+		let num = match val {
+			.Int(n) => n
+			_ => return FailInv(inv, "query assertion min/max requires integer scalar, got " + val.Display())
+		}
+		if inv.hasMin && num < inv.minVal {
+			return FailInv(inv, "query value " + num.ToString() + " < min " + inv.minVal.ToString())
+		}
+		if inv.hasMax && num > inv.maxVal {
+			return FailInv(inv, "query value " + num.ToString() + " > max " + inv.maxVal.ToString())
+		}
+	}
+	PassInv(inv, "sqlite_query_assert ok (" + val.Display() + ")")
+}
+
+fun EvalSqliteRowsPreserved(inv: InvariantSpec, actualDir: String, baselineDir: ?String) -> InvariantResult {
+	let baseDir = match baselineDir {
+		.Some(d) => d
+		.None => return FailInv(inv, "sqlite_rows_preserved requires a baseline world directory")
+	}
+	let baseDbPath = match SafeWorldFile(baseDir, inv.db) {
+		.Ok(p) => p
+		.Err(e) => return FailInv(inv, e.ToString())
+	}
+	let actDbPath = match SafeWorldFile(actualDir, inv.db) {
+		.Ok(p) => p
+		.Err(e) => return FailInv(inv, e.ToString())
+	}
+	let baseDb = match ReadSqliteFile(baseDbPath) {
+		.Ok(d) => d
+		.Err(e) => return FailInv(inv, e.ToString())
+	}
+	let actDb = match ReadSqliteFile(actDbPath) {
+		.Ok(d) => d
+		.Err(e) => return FailInv(inv, e.ToString())
+	}
+	let baseTbl = match baseDb.GetTable(inv.table) {
+		.Some(t) => t
+		.None => return FailInv(inv, "baseline table not found: " + inv.table)
+	}
+	let actTbl = match actDb.GetTable(inv.table) {
+		.Some(t) => t
+		.None => return FailInv(inv, "actual table missing: " + inv.table)
+	}
+	let actByKey: Map[String, SqliteRow] = [:]
+	for r in actTbl.rows {
+		actByKey.Set(BuildRowKey(actTbl, r), r)
+	}
+	for br in baseTbl.rows {
+		let rk = BuildRowKey(baseTbl, br)
+		match actByKey.Get(rk) {
+			.None => return FailInv(inv, "baseline row lost in " + inv.table + ": " + rk)
+			.Some(ar) => {
+				var ci: I64 = 0
+				for ci < baseTbl.columns.Len() {
+					let bv = if ci < br.values.Len() {
+						br.values[ci]
+					} else {
+						SqliteValue.Null
+					}
+					let av = if ci < ar.values.Len() {
+						ar.values[ci]
+					} else {
+						SqliteValue.Null
+					}
+					if !SqliteValuesEqual(bv, av) {
+						return FailInv(inv, "baseline row modified in " + inv.table + " (" + rk + ")." +
+							baseTbl.columns[ci].name + ": expected " + bv.Display() + ", got " +
+							av.Display())
+					}
+					ci += 1
+				}
+			}
+		}
+	}
+	PassInv(inv, "sqlite_rows_preserved ok (" + baseTbl.rows.Len().ToString() + " baseline rows intact)")
+}
+
+fun EvalJsonFieldEquals(inv: InvariantSpec, actualDir: String) -> InvariantResult {
+	let fp = match SafeWorldFile(actualDir, inv.path) {
+		.Ok(p) => p
+		.Err(e) => return FailInv(inv, e.ToString())
+	}
+	let root = match LoadStructuredDocAsJson(fp) {
+		.Ok(v) => v
+		.Err(e) => return FailInv(inv, e.ToString())
+	}
+	let exp = match inv.expectedJson {
+		.Some(v) => v
+		.None => return FailInv(inv, "json_field_equals missing 'expected' value")
+	}
+	let got = match ResolveJsonPointer(root, inv.pointer) {
+		.Some(v) => v
+		.None => return FailInv(inv, "pointer not found: " + inv.pointer)
+	}
+	let expStr = kernel.CanonicalJsonString(exp)
+	let gotStr = kernel.CanonicalJsonString(got)
+	if expStr != gotStr {
+		return FailInv(inv, "field mismatch at " + inv.pointer + ": expected " + expStr + ", got " + gotStr)
+	}
+	PassInv(inv, "json_field_equals ok (" + inv.pointer + ")")
+}
+
+fun EvalPrefsPreserved(inv: InvariantSpec, actualDir: String, baselineDir: ?String) -> InvariantResult {
+	let baseDir = match baselineDir {
+		.Some(d) => d
+		.None => return FailInv(inv, "prefs_preserved requires a baseline world directory")
+	}
+	let basePath = match SafeWorldFile(baseDir, inv.path) {
+		.Ok(p) => p
+		.Err(e) => return FailInv(inv, e.ToString())
+	}
+	let actPath = match SafeWorldFile(actualDir, inv.path) {
+		.Ok(p) => p
+		.Err(e) => return FailInv(inv, e.ToString())
+	}
+	let baseDoc = match LoadStructuredDocAsJson(basePath) {
+		.Ok(v) => v
+		.Err(e) => return FailInv(inv, "baseline prefs parse failed: " + e.ToString())
+	}
+	let actDoc = match LoadStructuredDocAsJson(actPath) {
+		.Ok(v) => v
+		.Err(e) => return FailInv(inv, "actual prefs parse failed: " + e.ToString())
+	}
+	if inv.keys.Len() == 0 {
+		let baseObj = match baseDoc.AsObj() {
+			.Some(m) => m
+			.None => {
+				if kernel.CanonicalJsonString(baseDoc) != kernel.CanonicalJsonString(actDoc) {
+					return FailInv(inv, "prefs document changed")
+				}
+				return PassInv(inv, "prefs_preserved ok")
+			}
+		}
+		var allKeys: List[String] = []
+		for k, _ in baseObj {
+			allKeys.Push(k)
+		}
+		world.SortStrings(var allKeys)
+		for k in allKeys {
+			let ptr = "/" + EscapeJsonPointerToken(k)
+			let bv = baseObj.Get(k) ?? json.Value.Null
+			let av = match ResolveJsonPointer(actDoc, ptr) {
+				.Some(v) => v
+				.None => return FailInv(inv, "pref key removed: " + k)
+			}
+			if kernel.CanonicalJsonString(bv) != kernel.CanonicalJsonString(av) {
+				return FailInv(inv, "pref key modified: " + k)
+			}
+		}
+		return PassInv(inv, "prefs_preserved ok (" + allKeys.Len().ToString() + " keys)")
+	}
+	for k in inv.keys {
+		let ptr = if k.StartsWith("/") {
+			k
+		} else {
+			"/" + EscapeJsonPointerToken(k)
+		}
+		let bv = match ResolveJsonPointer(baseDoc, ptr) {
+			.Some(v) => v
+			.None => return FailInv(inv, "baseline pref key missing: " + k)
+		}
+		let av = match ResolveJsonPointer(actDoc, ptr) {
+			.Some(v) => v
+			.None => return FailInv(inv, "actual pref key missing: " + k)
+		}
+		if kernel.CanonicalJsonString(bv) != kernel.CanonicalJsonString(av) {
+			return FailInv(inv, "pref key changed at " + ptr + ": expected " + kernel.CanonicalJsonString(bv) +
+				", got " + kernel.CanonicalJsonString(av))
+		}
+	}
+	PassInv(inv, "prefs_preserved ok (" + inv.keys.Len().ToString() + " keys)")
+}
+
+fun EvalWorldConverged(inv: InvariantSpec, actualDir: String, baselineDir: ?String) -> InvariantResult {
+	let baseDir = match baselineDir {
+		.Some(d) => d
+		.None => return FailInv(inv, "world_converged requires a baseline world directory")
+	}
+	let opts = DiffOptions{ ignorePaths: inv.ignorePaths }
+	let diff = match DiffWorldDirs(baseDir, actualDir, opts) {
+		.Ok(d) => d
+		.Err(e) => return FailInv(inv, e.ToString())
+	}
+	if !diff.identical {
+		let msg = match diff.firstDifference {
+			.Some(fd) => "world diverged at " + fd.path + " (" + fd.pointer + "): " + fd.summary
+			.None => "world diverged"
+		}
+		return InvariantResult{
+			id: inv.id
+			kind: inv.kind
+			passed: false
+			message: msg
+			failureId: diff.failureId
+		}
+	}
+	PassInv(inv, "world_converged ok")
+}
+
+fun EvalFileExists(inv: InvariantSpec, actualDir: String) -> InvariantResult {
+	let fp = match SafeWorldFile(actualDir, inv.path) {
+		.Ok(p) => p
+		.Err(e) => return FailInv(inv, e.ToString())
+	}
+	if !fs.Exists(fp) {
+		return FailInv(inv, "required file absent: " + inv.path)
+	}
+	if inv.expectedSha256.Len() > 0 {
+		let bytes = match fs.ReadBytes(fp) {
+			.Ok(b) => b
+			.Err(e) => return FailInv(inv, "read file failed: " + e.ToString())
+		}
+		let got = kernel.Sha256Hex(bytes.AsSlice())
+		if got != inv.expectedSha256.ToAsciiLower() {
+			return FailInv(inv, "file sha256 mismatch for " + inv.path + ": expected " + inv.expectedSha256 + ", got " + got)
+		}
+	}
+	PassInv(inv, "file_exists ok (" + inv.path + ")")
+}
+
+fun EvalFileAbsent(inv: InvariantSpec, actualDir: String) -> InvariantResult {
+	let fp = match SafeWorldFile(actualDir, inv.path) {
+		.Ok(p) => p
+		.Err(e) => return FailInv(inv, e.ToString())
+	}
+	if fs.Exists(fp) {
+		return FailInv(inv, "forbidden file exists: " + inv.path)
+	}
+	PassInv(inv, "file_absent ok (" + inv.path + ")")
+}
+
+fun EvalPngMaxDiffRatio(inv: InvariantSpec, actualDir: String, baselineDir: ?String) -> InvariantResult {
+	let actPath = match SafeWorldFile(actualDir, inv.path) {
+		.Ok(p) => p
+		.Err(e) => return FailInv(inv, e.ToString())
+	}
+	let basePath = if inv.baselinePath.Len() > 0 {
+		inv.baselinePath
+	} else {
+		let bd = match baselineDir {
+			.Some(d) => d
+			.None => return FailInv(inv, "png_max_diff_ratio requires baseline_path or baselineWorldDir")
+		}
+		match SafeWorldFile(bd, inv.path) {
+			.Ok(p) => p
+			.Err(e) => return FailInv(inv, e.ToString())
+		}
+	}
+	let bytesA = match fs.ReadBytes(basePath) {
+		.Ok(b) => b
+		.Err(e) => return FailInv(inv, "read baseline png failed: " + e.ToString())
+	}
+	let bytesB = match fs.ReadBytes(actPath) {
+		.Ok(b) => b
+		.Err(e) => return FailInv(inv, "read actual png failed: " + e.ToString())
+	}
+	let pd = match DiffPngBytes(bytesA, bytesB, inv.maxDiffRatio) {
+		.Ok(r) => r
+		.Err(e) => return FailInv(inv, e.ToString())
+	}
+	if !pd.identical {
+		return FailInv(inv, pd.summary)
+	}
+	PassInv(inv, pd.summary)
+}

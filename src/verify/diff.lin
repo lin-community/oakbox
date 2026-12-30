@@ -1,0 +1,317 @@
+//! Unified Semantic Diff across filesystem, SQLite3 (`.sqlite`/`.db` + `-wal`), JSON
+//! (RFC 6901 JSON Pointer), TOML, YAML, Apple Plist (XML & `bplist00`), PNG (`lin-community/image`),
+//! and HTTP transcripts, with deterministic SHA-256 semantic witness `failure_id` (`oakbox.verify`).
+
+import oakbox.kernel
+import oakbox.world
+import std.fs
+import std.json
+import std.strings
+import toml
+import yaml
+
+/// Semantic category of a difference discovered between two worlds.
+pub enum DiffKind {
+	Filesystem
+	Sqlite
+	Json
+	Toml
+	Yaml
+	Plist
+	Png
+	HttpTranscript
+}
+
+def DiffKind {
+	/// Returns the canonical lowercase identifier for this diff kind.
+	pub fun Name(self) -> String {
+		match self {
+			.Filesystem => "filesystem"
+			.Sqlite => "sqlite"
+			.Json => "json"
+			.Toml => "toml"
+			.Yaml => "yaml"
+			.Plist => "plist"
+			.Png => "png"
+			.HttpTranscript => "http_transcript"
+		}
+	}
+}
+
+def DiffKind: Eq {
+	pub fun Eq(self, other: DiffKind) -> Bool {
+		self.Name() == other.Name()
+	}
+}
+
+/// First (or individual) semantic difference between expected (`world_a`) and actual (`world_b`).
+pub struct FirstDifference {
+	pub kind: DiffKind
+	pub path: String
+	pub pointer: String
+	pub summary: String
+	pub expected: String
+	pub actual: String
+}
+
+/// Options controlling semantic world diffing.
+pub struct DiffOptions {
+	pub pngMaxDiffRatio: F64 = 0.0
+	pub ignorePaths: List[String] = []
+	pub maxDifferences: I64 = 256
+}
+
+/// Full result returned by `DiffWorlds` / `DiffWorldDirs`.
+pub struct WorldDiffResult {
+	pub identical: Bool
+	pub firstDifference: ?FirstDifference
+	pub differences: List[FirstDifference]
+	pub failureId: String
+}
+
+/// Path-ordered semantic diff between two world directories (`worldA` = expected, `worldB` = actual).
+pub fun DiffWorlds(worldA: String, worldB: String) -> WorldDiffResult ! world.OakError {
+	DiffWorldDirs(worldA, worldB, DiffOptions{})
+}
+
+/// Path-ordered semantic diff between two world directories with configurable `DiffOptions`.
+pub fun DiffWorldDirs(dirA: String, dirB: String, opts: DiffOptions) -> WorldDiffResult ! world.OakError {
+	let filesA = try CollectWorldFiles(dirA)
+	let filesB = try CollectWorldFiles(dirB)
+
+	let ignoreMap: Map[String, Bool] = [:]
+	for ip in opts.ignorePaths {
+		ignoreMap.Set(ip, true)
+	}
+
+	let allSet: Map[String, Bool] = [:]
+	for rel, _ in filesA {
+		if ignoreMap.Get(rel) == .None {
+			allSet.Set(rel, true)
+		}
+	}
+	for rel, _ in filesB {
+		if ignoreMap.Get(rel) == .None {
+			allSet.Set(rel, true)
+		}
+	}
+	var allPaths: List[String] = []
+	for rel, _ in allSet {
+		allPaths.Push(rel)
+	}
+	world.SortStrings(var allPaths)
+
+	let diffs: List[FirstDifference] = []
+	let cap = if opts.maxDifferences > 0 {
+		opts.maxDifferences
+	} else {
+		256
+	}
+
+	for rel in allPaths {
+		if diffs.Len() >= cap {
+			break
+		}
+		if IsSqliteSidecarOfPresentDb(rel, filesA, filesB) {
+			continue
+		}
+		let inA = filesA.Get(rel) != .None
+		let inB = filesB.Get(rel) != .None
+		if inA && !inB {
+			diffs.Push(FirstDifference{
+				kind: .Filesystem
+				path: rel
+				pointer: ""
+				summary: "file missing in actual world"
+				expected: "<present>"
+				actual: "<absent>"
+			})
+			continue
+		}
+		if !inA && inB {
+			diffs.Push(FirstDifference{
+				kind: .Filesystem
+				path: rel
+				pointer: ""
+				summary: "unexpected extra file in actual world"
+				expected: "<absent>"
+				actual: "<present>"
+			})
+			continue
+		}
+		let pathA = JoinDirRel(dirA, rel)
+		let pathB = JoinDirRel(dirB, rel)
+		try DiffFilePair(rel, pathA, pathB, opts, diffs, cap)
+	}
+
+	if diffs.Len() == 0 {
+		return .Ok(WorldDiffResult{
+			identical: true
+			firstDifference: .None
+			differences: []
+			failureId: ""
+		})
+	}
+	let first = diffs[0]
+	let fid = ComputeDiffFailureId(first, diffs.Len())
+	.Ok(WorldDiffResult{
+		identical: false
+		firstDifference: .Some(first)
+		differences: diffs
+		failureId: fid
+	})
+}
+
+/// Computes a deterministic SHA-256 semantic witness `failure_id` for a `FirstDifference`.
+pub fun ComputeDiffFailureId(first: FirstDifference, diffCount: I64) -> String {
+	let obj: Map[String, json.Value] = [:]
+	obj.Set("schema", json.Value.Str("oakbox.diff.witness/v1"))
+	obj.Set("kind", json.Value.Str(first.kind.Name()))
+	obj.Set("path", json.Value.Str(first.path))
+	obj.Set("pointer", json.Value.Str(first.pointer))
+	obj.Set("expected", json.Value.Str(first.expected))
+	obj.Set("actual", json.Value.Str(first.actual))
+	obj.Set("diff_count", json.Value.Int(diffCount))
+	let canon = kernel.CanonicalJsonString(json.Value.Obj(obj))
+	kernel.Sha256Hex(canon.Bytes())
+}
+
+fun DiffFilePair(
+	rel: String,
+	pathA: String,
+	pathB: String,
+	opts: DiffOptions,
+	diffs: List[FirstDifference],
+	cap: I64,
+) -> Unit ! world.OakError {
+	let low = rel.ToAsciiLower()
+	if low.EndsWith(".sqlite") || low.EndsWith(".db") || low.EndsWith(".sqlite3") {
+		return DiffSqlitePair(rel, pathA, pathB, diffs, cap)
+	}
+
+	let bytesA = match fs.ReadBytes(pathA) {
+		.Ok(b) => b
+		.Err(e) => return .Err(world.OakError.New(.IoError, "read " + pathA + " failed: " + e.ToString()))
+	}
+	let bytesB = match fs.ReadBytes(pathB) {
+		.Ok(b) => b
+		.Err(e) => return .Err(world.OakError.New(.IoError, "read " + pathB + " failed: " + e.ToString()))
+	}
+	if BytesEqual(bytesA.AsSlice(), bytesB.AsSlice()) {
+		return .Ok(.())
+	}
+	if IsSqliteMagic(bytesA.AsSlice()) && IsSqliteMagic(bytesB.AsSlice()) {
+		return DiffSqlitePair(rel, pathA, pathB, diffs, cap)
+	}
+	if low.EndsWith(".png") {
+		let pd = try DiffPngBytes(bytesA, bytesB, opts.pngMaxDiffRatio)
+		if !pd.identical {
+			diffs.Push(FirstDifference{
+				kind: .Png
+				path: rel
+				pointer: if pd.dimensionMismatch {
+					"dimensions"
+				} else {
+					"pixel(" + pd.firstX.ToString() + "," + pd.firstY.ToString() + ")"
+				}
+				summary: pd.summary
+				expected: pd.expectedWidth.ToString() + "x" + pd.expectedHeight.ToString()
+				actual: pd.actualWidth.ToString() + "x" + pd.actualHeight.ToString() + " ratio=" +
+					json.Value.Float(pd.diffRatio).Stringify()
+			})
+		}
+		return .Ok(.())
+	}
+	if low.EndsWith(".plist") {
+		let vA = try ParsePlist(bytesA.AsSlice())
+		let vB = try ParsePlist(bytesB.AsSlice())
+		DiffJsonRec(vA, vB, "", .Plist, rel, diffs, cap)
+		return .Ok(.())
+	}
+	if low.EndsWith(".toml") {
+		let tA = match toml.Parse(String.FromBytes(bytesA.AsSlice())) {
+			.Ok(v) => TomlToJson(v)
+			.Err(e) => return .Err(world.OakError.New(.InvalidInput, "toml parse " + rel + " failed: " + e.ToString()))
+		}
+		let tB = match toml.Parse(String.FromBytes(bytesB.AsSlice())) {
+			.Ok(v) => TomlToJson(v)
+			.Err(e) => return .Err(world.OakError.New(.InvalidInput, "toml parse " + rel + " failed: " + e.ToString()))
+		}
+		DiffJsonRec(tA, tB, "", .Toml, rel, diffs, cap)
+		return .Ok(.())
+	}
+	if low.EndsWith(".yaml") || low.EndsWith(".yml") {
+		let yA = match yaml.Parse(String.FromBytes(bytesA.AsSlice())) {
+			.Ok(v) => yaml.ToJsonValue(v)
+			.Err(e) => return .Err(world.OakError.New(.InvalidInput, "yaml parse " + rel + " failed: " + e.ToString()))
+		}
+		let yB = match yaml.Parse(String.FromBytes(bytesB.AsSlice())) {
+			.Ok(v) => yaml.ToJsonValue(v)
+			.Err(e) => return .Err(world.OakError.New(.InvalidInput, "yaml parse " + rel + " failed: " + e.ToString()))
+		}
+		DiffJsonRec(yA, yB, "", .Yaml, rel, diffs, cap)
+		return .Ok(.())
+	}
+	if low.EndsWith(".oaktrace") {
+		let evA = try world.DecodeTrace(String.FromBytes(bytesA.AsSlice()))
+		let evB = try world.DecodeTrace(String.FromBytes(bytesB.AsSlice()))
+		DiffJsonRec(TraceEventsToJson(evA), TraceEventsToJson(evB), "", .HttpTranscript, rel, diffs, cap)
+		return .Ok(.())
+	}
+	if low.EndsWith(".json") {
+		let kind = if low.Contains("cassette") || low.Contains("transcript") || low.Contains("http") {
+			DiffKind.HttpTranscript
+		} else {
+			DiffKind.Json
+		}
+		let jA = match json.Parse(String.FromBytes(bytesA.AsSlice())) {
+			.Ok(v) => v
+			.Err(e) => return .Err(world.OakError.New(.JsonError, "json parse " + rel + " failed: " + e.ToString()))
+		}
+		let jB = match json.Parse(String.FromBytes(bytesB.AsSlice())) {
+			.Ok(v) => v
+			.Err(e) => return .Err(world.OakError.New(.JsonError, "json parse " + rel + " failed: " + e.ToString()))
+		}
+		DiffJsonRec(jA, jB, "", kind, rel, diffs, cap)
+		return .Ok(.())
+	}
+
+	let shaA = kernel.Sha256Hex(bytesA.AsSlice())
+	let shaB = kernel.Sha256Hex(bytesB.AsSlice())
+	let firstOff = FirstByteDiffOffset(bytesA.AsSlice(), bytesB.AsSlice())
+	diffs.Push(FirstDifference{
+		kind: .Filesystem
+		path: rel
+		pointer: "offset:" + firstOff.ToString()
+		summary: "file bytes differ at offset " + firstOff.ToString()
+		expected: "sha256:" + shaA + " (" + bytesA.Len().ToString() + "B)"
+		actual: "sha256:" + shaB + " (" + bytesB.Len().ToString() + "B)"
+	})
+	.Ok(.())
+}
+
+fun DiffSqlitePair(
+	rel: String,
+	pathA: String,
+	pathB: String,
+	diffs: List[FirstDifference],
+	cap: I64,
+) -> Unit ! world.OakError {
+	let dbA = try ReadSqliteFile(pathA)
+	let dbB = try ReadSqliteFile(pathB)
+	let sd = DiffSqlite(dbA, dbB)
+	for d in sd.differences {
+		if diffs.Len() >= cap {
+			break
+		}
+		diffs.Push(FirstDifference{
+			kind: .Sqlite
+			path: rel
+			pointer: d.table + "[" + d.key + "]." + d.column
+			summary: "sqlite diff in " + d.table + " (" + d.key + ")." + d.column
+			expected: d.expected
+			actual: d.actual
+		})
+	}
+	.Ok(.())
+}

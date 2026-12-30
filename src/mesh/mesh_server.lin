@@ -1,0 +1,104 @@
+//! Public fail-closed `MeshBroker` HTTP/1.1 server API built on `smart_http` (`oakbox.mesh`).
+//!
+//! All public symbols are exported strictly from this unconditional file; platform
+//! backends live in package-private `mesh_server_native.lin` and `mesh_server_wasi.lin`.
+
+import oakbox.world
+
+/// Configuration for `MeshBroker`.
+///
+/// Auth is fail-closed: `bearerToken` must pass `ValidateBrokerToken` (>=24 bytes, non-weak)
+/// unless `devEphemeral` is explicitly set to `true`.
+pub struct MeshBrokerConfig {
+	pub listenHost: String = "127.0.0.1"
+	pub listenPort: U16 = 0u16
+	pub bearerToken: String = ""
+	pub devEphemeral: Bool = false
+	pub nodeStorePath: String = ""
+	pub maxJobs: I64 = DEFAULT_MAX_JOB_QUEUE
+	pub leaseTtlMs: I64 = DEFAULT_JOB_LEASE_TTL_MS
+	pub loopbackOnly: Bool = true
+}
+
+/// Live `smart_http`-backed mesh broker server.
+pub struct MeshBroker {
+	pub state: MeshBrokerState
+	pub ephemeralToken: String
+	handle: BrokerHandle
+}
+
+def MeshBroker {
+	/// Starts a fail-closed `MeshBroker` bound to `cfg.listenHost:cfg.listenPort`.
+	pub fun Start(cfg: MeshBrokerConfig) -> MeshBroker ! world.OakError {
+		StartMeshBroker(cfg)
+	}
+
+	/// Returns the bound local TCP port.
+	pub fun Port(self) -> U16 {
+		PlatBrokerPort(self.handle)
+	}
+
+	/// Returns the broker HTTP origin (`http://host:port`).
+	pub fun Origin(self) -> String {
+		"http://" + self.stateOriginHost() + ":" + self.Port().ToString()
+	}
+
+	/// Issues a one-time join code (stores ONLY its SHA-256 digest).
+	pub fun IssueJoinCode(
+		self,
+		codeId: String,
+		rawCode: String,
+		provenance: String,
+		expiresAtMs: I64,
+	) -> MeshJoinCodeRecord ! world.OakError {
+		self.state.IssueJoinCode(codeId, rawCode, provenance, expiresAtMs)
+	}
+
+	/// Enqueues a job directly into the bounded broker queue.
+	pub fun EnqueueJob(self, req: MeshJobRequest) -> MeshJobRecord ! world.OakError {
+		self.state.EnqueueJob(req)
+	}
+
+	/// Publishes frame bytes and returns their strong quoted RFC 9110 `ETag`.
+	pub fun PublishFrame(self, contentType: String, data: Slice[U8], updatedAtMs: I64) -> String {
+		self.state.SetFrame(contentType, data, updatedAtMs)
+	}
+
+	/// Stops accepting connections and shuts down `smart_http` cleanly.
+	pub fun Stop(var self) {
+		PlatStopBroker(var self.handle)
+	}
+
+	fun stateOriginHost(self) -> String {
+		"127.0.0.1"
+	}
+}
+
+/// Starts a fail-closed `MeshBroker` server backed by `smart_http`.
+pub fun StartMeshBroker(cfg: MeshBrokerConfig) -> MeshBroker ! world.OakError {
+	let portCheck = if cfg.listenPort == 0u16 {
+		1u16
+	} else {
+		cfg.listenPort
+	}
+	if cfg.loopbackOnly {
+		_ = try world.ValidateLoopbackTarget(cfg.listenHost, portCheck)
+	}
+	var effectiveToken = cfg.bearerToken.Trim()
+	var ephemeral = ""
+	if effectiveToken.Len() == 0 {
+		if !cfg.devEphemeral {
+			return .Err(world.OakError.New(
+				.InvalidInput,
+				"MeshBroker refused to start without bearerToken (set devEphemeral=true for local dev only)",
+			))
+		}
+		ephemeral = "oakbox-dev-ephemeral-token-0123456789abcdef"
+		effectiveToken = ephemeral
+	} else if !cfg.devEphemeral {
+		try ValidateBrokerToken(effectiveToken)
+	}
+	let state = try MeshBrokerState.New(effectiveToken, cfg.nodeStorePath, cfg.maxJobs, cfg.leaseTtlMs)
+	let handle = try PlatStartBroker(cfg, state)
+	.Ok(MeshBroker{ state: state; ephemeralToken: ephemeral; handle: handle })
+}

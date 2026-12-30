@@ -1,0 +1,297 @@
+//! Digest-only `0600` node store, one-time join codes, bounded job queue & leasing,
+//! and authenticated frame store for `oakbox.mesh` (M8).
+
+import oakbox.kernel
+import oakbox.world
+import std.crypto
+import std.fs
+import std.json
+import std.strings
+import std.sync
+
+struct MeshBrokerData {
+	adminTokenDigest: Array[U8, 32]
+	nodes: Map[String, MeshNodeRecord]
+	joinCodes: Map[String, MeshJoinCodeRecord]
+	jobs: List[MeshJobRecord]
+	maxJobs: I64
+	leaseTtlMs: I64
+	frame: MeshFrameSnapshot
+	nodeStorePath: String
+}
+
+/// Thread-safe broker state enforcing constant-time digest-only Bearer auth (`oakbox.kernel.grant`),
+/// one-time join codes, bounded job queue & leasing, and `0600` digest-only node persistence.
+pub struct MeshBrokerState {
+	inner: sync.RwLock[MeshBrokerData]
+}
+
+def MeshBrokerState {
+	/// Initializes broker state storing ONLY the 32-byte SHA-256 digest of `adminToken`.
+	pub fun New(
+		adminToken: String,
+		nodeStorePath: String,
+		maxJobs: I64,
+		leaseTtlMs: I64,
+	) -> MeshBrokerState ! world.OakError {
+		if maxJobs <= 0 || leaseTtlMs <= 0 {
+			return .Err(world.OakError.New(.InvalidInput, "maxJobs and leaseTtlMs must be positive"))
+		}
+		let digest = kernel.HashGrantToken(adminToken)
+		let data = MeshBrokerData{
+			adminTokenDigest: digest
+			nodes: [:]
+			joinCodes: [:]
+			jobs: []
+			maxJobs: maxJobs
+			leaseTtlMs: leaseTtlMs
+			frame: MeshFrameSnapshot{}
+			nodeStorePath: nodeStorePath
+		}
+		.Ok(MeshBrokerState{ inner: sync.RwLock[MeshBrokerData].New(data) })
+	}
+
+	/// Verifies a raw Bearer token in constant time against admin digest or registered node digests.
+	pub fun VerifyBearer(self, rawToken: String) -> ?String {
+		if rawToken.Len() == 0 {
+			return .None
+		}
+		let cand = kernel.HashGrantToken(rawToken)
+		let candHex = kernel.Digest32ToHex(cand)
+		var g = self.inner.Read()
+		defer g.Unlock()
+		let st = g.Get()
+		if crypto.ConstantTimeEq(st.adminTokenDigest.AsSlice(), cand.AsSlice()) {
+			return .Some("admin")
+		}
+		var matched: ?String = .None
+		for nodeId, rec in st.nodes {
+			if crypto.ConstantTimeEq(rec.tokenDigestHex.Bytes(), candHex.Bytes()) {
+				matched = .Some(nodeId)
+			}
+		}
+		matched
+	}
+
+	/// Registers a one-time join code (stores ONLY its SHA-256 digest).
+	pub fun IssueJoinCode(
+		self,
+		codeId: String,
+		rawCode: String,
+		provenance: String,
+		expiresAtMs: I64,
+	) -> MeshJoinCodeRecord ! world.OakError {
+		if codeId.Trim().Len() == 0 || rawCode.Len() < 12 {
+			return .Err(world.OakError.New(.InvalidInput, "join code requires non-empty codeId and >=12-byte code"))
+		}
+		let digestHex = kernel.Digest32ToHex(kernel.HashGrantToken(rawCode))
+		var g = self.inner.Write()
+		defer g.Unlock()
+		let st = g.Get()
+		if st.joinCodes.Get(codeId) != .None {
+			return .Err(world.OakError.New(.AlreadyExists, "duplicate join codeId: " + codeId))
+		}
+		let rec = MeshJoinCodeRecord{
+			codeId: codeId.Trim()
+			codeDigestHex: digestHex
+			provenance: provenance.Trim()
+			expiresAtMs: expiresAtMs
+			used: false
+		}
+		st.joinCodes.Set(rec.codeId, rec)
+		.Ok(rec)
+	}
+
+	/// Consumes a one-time join code in constant time and registers a worker node using
+	/// ONLY the SHA-256 digest of `workerToken`. Persists node store with POSIX mode `0600`.
+	pub fun RedeemJoinCode(
+		self,
+		rawCode: String,
+		nodeId: String,
+		workerToken: String,
+		nowMs: I64,
+	) -> MeshNodeRecord ! world.OakError {
+		if nodeId.Trim().Len() == 0 || workerToken.Len() < MIN_BROKER_TOKEN_LEN {
+			return .Err(world.OakError.New(.InvalidInput, "invalid nodeId or weak workerToken"))
+		}
+		let candHex = kernel.Digest32ToHex(kernel.HashGrantToken(rawCode))
+		let workerDigestHex = kernel.Digest32ToHex(kernel.HashGrantToken(workerToken))
+		var g = self.inner.Write()
+		defer g.Unlock()
+		let st = g.Get()
+		var matchedId = ""
+		for cid, rec in st.joinCodes {
+			if crypto.ConstantTimeEq(rec.codeDigestHex.Bytes(), candHex.Bytes()) {
+				matchedId = cid
+			}
+		}
+		if matchedId.Len() == 0 {
+			return .Err(world.OakError.New(.VerifyFailed, "invalid join code"))
+		}
+		let jc = match st.joinCodes.Get(matchedId) {
+			.Some(r) => r
+			.None => return .Err(world.OakError.New(.VerifyFailed, "join code missing"))
+		}
+		if jc.used {
+			return .Err(world.OakError.New(.VerifyFailed, "one-time join code already consumed"))
+		}
+		if nowMs >= jc.expiresAtMs {
+			return .Err(world.OakError.New(.VerifyFailed, "join code expired"))
+		}
+		st.joinCodes.Set(matchedId, MeshJoinCodeRecord{
+			codeId: jc.codeId
+			codeDigestHex: jc.codeDigestHex
+			provenance: jc.provenance
+			expiresAtMs: jc.expiresAtMs
+			used: true
+		})
+		let nodeRec = MeshNodeRecord{
+			nodeId: nodeId.Trim()
+			tokenDigestHex: workerDigestHex
+			provenance: jc.provenance
+			registeredAtMs: nowMs
+			lastSeenAtMs: nowMs
+		}
+		st.nodes.Set(nodeRec.nodeId, nodeRec)
+		if st.nodeStorePath.Len() > 0 {
+			_ = PersistNodes0600(st.nodeStorePath, st.nodes)
+		}
+		.Ok(nodeRec)
+	}
+
+	/// Enqueues a job in the bounded broker queue.
+	pub fun EnqueueJob(self, req: MeshJobRequest) -> MeshJobRecord ! world.OakError {
+		var g = self.inner.Write()
+		defer g.Unlock()
+		let st = g.Get()
+		if st.jobs.Len() >= st.maxJobs {
+			return .Err(world.OakError.New(.LimitExceeded, "mesh job queue is full"))
+		}
+		for existing in st.jobs {
+			if existing.request.jobId == req.jobId {
+				return .Err(world.OakError.New(.AlreadyExists, "duplicate jobId: " + req.jobId))
+			}
+		}
+		let rec = MeshJobRecord{
+			request: req
+			state: .Queued
+			leasedBy: ""
+			leaseGeneration: 0
+			leaseExpiresAtMs: 0
+			result: .None
+		}
+		st.jobs.Push(rec)
+		.Ok(rec)
+	}
+
+	/// Leases the next queued (or lease-expired) job to `nodeId`.
+	pub fun LeaseNextJob(self, nodeId: String, nowMs: I64) -> ?MeshJobRecord {
+		var g = self.inner.Write()
+		defer g.Unlock()
+		let st = g.Get()
+		var i: I64 = 0
+		for i < st.jobs.Len() {
+			var job = st.jobs[i]
+			let expired = job.state == .Leased && nowMs >= job.leaseExpiresAtMs
+			if job.state == .Queued || expired {
+				job.state = .Leased
+				job.leasedBy = nodeId
+				job.leaseGeneration += 1
+				job.leaseExpiresAtMs = nowMs + st.leaseTtlMs
+				st.jobs[i] = job
+				return .Some(job)
+			}
+			i += 1
+		}
+		.None
+	}
+
+	/// Completes a leased job, enforcing `nodeId` + `leaseGeneration` fencing.
+	pub fun CompleteJob(self, result: MeshJobResult) -> MeshJobRecord ! world.OakError {
+		var g = self.inner.Write()
+		defer g.Unlock()
+		let st = g.Get()
+		var i: I64 = 0
+		for i < st.jobs.Len() {
+			var job = st.jobs[i]
+			if job.request.jobId == result.jobId {
+				if job.state != .Leased {
+					return .Err(world.OakError.New(.FaultError, "job is not currently leased"))
+				}
+				if job.leasedBy != result.nodeId || job.leaseGeneration != result.leaseGeneration {
+					return .Err(world.OakError.New(.VerifyFailed, "stale lease fence on CompleteJob"))
+				}
+				job.state = if result.ok { .Completed } else { .Failed }
+				job.result = .Some(result)
+				st.jobs[i] = job
+				return .Ok(job)
+			}
+			i += 1
+		}
+		.Err(world.OakError.New(.NotFound, "job not found: " + result.jobId))
+	}
+
+	/// Stores the latest authenticated worker frame and computes its RFC 9110 quoted `ETag`.
+	pub fun SetFrame(self, contentType: String, data: Slice[U8], updatedAtMs: I64) -> String {
+		let copy: List[U8] = List[U8].WithCapacity(data.Len())
+		if data.Len() > 0 {
+			copy.AppendSlice(data)
+		}
+		let etag = ComputeFrameEtag(data)
+		var g = self.inner.Write()
+		defer g.Unlock()
+		let st = g.Get()
+		st.frame = MeshFrameSnapshot{
+			contentType: if contentType.Trim().Len() > 0 {
+				contentType.Trim()
+			} else {
+				"application/octet-stream"
+			}
+			etag: etag
+			updatedAtMs: updatedAtMs
+			data: copy
+		}
+		etag
+	}
+
+	/// Reads the current authenticated frame snapshot.
+	pub fun GetFrame(self) -> MeshFrameSnapshot {
+		var g = self.inner.Read()
+		defer g.Unlock()
+		g.Get().frame
+	}
+
+	/// Returns the number of registered worker nodes.
+	pub fun NodeCount(self) -> I64 {
+		var g = self.inner.Read()
+		defer g.Unlock()
+		g.Get().nodes.Len()
+	}
+
+	/// Returns the total number of tracked jobs.
+	pub fun JobCount(self) -> I64 {
+		var g = self.inner.Read()
+		defer g.Unlock()
+		g.Get().jobs.Len()
+	}
+}
+
+fun PersistNodes0600(path: String, nodes: Map[String, MeshNodeRecord]) -> Unit ! world.OakError {
+	let arr: List[json.Value] = []
+	for _, rec in nodes {
+		let o: Map[String, json.Value] = [:]
+		o.Set("node_id", json.Value.Str(rec.nodeId))
+		o.Set("token_digest_hex", json.Value.Str(rec.tokenDigestHex))
+		o.Set("provenance", json.Value.Str(rec.provenance))
+		o.Set("registered_at_ms", json.Value.Int(rec.registeredAtMs))
+		o.Set("last_seen_at_ms", json.Value.Int(rec.lastSeenAtMs))
+		arr.Push(json.Value.Obj(o))
+	}
+	let body = kernel.CanonicalJsonString(json.Value.Arr(arr))
+	match fs.WriteText(path, body) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(world.OakError.New(.IoError, "persist node store failed: " + e.ToString()))
+	}
+	RestrictMeshMode0600(path)
+	.Ok(.())
+}

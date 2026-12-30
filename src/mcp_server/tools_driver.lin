@@ -1,0 +1,403 @@
+//! Sandbox driver & lease-fenced lifecycle MCP tools (6 of 19):
+//! `driver_route`, `driver_devices`, `driver_capture`, `driver_restore`,
+//! `driver_teardown`, `driver_reconcile`.
+
+import mcp
+import oakbox.drivers
+import oakbox.kernel
+import oakbox.world
+import std.fs
+import std.json
+import std.strings
+
+fun RegisterDriverTools(server: mcp.McpServer, session: OakboxMcpSession) -> Unit ! world.OakError {
+	try RegisterToolChecked(
+		server,
+		"driver_route",
+		"Route a kernel StepKind across candidate or probed host nodes, enforcing immutable Apple-hardware guardrails.",
+		#"{"type":"object","required":["step"],"properties":{"step":{"type":"string","minLength":1},"denied_steps":{"type":"array","items":{"type":"string"}},"nodes":{"type":"array","items":{"type":"object"}}},"additionalProperties":false}"#,
+		{ (args) => .Ok(HandleDriverRoute(session, args)) },
+	)
+	try RegisterToolChecked(
+		server,
+		"driver_devices",
+		"Probe host driver toolchains (local, adb, emulator, xcrun simctl, hdc, qemu-system, sqlite3) with licensing & limits notices.",
+		#"{"type":"object","properties":{},"additionalProperties":false}"#,
+		{ (args) => .Ok(HandleDriverDevices(session, args)) },
+	)
+	try RegisterToolChecked(
+		server,
+		"driver_capture",
+		"Capture a driver snapshot under a fenced FileJournal lease.",
+		#"{"type":"object","required":["device_id","source_dir"],"properties":{"driver":{"type":"string"},"device_id":{"type":"string","minLength":1},"target":{"type":"string"},"source_dir":{"type":"string","minLength":1},"holder":{"type":"string"},"epoch_ms":{"type":"integer","minimum":0},"ttl_ms":{"type":"integer","minimum":1},"home_dir":{"type":"string"}},"additionalProperties":false}"#,
+		{ (args) => .Ok(HandleDriverCapture(session, args)) },
+	)
+	try RegisterToolChecked(
+		server,
+		"driver_restore",
+		"Restore a captured snapshot under an offline-restore FileJournal lease (stopped + effects cleared).",
+		#"{"type":"object","required":["device_id","world_digest","target_dir"],"properties":{"driver":{"type":"string"},"device_id":{"type":"string","minLength":1},"target":{"type":"string"},"world_digest":{"type":"string","minLength":64,"maxLength":64},"target_dir":{"type":"string","minLength":1},"holder":{"type":"string"},"now_ms":{"type":"integer","minimum":0},"ttl_ms":{"type":"integer","minimum":1},"home_dir":{"type":"string"}},"additionalProperties":false}"#,
+		{ (args) => .Ok(HandleDriverRestore(session, args)) },
+	)
+	try RegisterToolChecked(
+		server,
+		"driver_teardown",
+		"Release an active or offline-restore driver lease with revision + generation fencing.",
+		#"{"type":"object","required":["device_id"],"properties":{"driver":{"type":"string"},"device_id":{"type":"string","minLength":1},"holder":{"type":"string"},"revision":{"type":"integer","minimum":0},"generation":{"type":"integer","minimum":0},"now_ms":{"type":"integer","minimum":0},"home_dir":{"type":"string"}},"additionalProperties":false}"#,
+		{ (args) => .Ok(HandleDriverTeardown(session, args)) },
+	)
+	try RegisterToolChecked(
+		server,
+		"driver_reconcile",
+		"Reconcile expired active/offline leases or elapsed cooldowns in a device FileJournal.",
+		#"{"type":"object","required":["device_id"],"properties":{"driver":{"type":"string"},"device_id":{"type":"string","minLength":1},"now_ms":{"type":"integer","minimum":0},"home_dir":{"type":"string"}},"additionalProperties":false}"#,
+		{ (args) => .Ok(HandleDriverReconcile(session, args)) },
+	)
+	.Ok(.())
+}
+
+fun HandleDriverRoute(session: OakboxMcpSession, args: json.Value) -> mcp.ToolResult {
+	let m = ArgsObj(args)
+	let stepStr = GetStrArg(m, "step", "")
+	let step = match kernel.StepKind.Parse(stepStr) {
+		.Some(s) => s
+		.None => return RedactedErrResult(session.redactor, "InvalidInput", "unknown step kind: " + stepStr)
+	}
+	let denied: List[kernel.StepKind] = []
+	for ds in GetStrListArg(m, "denied_steps") {
+		if let .Some(sk) = kernel.StepKind.Parse(ds) {
+			denied.Push(sk)
+		}
+	}
+	let policy = kernel.RoutingPolicy{ deniedSteps: denied }
+	var nodes: List[kernel.NodeDescriptor] = []
+	match m.Get("nodes") {
+		.Some(.Arr(arr)) => {
+			for item in arr {
+				let nm = ArgsObj(item)
+				let id = GetStrArg(nm, "id", "")
+				let provStr = GetStrArg(nm, "provenance", "local-host")
+				let prov = match kernel.Provenance.Parse(provStr) {
+					.Some(p) => p
+					.None => return RedactedErrResult(session.redactor, "InvalidInput", "unknown provenance: " + provStr)
+				}
+				let avail = GetBoolArg(nm, "available", true)
+				let prio = GetIntArg(nm, "priority", 0)
+				let lbls: Map[String, String] = [:]
+				if let .Some(.Str(drv)) = nm.Get("driver") {
+					lbls.Set("driver", drv)
+				}
+				nodes.Push(kernel.NodeDescriptor{
+					id: id
+					provenance: prov
+					available: avail
+					priority: prio
+					labels: lbls
+				})
+			}
+		}
+		_ => {
+			nodes = drivers.ProbesToNodes(drivers.ProbeHostDrivers())
+		}
+	}
+	let res = drivers.DriverRoute(policy, step, nodes)
+	let out: Map[String, json.Value] = [:]
+	out.Set("step", json.Value.Str(step.Name()))
+	out.Set("mandatory_apple_hardware", json.Value.Bool(step.IsMandatoryAppleHardware()))
+	match res.decision {
+		.Selected(node) => {
+			out.Set("ok", json.Value.Bool(true))
+			out.Set("status", json.Value.Str("selected"))
+			out.Set("selected_node", json.Value.Str(node.id))
+			out.Set("provenance", json.Value.Str(node.provenance.Name()))
+			let dName = match res.selectedDriver {
+				.Some(d) => d.Name()
+				.None => "local"
+			}
+			out.Set("selected_driver", json.Value.Str(dName))
+			out.Set("reason", json.Value.Str("selected by preference order"))
+		}
+		.Denied(msg) => {
+			out.Set("ok", json.Value.Bool(false))
+			out.Set("status", json.Value.Str("denied"))
+			out.Set("reason", json.Value.Str(msg))
+		}
+		.Unavailable(msg) => {
+			out.Set("ok", json.Value.Bool(false))
+			out.Set("status", json.Value.Str("unavailable"))
+			out.Set("reason", json.Value.Str(msg))
+		}
+		.ProvenanceRefused(msg) => {
+			out.Set("ok", json.Value.Bool(false))
+			out.Set("status", json.Value.Str("provenance-refused"))
+			out.Set("reason", json.Value.Str(msg))
+		}
+	}
+	RedactedOkResult(session.redactor, json.Value.Obj(out))
+}
+
+fun HandleDriverDevices(session: OakboxMcpSession, _args: json.Value) -> mcp.ToolResult {
+	let probes = drivers.ProbeHostDrivers()
+	let items: List[json.Value] = []
+	for p in probes {
+		let obj: Map[String, json.Value] = [:]
+		obj.Set("tool", json.Value.Str(p.tool))
+		obj.Set("driver", json.Value.Str(p.driverKind.Name()))
+		obj.Set("available", json.Value.Bool(p.available))
+		obj.Set("resolved_path", json.Value.Str(p.resolvedPath))
+		obj.Set("provenance", json.Value.Str(p.provenance.Name()))
+		obj.Set("version_hint", json.Value.Str(p.versionHint))
+		obj.Set("licensing_notice", json.Value.Str(p.licensingNotice))
+		obj.Set("limits_notice", json.Value.Str(p.limitsNotice))
+		items.Push(json.Value.Obj(obj))
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("host_os", json.Value.Str(drivers.HostOsName()))
+	out.Set("count", json.Value.Int(items.Len()))
+	out.Set("devices", json.Value.Arr(items))
+	RedactedOkResult(session.redactor, json.Value.Obj(out))
+}
+
+fun BuildDriver(
+	kindStr: String,
+	deviceId: String,
+	target: String,
+	homeDir: String,
+) -> drivers.SandboxDriver ! world.OakError {
+	let kind = match drivers.DriverKind.Parse(kindStr) {
+		.Some(k) => k
+		.None => return .Err(world.OakError.New(.InvalidInput, "unknown driver kind: " + kindStr))
+	}
+	match kind {
+		.Local => drivers.NewLocalDriver(deviceId, homeDir)
+		.Android => .Ok(drivers.NewAndroidDriver(deviceId, target, homeDir))
+		.MacNative => .Ok(drivers.NewMacNativeDriver(deviceId, target, homeDir))
+		.Harmony => .Ok(drivers.NewHarmonyDriver(deviceId, target, homeDir))
+		.QemuVm => {
+			let q = drivers.QemuVmDriver.New(
+				deviceId,
+				homeDir,
+				drivers.VmLaunchConfig{ arch: "x86_64"; diskImage: "disk.qcow2" },
+				1u64,
+			)
+			.Ok(q.driver)
+		}
+	}
+}
+
+fun LeaseJournalPath(homeDir: String, deviceId: String) -> String ! world.OakError {
+	try drivers.ValidateSafeToken(deviceId, "device_id")
+	let dir = homeDir + "/leases"
+	match fs.EnsureDir(dir) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(world.OakError.New(.IoError, "ensure leases dir failed: " + e.ToString()))
+	}
+	.Ok(dir + "/" + deviceId.Replace(":", "_").Replace("/", "_") + ".journal")
+}
+
+fun HandleDriverCapture(session: OakboxMcpSession, args: json.Value) -> mcp.ToolResult {
+	let m = ArgsObj(args)
+	let driverStr = GetStrArg(m, "driver", "local")
+	let deviceId = GetStrArg(m, "device_id", "")
+	let target = GetStrArg(m, "target", deviceId)
+	let sourceDir = GetStrArg(m, "source_dir", "")
+	let holder = GetStrArg(m, "holder", "mcp-client")
+	let homeDir = EffectiveHomeDir(session, m)
+	let epochMs = GetIntArg(m, "epoch_ms", session.Clock().NowMs())
+	let ttlMs = GetIntArg(m, "ttl_ms", 60_000)
+
+	let drv = match BuildDriver(driverStr, deviceId, target, homeDir) {
+		.Ok(d) => d
+		.Err(e) => return OakErrToolResult(session.redactor, e)
+	}
+	let jPath = match LeaseJournalPath(homeDir, deviceId) {
+		.Ok(p) => p
+		.Err(e) => return OakErrToolResult(session.redactor, e)
+	}
+	var journal = match kernel.FileJournal.Open(jPath, deviceId) {
+		.Ok(j) => j
+		.Err(e) => return OakErrToolResult(session.redactor, world.OakError.FromKernel(e))
+	}
+	let cur = journal.Current()
+	let lease = if cur.state == .Active && cur.holder == holder {
+		drivers.DriverLeaseHandle{
+			deviceId: cur.deviceId
+			holder: cur.holder
+			revision: cur.revision
+			generation: cur.generation
+			state: cur.state
+		}
+	} else {
+		let rt = kernel.DeviceRuntimeState{ running: true; frozen: false; allEffectsCleared: false }
+		match drv.AcquireLease(var journal, holder, rt, epochMs, ttlMs) {
+			.Ok(l) => l
+			.Err(e) => return OakErrToolResult(session.redactor, e)
+		}
+	}
+	let snap = match drv.Capture(var journal, lease, sourceDir, epochMs) {
+		.Ok(s) => s
+		.Err(e) => return OakErrToolResult(session.redactor, e)
+	}
+	session.state.WithWrite { st =>
+		st.driverLeases.Set(deviceId, lease)
+		st.driverSnapshots.Set(deviceId + ":" + snap.worldDigest, snap)
+		.()
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("driver", json.Value.Str(snap.driver.Name()))
+	out.Set("device_id", json.Value.Str(snap.deviceId))
+	out.Set("snapshot_id", json.Value.Str(snap.snapshotId))
+	out.Set("world_digest", json.Value.Str(snap.worldDigest))
+	out.Set("epoch_ms", json.Value.Int(snap.epochMs))
+	out.Set("bytes", json.Value.Int(snap.bytes))
+	out.Set("lease_revision", json.Value.Int(lease.revision))
+	out.Set("lease_generation", json.Value.Int(lease.generation))
+	RedactedOkResult(session.redactor, json.Value.Obj(out))
+}
+
+fun HandleDriverRestore(session: OakboxMcpSession, args: json.Value) -> mcp.ToolResult {
+	let m = ArgsObj(args)
+	let driverStr = GetStrArg(m, "driver", "local")
+	let deviceId = GetStrArg(m, "device_id", "")
+	let target = GetStrArg(m, "target", deviceId)
+	let worldDigest = GetStrArg(m, "world_digest", "")
+	let targetDir = GetStrArg(m, "target_dir", "")
+	let holder = GetStrArg(m, "holder", "mcp-client")
+	let homeDir = EffectiveHomeDir(session, m)
+	let nowMs = GetIntArg(m, "now_ms", session.Clock().NowMs())
+	let ttlMs = GetIntArg(m, "ttl_ms", 60_000)
+
+	let drv = match BuildDriver(driverStr, deviceId, target, homeDir) {
+		.Ok(d) => d
+		.Err(e) => return OakErrToolResult(session.redactor, e)
+	}
+	let jPath = match LeaseJournalPath(homeDir, deviceId) {
+		.Ok(p) => p
+		.Err(e) => return OakErrToolResult(session.redactor, e)
+	}
+	var journal = match kernel.FileJournal.Open(jPath, deviceId) {
+		.Ok(j) => j
+		.Err(e) => return OakErrToolResult(session.redactor, world.OakError.FromKernel(e))
+	}
+	let snap = drivers.DriverSnapshotRef{
+		driver: drv.kind
+		deviceId: deviceId
+		snapshotId: worldDigest
+		worldDigest: worldDigest
+		epochMs: nowMs
+		bytes: 0
+	}
+	let rt = kernel.DeviceRuntimeState{ running: false; frozen: false; allEffectsCleared: true }
+	let lease = match drv.Restore(var journal, holder, rt, snap, targetDir, nowMs, ttlMs) {
+		.Ok(l) => l
+		.Err(e) => return OakErrToolResult(session.redactor, e)
+	}
+	session.state.WithWrite { st =>
+		st.driverLeases.Set(deviceId, lease)
+		.()
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("device_id", json.Value.Str(deviceId))
+	out.Set("world_digest", json.Value.Str(worldDigest))
+	out.Set("target_dir", json.Value.Str(targetDir))
+	out.Set("lease_state", json.Value.Str(lease.state.Name()))
+	out.Set("lease_revision", json.Value.Int(lease.revision))
+	out.Set("lease_generation", json.Value.Int(lease.generation))
+	RedactedOkResult(session.redactor, json.Value.Obj(out))
+}
+
+fun HandleDriverTeardown(session: OakboxMcpSession, args: json.Value) -> mcp.ToolResult {
+	let m = ArgsObj(args)
+	let driverStr = GetStrArg(m, "driver", "local")
+	let deviceId = GetStrArg(m, "device_id", "")
+	let homeDir = EffectiveHomeDir(session, m)
+	let nowMs = GetIntArg(m, "now_ms", session.Clock().NowMs())
+
+	let drv = match BuildDriver(driverStr, deviceId, deviceId, homeDir) {
+		.Ok(d) => d
+		.Err(e) => return OakErrToolResult(session.redactor, e)
+	}
+	let jPath = match LeaseJournalPath(homeDir, deviceId) {
+		.Ok(p) => p
+		.Err(e) => return OakErrToolResult(session.redactor, e)
+	}
+	var journal = match kernel.FileJournal.Open(jPath, deviceId) {
+		.Ok(j) => j
+		.Err(e) => return OakErrToolResult(session.redactor, world.OakError.FromKernel(e))
+	}
+	let cur = journal.Current()
+	let cached = session.state.WithRead { st => st.driverLeases.Get(deviceId) }
+	let holder = GetStrArg(m, "holder", match cached {
+		.Some(l) => l.holder
+		.None => cur.holder
+	})
+	let rev = GetIntArg(m, "revision", match cached {
+		.Some(l) => l.revision
+		.None => cur.revision
+	})
+	let gen = GetIntArg(m, "generation", match cached {
+		.Some(l) => l.generation
+		.None => cur.generation
+	})
+	let lease = drivers.DriverLeaseHandle{
+		deviceId: deviceId
+		holder: holder
+		revision: rev
+		generation: gen
+		state: cur.state
+	}
+	let rec = match drv.Teardown(var journal, lease, nowMs) {
+		.Ok(r) => r
+		.Err(e) => return OakErrToolResult(session.redactor, e)
+	}
+	session.state.WithWrite { st =>
+		_ = st.driverLeases.Delete(deviceId)
+		.()
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("device_id", json.Value.Str(rec.deviceId))
+	out.Set("state", json.Value.Str(rec.state.Name()))
+	out.Set("revision", json.Value.Int(rec.revision))
+	out.Set("generation", json.Value.Int(rec.generation))
+	out.Set("cooldown_until_ms", json.Value.Int(rec.cooldownUntilMs))
+	RedactedOkResult(session.redactor, json.Value.Obj(out))
+}
+
+fun HandleDriverReconcile(session: OakboxMcpSession, args: json.Value) -> mcp.ToolResult {
+	let m = ArgsObj(args)
+	let driverStr = GetStrArg(m, "driver", "local")
+	let deviceId = GetStrArg(m, "device_id", "")
+	let homeDir = EffectiveHomeDir(session, m)
+	let nowMs = GetIntArg(m, "now_ms", session.Clock().NowMs())
+
+	let drv = match BuildDriver(driverStr, deviceId, deviceId, homeDir) {
+		.Ok(d) => d
+		.Err(e) => return OakErrToolResult(session.redactor, e)
+	}
+	let jPath = match LeaseJournalPath(homeDir, deviceId) {
+		.Ok(p) => p
+		.Err(e) => return OakErrToolResult(session.redactor, e)
+	}
+	var journal = match kernel.FileJournal.Open(jPath, deviceId) {
+		.Ok(j) => j
+		.Err(e) => return OakErrToolResult(session.redactor, world.OakError.FromKernel(e))
+	}
+	let rec = match drv.Reconcile(var journal, nowMs) {
+		.Ok(r) => r
+		.Err(e) => return OakErrToolResult(session.redactor, e)
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("device_id", json.Value.Str(rec.deviceId))
+	out.Set("state", json.Value.Str(rec.state.Name()))
+	out.Set("holder", json.Value.Str(rec.holder))
+	out.Set("revision", json.Value.Int(rec.revision))
+	out.Set("generation", json.Value.Int(rec.generation))
+	out.Set("expires_at_ms", json.Value.Int(rec.expiresAtMs))
+	out.Set("cooldown_until_ms", json.Value.Int(rec.cooldownUntilMs))
+	RedactedOkResult(session.redactor, json.Value.Obj(out))
+}

@@ -1,0 +1,232 @@
+//! Verification MCP tools (5 of 19):
+//! `oakbox_diff`, `oakbox_verify`, `oakbox_equiv`, `oakbox_shrink`, `oakbox_bisect`.
+
+import mcp
+import oakbox.verify
+import oakbox.world
+import std.json
+
+fun RegisterVerifyTools(server: mcp.McpServer, session: OakboxMcpSession) -> Unit ! world.OakError {
+	try RegisterToolChecked(
+		server,
+		"oakbox_diff",
+		"Run unified semantic diff across filesystem, SQLite3+WAL, JSON, TOML, YAML, Plist, PNG, and HTTP transcripts.",
+		#"{"type":"object","required":["world_a","world_b"],"properties":{"world_a":{"type":"string","minLength":1},"world_b":{"type":"string","minLength":1},"png_max_diff_ratio":{"type":"number","minimum":0,"maximum":1},"ignore_paths":{"type":"array","items":{"type":"string"}},"max_differences":{"type":"integer","minimum":1}},"additionalProperties":false}"#,
+		{ (args) => .Ok(HandleOakboxDiff(session, args)) },
+	)
+	try RegisterToolChecked(
+		server,
+		"oakbox_verify",
+		"Evaluate a SHA-256 pinned .oakspec invariant file (10 invariant kinds) against an actual world directory.",
+		#"{"type":"object","required":["spec_path","actual_world"],"properties":{"spec_path":{"type":"string","minLength":1},"actual_world":{"type":"string","minLength":1},"baseline_world":{"type":"string"},"spec_sha256":{"type":"string"}},"additionalProperties":false}"#,
+		{ (args) => .Ok(HandleOakboxVerify(session, args)) },
+	)
+	try RegisterToolChecked(
+		server,
+		"oakbox_equiv",
+		"Run differential equivalence verification comparing baseline and candidate commands on isolated world copies.",
+		#"{"type":"object","required":["base_world","work_dir","baseline_program","candidate_program"],"properties":{"base_world":{"type":"string","minLength":1},"work_dir":{"type":"string","minLength":1},"baseline_program":{"type":"string","minLength":1},"baseline_args":{"type":"array","items":{"type":"string"}},"candidate_program":{"type":"string","minLength":1},"candidate_args":{"type":"array","items":{"type":"string"}},"seed":{"type":"integer"},"spec_path":{"type":"string"},"spec_sha256":{"type":"string"}},"additionalProperties":false}"#,
+		{ (args) => .Ok(HandleOakboxEquiv(session, args)) },
+	)
+	try RegisterToolChecked(
+		server,
+		"oakbox_shrink",
+		"Shrink a JSON trace array to a 1-minimal reproducer using Zeller's ddmin with retry stability verification.",
+		#"{"type":"object","required":["base_world","work_dir","trace_path","program"],"properties":{"base_world":{"type":"string","minLength":1},"work_dir":{"type":"string","minLength":1},"trace_path":{"type":"string","minLength":1},"program":{"type":"string","minLength":1},"args":{"type":"array","items":{"type":"string"}},"seed":{"type":"integer"},"retries":{"type":"integer","minimum":1,"maximum":10},"max_probes":{"type":"integer","minimum":1},"max_duration_ms":{"type":"integer","minimum":1},"spec_path":{"type":"string"},"spec_sha256":{"type":"string"}},"additionalProperties":false}"#,
+		{ (args) => .Ok(HandleOakboxShrink(session, args)) },
+	)
+	try RegisterToolChecked(
+		server,
+		"oakbox_bisect",
+		"Run monotone history bisection over a SHA-256 pinned history.json and .oakspec with boundary recheck.",
+		#"{"type":"object","required":["history_path","spec_path"],"properties":{"history_path":{"type":"string","minLength":1},"spec_path":{"type":"string","minLength":1},"history_sha256":{"type":"string"},"spec_sha256":{"type":"string"},"baseline_world":{"type":"string"}},"additionalProperties":false}"#,
+		{ (args) => .Ok(HandleOakboxBisect(session, args)) },
+	)
+	.Ok(.())
+}
+
+fun DiffEntryToJson(d: verify.FirstDifference) -> json.Value {
+	let obj: Map[String, json.Value] = [:]
+	obj.Set("kind", json.Value.Str(d.kind.Name()))
+	obj.Set("path", json.Value.Str(d.path))
+	obj.Set("pointer", json.Value.Str(d.pointer))
+	obj.Set("summary", json.Value.Str(d.summary))
+	obj.Set("expected", json.Value.Str(d.expected))
+	obj.Set("actual", json.Value.Str(d.actual))
+	json.Value.Obj(obj)
+}
+
+fun HandleOakboxDiff(session: OakboxMcpSession, args: json.Value) -> mcp.ToolResult {
+	let m = ArgsObj(args)
+	let worldA = GetStrArg(m, "world_a", "")
+	let worldB = GetStrArg(m, "world_b", "")
+	let opts = verify.DiffOptions{
+		pngMaxDiffRatio: GetFloatArg(m, "png_max_diff_ratio", 0.0)
+		ignorePaths: GetStrListArg(m, "ignore_paths")
+		maxDifferences: GetIntArg(m, "max_differences", 256)
+	}
+	let res = match verify.DiffWorldDirs(worldA, worldB, opts) {
+		.Ok(r) => r
+		.Err(e) => return OakErrToolResult(session.redactor, e)
+	}
+	let diffArr: List[json.Value] = []
+	for d in res.differences {
+		diffArr.Push(DiffEntryToJson(d))
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("identical", json.Value.Bool(res.identical))
+	out.Set("failure_id", json.Value.Str(res.failureId))
+	out.Set("diff_count", json.Value.Int(res.differences.Len()))
+	match res.firstDifference {
+		.Some(fd) => out.Set("first_difference", DiffEntryToJson(fd))
+		.None => out.Set("first_difference", json.Value.Null)
+	}
+	out.Set("differences", json.Value.Arr(diffArr))
+	RedactedOkResult(session.redactor, json.Value.Obj(out))
+}
+
+fun HandleOakboxVerify(session: OakboxMcpSession, args: json.Value) -> mcp.ToolResult {
+	let m = ArgsObj(args)
+	let specPath = GetStrArg(m, "spec_path", "")
+	let actualDir = GetStrArg(m, "actual_world", "")
+	let baseOpt = GetOptStrArg(m, "baseline_world")
+	let shaOpt = GetOptStrArg(m, "spec_sha256")
+
+	let pinned = match verify.LoadPinnedSpec(specPath, shaOpt) {
+		.Ok(p) => p
+		.Err(e) => return OakErrToolResult(session.redactor, e)
+	}
+	let rep = match verify.EvaluateSpec(pinned, actualDir, baseOpt) {
+		.Ok(r) => r
+		.Err(e) => return OakErrToolResult(session.redactor, e)
+	}
+	let resArr: List[json.Value] = []
+	for ir in rep.results {
+		let ro: Map[String, json.Value] = [:]
+		ro.Set("id", json.Value.Str(ir.id))
+		ro.Set("kind", json.Value.Str(ir.kind.Name()))
+		ro.Set("passed", json.Value.Bool(ir.passed))
+		ro.Set("message", json.Value.Str(ir.message))
+		ro.Set("failure_id", json.Value.Str(ir.failureId))
+		resArr.Push(json.Value.Obj(ro))
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(rep.passed))
+	out.Set("passed", json.Value.Bool(rep.passed))
+	out.Set("spec_sha256", json.Value.Str(rep.specSha256))
+	out.Set("total_count", json.Value.Int(rep.totalCount))
+	out.Set("passed_count", json.Value.Int(rep.passedCount))
+	out.Set("failed_count", json.Value.Int(rep.failedCount))
+	out.Set("failure_id", json.Value.Str(rep.failureId))
+	out.Set("results", json.Value.Arr(resArr))
+	RedactedOkResult(session.redactor, json.Value.Obj(out))
+}
+
+fun HandleOakboxEquiv(session: OakboxMcpSession, args: json.Value) -> mcp.ToolResult {
+	let m = ArgsObj(args)
+	let cfg = verify.EquivConfig{
+		baseWorldDir: GetStrArg(m, "base_world", "")
+		workRootDir: GetStrArg(m, "work_dir", "")
+		seed: GetIntArg(m, "seed", 0)
+		baselineCmd: verify.CommandSpec{
+			program: GetStrArg(m, "baseline_program", "")
+			args: GetStrListArg(m, "baseline_args")
+		}
+		candidateCmd: verify.CommandSpec{
+			program: GetStrArg(m, "candidate_program", "")
+			args: GetStrListArg(m, "candidate_args")
+		}
+		specPath: GetOptStrArg(m, "spec_path")
+		specSha256: GetOptStrArg(m, "spec_sha256")
+	}
+	let res = match verify.RunEquiv(cfg) {
+		.Ok(r) => r
+		.Err(e) => return OakErrToolResult(session.redactor, e)
+	}
+	let candCode = match res.candidateReceipt {
+		.Some(cr) => cr.exitCode
+		.None => -1
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(res.verdict == .Equivalent))
+	out.Set("verdict", json.Value.Str(res.verdict.Name()))
+	out.Set("equivalent", json.Value.Bool(res.verdict == .Equivalent))
+	out.Set("failure_id", json.Value.Str(res.failureId))
+	out.Set("summary", json.Value.Str(res.summary))
+	out.Set("baseline_exit_code", json.Value.Int(res.baselineReceipt.exitCode))
+	out.Set("candidate_exit_code", json.Value.Int(candCode))
+	RedactedOkResult(session.redactor, json.Value.Obj(out))
+}
+
+fun HandleOakboxShrink(session: OakboxMcpSession, args: json.Value) -> mcp.ToolResult {
+	let m = ArgsObj(args)
+	let cfg = verify.ShrinkConfig{
+		baseWorldDir: GetStrArg(m, "base_world", "")
+		workRootDir: GetStrArg(m, "work_dir", "")
+		tracePath: GetStrArg(m, "trace_path", "")
+		command: verify.CommandSpec{ program: GetStrArg(m, "program", ""); args: GetStrListArg(m, "args") }
+		seed: GetIntArg(m, "seed", 0)
+		retries: GetIntArg(m, "retries", 1)
+		maxProbes: GetIntArg(m, "max_probes", verify.SHRINK_MAX_PROBES)
+		maxDurationMs: GetIntArg(m, "max_duration_ms", verify.SHRINK_DEFAULT_MAX_DURATION_MS)
+		specPath: GetOptStrArg(m, "spec_path")
+		specSha256: GetOptStrArg(m, "spec_sha256")
+	}
+	let res = match verify.ShrinkTrace(cfg) {
+		.Ok(r) => r
+		.Err(e) => return OakErrToolResult(session.redactor, e)
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("target_failure_id", json.Value.Str(res.targetFailureId))
+	out.Set("original_len", json.Value.Int(res.originalLen))
+	out.Set("minimized_len", json.Value.Int(res.minimizedLen))
+	out.Set("minimized_json", json.Value.Str(res.minimizedJson))
+	out.Set("probes_executed", json.Value.Int(res.probesExecuted))
+	out.Set("is_one_minimal", json.Value.Bool(res.isOneMinimal))
+	out.Set("budget_exhausted", json.Value.Bool(res.budgetExhausted))
+	out.Set("elapsed_ms", json.Value.Int(res.elapsedMs))
+	RedactedOkResult(session.redactor, json.Value.Obj(out))
+}
+
+fun HandleOakboxBisect(session: OakboxMcpSession, args: json.Value) -> mcp.ToolResult {
+	let m = ArgsObj(args)
+	let histPath = GetStrArg(m, "history_path", "")
+	let specPath = GetStrArg(m, "spec_path", "")
+	let histSha = GetOptStrArg(m, "history_sha256")
+	let specSha = GetOptStrArg(m, "spec_sha256")
+	let baseOpt = GetOptStrArg(m, "baseline_world")
+
+	let hist = match verify.LoadPinnedHistory(histPath, histSha) {
+		.Ok(h) => h
+		.Err(e) => return OakErrToolResult(session.redactor, e)
+	}
+	let spec = match verify.LoadPinnedSpec(specPath, specSha) {
+		.Ok(s) => s
+		.Err(e) => return OakErrToolResult(session.redactor, e)
+	}
+	let res = match verify.BisectHistory(hist, spec, baseOpt) {
+		.Ok(r) => r
+		.Err(e) => return OakErrToolResult(session.redactor, e)
+	}
+	let lastGoodId = match res.lastGood {
+		.Some(r) => r.id
+		.None => ""
+	}
+	let firstBadId = match res.firstBad {
+		.Some(r) => r.id
+		.None => ""
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(res.verdict == .Exact))
+	out.Set("verdict", json.Value.Str(res.verdict.Name()))
+	out.Set("last_good_index", json.Value.Int(res.lastGoodIndex))
+	out.Set("first_bad_index", json.Value.Int(res.firstBadIndex))
+	out.Set("last_good_id", json.Value.Str(lastGoodId))
+	out.Set("first_bad_id", json.Value.Str(firstBadId))
+	out.Set("failure_id", json.Value.Str(res.failureId))
+	out.Set("reason", json.Value.Str(res.reason))
+	out.Set("probe_count", json.Value.Int(res.probes.Len()))
+	RedactedOkResult(session.redactor, json.Value.Obj(out))
+}

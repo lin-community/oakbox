@@ -1,0 +1,477 @@
+//! Format-specific semantic diff helpers: RFC 6901 JSON Pointer, PNG pixel diff (`image`),
+//! TOML->JSON bridge, and safe world directory traversal (`oakbox.verify`).
+
+import image
+import oakbox.kernel
+import oakbox.world
+import std.fs
+import std.json
+import std.strings
+import toml
+
+const DIFF_MAX_PATH_LEN: I64 = 1024
+
+/// Result of comparing two PNG images pixel-by-pixel.
+pub struct PngDiffResult {
+	pub identical: Bool
+	pub dimensionMismatch: Bool
+	pub expectedWidth: I64
+	pub expectedHeight: I64
+	pub actualWidth: I64
+	pub actualHeight: I64
+	pub totalPixels: I64
+	pub changedPixels: I64
+	pub diffRatio: F64
+	pub firstX: I64 = -1
+	pub firstY: I64 = -1
+	pub summary: String
+}
+
+/// Compares two decoded `std.json.Value` trees and returns RFC 6901 JSON Pointer diffs.
+pub fun DiffJsonValues(
+	expected: json.Value,
+	actual: json.Value,
+	kind: DiffKind,
+	path: String,
+) -> List[FirstDifference] {
+	let out: List[FirstDifference] = []
+	DiffJsonRec(expected, actual, "", kind, path, out, 256)
+	out
+}
+
+/// Decodes and diffs two PNG images via `lin-community/image`.
+pub fun DiffPngBytes(
+	expectedBytes: List[U8],
+	actualBytes: List[U8],
+	maxDiffRatio: F64,
+) -> PngDiffResult ! world.OakError {
+	let imgA = match image.DecodePng(expectedBytes) {
+		.Ok(im) => im
+		.Err(e) => return .Err(world.OakError.New(.InvalidInput, "png decode expected failed: " + e))
+	}
+	let imgB = match image.DecodePng(actualBytes) {
+		.Ok(im) => im
+		.Err(e) => return .Err(world.OakError.New(.InvalidInput, "png decode actual failed: " + e))
+	}
+	if imgA.width != imgB.width || imgA.height != imgB.height {
+		return .Ok(PngDiffResult{
+			identical: false
+			dimensionMismatch: true
+			expectedWidth: imgA.width
+			expectedHeight: imgA.height
+			actualWidth: imgB.width
+			actualHeight: imgB.height
+			totalPixels: imgA.width * imgA.height
+			changedPixels: imgA.width * imgA.height
+			diffRatio: 1.0
+			summary: "PNG dimension mismatch: " + imgA.width.ToString() + "x" + imgA.height.ToString() +
+				" vs " + imgB.width.ToString() + "x" + imgB.height.ToString()
+		})
+	}
+	let total = imgA.width * imgA.height
+	var changed: I64 = 0
+	var firstX: I64 = -1
+	var firstY: I64 = -1
+	var y: I64 = 0
+	for y < imgA.height {
+		var x: I64 = 0
+		for x < imgA.width {
+			let idx = (y * imgA.width + x) * 4
+			let same = imgA.pixels[idx] == imgB.pixels[idx] &&
+				imgA.pixels[idx + 1] == imgB.pixels[idx + 1] &&
+				imgA.pixels[idx + 2] == imgB.pixels[idx + 2] &&
+				imgA.pixels[idx + 3] == imgB.pixels[idx + 3]
+			if !same {
+				if firstX < 0 {
+					firstX = x
+					firstY = y
+				}
+				changed += 1
+			}
+			x += 1
+		}
+		y += 1
+	}
+	let ratio: F64 = if total > 0 {
+		changed as F64 / total as F64
+	} else {
+		0.0
+	}
+	let tol = if maxDiffRatio < 0.0 {
+		0.0
+	} else {
+		maxDiffRatio
+	}
+	let ok = ratio <= tol
+	let summary = if ok {
+		"PNG within tolerance (" + changed.ToString() + "/" + total.ToString() + " pixels)"
+	} else {
+		"PNG pixel diff at (" + firstX.ToString() + "," + firstY.ToString() + "): " +
+			changed.ToString() + "/" + total.ToString() + " pixels (ratio=" +
+			json.Value.Float(ratio).Stringify() + ")"
+	}
+	.Ok(PngDiffResult{
+		identical: ok
+		dimensionMismatch: false
+		expectedWidth: imgA.width
+		expectedHeight: imgA.height
+		actualWidth: imgB.width
+		actualHeight: imgB.height
+		totalPixels: total
+		changedPixels: changed
+		diffRatio: ratio
+		firstX: firstX
+		firstY: firstY
+		summary: summary
+	})
+}
+
+/// Resolves an RFC 6901 JSON Pointer (`""`, `"/a/b"`, `"/arr/0"`) against `root`.
+pub fun ResolveJsonPointer(root: json.Value, pointer: String) -> ?json.Value {
+	if pointer.Len() == 0 {
+		return .Some(root)
+	}
+	if pointer.ByteAt(0) != b'/' {
+		return .None
+	}
+	let tail = String.FromBytes(pointer.Bytes()[1..pointer.Len()])
+	let segs = tail.Split("/")
+	var cur = root
+	for rawSeg in segs {
+		let seg = UnescapeJsonPointerToken(rawSeg)
+		match cur {
+			.Obj(m) => {
+				match m.Get(seg) {
+					.Some(next) => cur = next
+					.None => return .None
+				}
+			}
+			.Arr(a) => {
+				match I64.Parse(seg) {
+					.Some(idx) => {
+						if idx < 0 || idx >= a.Len() {
+							return .None
+						}
+						cur = a[idx]
+					}
+					.None => return .None
+				}
+			}
+			_ => return .None
+		}
+	}
+	.Some(cur)
+}
+
+/// Converts a `toml.Value` into a canonical `std.json.Value`.
+pub fun TomlToJson(v: toml.Value) -> json.Value {
+	match v {
+		.Str(s) => json.Value.Str(s)
+		.Int(n) => json.Value.Int(n)
+		.Float(f) => {
+			if f == f && f != 1.0 / 0.0 && f != -1.0 / 0.0 {
+				json.Value.Float(f)
+			} else {
+				json.Value.Null
+			}
+		}
+		.Bool(b) => json.Value.Bool(b)
+		.Datetime(s) => json.Value.Str(s)
+		.Array(items) => {
+			let arr: List[json.Value] = List[json.Value].WithCapacity(items.Len())
+			for it in items {
+				arr.Push(TomlToJson(it))
+			}
+			json.Value.Arr(arr)
+		}
+		.Table(m) => {
+			let obj: Map[String, json.Value] = [:]
+			for k, mv in m {
+				obj.Set(k, TomlToJson(mv))
+			}
+			json.Value.Obj(obj)
+		}
+	}
+}
+
+fun DiffJsonRec(
+	a: json.Value,
+	b: json.Value,
+	pointer: String,
+	kind: DiffKind,
+	path: String,
+	out: List[FirstDifference],
+	cap: I64,
+) {
+	if out.Len() >= cap {
+		return
+	}
+	match a {
+		.Obj(ma) => {
+			if let .Obj(mb) = b {
+				let keySet: Map[String, Bool] = [:]
+				for k, _ in ma {
+					keySet.Set(k, true)
+				}
+				for k, _ in mb {
+					keySet.Set(k, true)
+				}
+				var keys: List[String] = []
+				for k, _ in keySet {
+					keys.Push(k)
+				}
+				world.SortStrings(var keys)
+				for k in keys {
+					if out.Len() >= cap {
+						return
+					}
+					let childPtr = pointer + "/" + EscapeJsonPointerToken(k)
+					match ma.Get(k) {
+						.None => {
+							let bv = mb.Get(k) ?? json.Value.Null
+							out.Push(FirstDifference{
+								kind: kind
+								path: path
+								pointer: childPtr
+								summary: "unexpected key at " + childPtr
+								expected: "<absent>"
+								actual: kernel.CanonicalJsonString(bv)
+							})
+						}
+						.Some(av) => {
+							match mb.Get(k) {
+								.None => {
+									out.Push(FirstDifference{
+										kind: kind
+										path: path
+										pointer: childPtr
+										summary: "missing key at " + childPtr
+										expected: kernel.CanonicalJsonString(av)
+										actual: "<absent>"
+									})
+								}
+								.Some(bv) => DiffJsonRec(av, bv, childPtr, kind, path, out, cap)
+							}
+						}
+					}
+				}
+				return
+			}
+		}
+		.Arr(aa) => {
+			if let .Arr(ab) = b {
+				let maxN = if aa.Len() > ab.Len() {
+					aa.Len()
+				} else {
+					ab.Len()
+				}
+				var i: I64 = 0
+				for i < maxN {
+					if out.Len() >= cap {
+						return
+					}
+					let childPtr = pointer + "/" + i.ToString()
+					if i >= aa.Len() {
+						out.Push(FirstDifference{
+							kind: kind
+							path: path
+							pointer: childPtr
+							summary: "extra array element at " + childPtr
+							expected: "<absent>"
+							actual: kernel.CanonicalJsonString(ab[i])
+						})
+					} else if i >= ab.Len() {
+						out.Push(FirstDifference{
+							kind: kind
+							path: path
+							pointer: childPtr
+							summary: "missing array element at " + childPtr
+							expected: kernel.CanonicalJsonString(aa[i])
+							actual: "<absent>"
+						})
+					} else {
+						DiffJsonRec(aa[i], ab[i], childPtr, kind, path, out, cap)
+					}
+					i += 1
+				}
+				return
+			}
+		}
+		_ => {}
+	}
+	let ca = kernel.CanonicalJsonString(a)
+	let cb = kernel.CanonicalJsonString(b)
+	if ca != cb {
+		out.Push(FirstDifference{
+			kind: kind
+			path: path
+			pointer: pointer
+			summary: "value mismatch at " + (if pointer.Len() == 0 { "/" } else { pointer })
+			expected: ca
+			actual: cb
+		})
+	}
+}
+
+fun EscapeJsonPointerToken(tok: String) -> String {
+	let sb = StringBuilder.WithCapacity(tok.Len() + 4)
+	var i: I64 = 0
+	for i < tok.Len() {
+		let b = tok.ByteAt(i)
+		if b == b'~' {
+			sb.Append("~0")
+		} else if b == b'/' {
+			sb.Append("~1")
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun UnescapeJsonPointerToken(tok: String) -> String {
+	let sb = StringBuilder.WithCapacity(tok.Len())
+	var i: I64 = 0
+	for i < tok.Len() {
+		let b = tok.ByteAt(i)
+		if b == b'~' && i + 1 < tok.Len() {
+			let next = tok.ByteAt(i + 1)
+			if next == b'1' {
+				sb.AppendByte(b'/')
+				i += 2
+				continue
+			}
+			if next == b'0' {
+				sb.AppendByte(b'~')
+				i += 2
+				continue
+			}
+		}
+		sb.AppendByte(b)
+		i += 1
+	}
+	sb.Build()
+}
+
+fun TraceEventsToJson(events: List[world.TraceEvent]) -> json.Value {
+	let arr: List[json.Value] = List[json.Value].WithCapacity(events.Len())
+	for ev in events {
+		match json.Parse(ev.EncodeLine()) {
+			.Ok(v) => arr.Push(v)
+			.Err(_) => arr.Push(json.Value.Str(ev.detail))
+		}
+	}
+	json.Value.Arr(arr)
+}
+
+fun CollectWorldFiles(rootDir: String) -> Map[String, Bool] ! world.OakError {
+	let clean = TrimEndSlash(rootDir)
+	let meta = match fs.Lstat(clean) {
+		.Ok(m) => m
+		.Err(e) => return .Err(world.OakError.New(.NotFound, "world dir not found: " + e.ToString()))
+	}
+	if meta.isSymlink {
+		return .Err(world.OakError.New(.SymlinkRejected, "world dir cannot be a symlink"))
+	}
+	if !meta.isDir {
+		return .Err(world.OakError.New(.InvalidPath, "world path is not a directory"))
+	}
+	let out: Map[String, Bool] = [:]
+	try WalkWorldDir(clean, "", out)
+	.Ok(out)
+}
+
+fun WalkWorldDir(rootDir: String, relPrefix: String, out: Map[String, Bool]) -> Unit ! world.OakError {
+	let curDir = if relPrefix.Len() == 0 {
+		rootDir
+	} else {
+		JoinDirRel(rootDir, relPrefix)
+	}
+	let names = match fs.ListEntries(curDir) {
+		.Ok(l) => l
+		.Err(e) => return .Err(world.OakError.New(.IoError, "list dir failed: " + e.ToString()))
+	}
+	var sorted = names
+	world.SortStrings(var sorted)
+	for name in sorted {
+		if name == "." || name == ".." {
+			continue
+		}
+		let rel = if relPrefix.Len() == 0 {
+			name
+		} else {
+			relPrefix + "/" + name
+		}
+		_ = try world.ValidateRelPath(rel, DIFF_MAX_PATH_LEN)
+		let full = JoinDirRel(rootDir, rel)
+		let meta = match fs.Lstat(full) {
+			.Ok(m) => m
+			.Err(e) => return .Err(world.OakError.New(.IoError, "lstat failed: " + e.ToString()))
+		}
+		if meta.isSymlink {
+			return .Err(world.OakError.New(.SymlinkRejected, "symlink rejected in world: " + rel))
+		}
+		if meta.isDir {
+			try WalkWorldDir(rootDir, rel, out)
+		} else if meta.isFile {
+			out.Set(rel, true)
+		}
+	}
+	.Ok(.())
+}
+
+fun IsSqliteSidecarOfPresentDb(rel: String, filesA: Map[String, Bool], filesB: Map[String, Bool]) -> Bool {
+	if rel.EndsWith("-wal") || rel.EndsWith("-shm") {
+		let base = String.FromBytes(rel.Bytes()[0..rel.Len() - 4])
+		if filesA.Get(base) != .None || filesB.Get(base) != .None {
+			return true
+		}
+	}
+	false
+}
+
+fun BytesEqual(a: Slice[U8], b: Slice[U8]) -> Bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < a.Len() {
+		if a[i] != b[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun FirstByteDiffOffset(a: Slice[U8], b: Slice[U8]) -> I64 {
+	let minLen = if a.Len() < b.Len() { a.Len() } else { b.Len() }
+	var i: I64 = 0
+	for i < minLen {
+		if a[i] != b[i] {
+			return i
+		}
+		i += 1
+	}
+	minLen
+}
+
+fun TrimEndSlash(p: String) -> String {
+	var end = p.Len()
+	for end > 1 && p.ByteAt(end - 1) == b'/' {
+		end -= 1
+	}
+	if end == p.Len() {
+		return p
+	}
+	String.FromBytes(p.Bytes()[0..end])
+}
+
+fun JoinDirRel(base: String, rel: String) -> String {
+	let clean = TrimEndSlash(base)
+	if clean == "/" {
+		return "/" + rel
+	}
+	clean + "/" + rel
+}

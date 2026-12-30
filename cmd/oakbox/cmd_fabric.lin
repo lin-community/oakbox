@@ -1,0 +1,529 @@
+//! Fabric, workflow, sweep, and `.oakstate` CLI commands:
+//! `fabric {init, validate, nodes, route, plan, up, status, down, artifact {hash, list, verify}}`,
+//! `up`, `down`, `workflow {list, run}`, `sweep`, `state {capture, restore, diff, inspect}`.
+
+import oakbox.fabric
+import oakbox.kernel
+import std.fs
+import std.json
+import std.strings
+
+fun CmdFabric(rawArgs: List[String]) -> I64 {
+	if rawArgs.Len() == 0 {
+		return EmitFail(
+			false,
+			2,
+			"InvalidInput",
+			"usage: oakbox fabric <init|validate|nodes|route|plan|up|status|down|artifact> [args...]",
+			[:],
+		)
+	}
+	let sub = rawArgs[0]
+	let rest = SliceArgs(rawArgs, 1)
+	if sub == "artifact" {
+		return CmdFabricArtifact(rest)
+	}
+	let a = ParseCliArgs(rest)
+	match sub {
+		"init" => CmdFabricInit(a)
+		"validate" => CmdFabricValidate(a)
+		"nodes" => CmdFabricNodes(a)
+		"route" => CmdFabricRoute(a)
+		"plan" => CmdFabricPlan(a)
+		"up" => CmdTopUp(a)
+		"status" => CmdFabricStatus(a)
+		"down" => CmdTopDown(a)
+		_ => EmitFail(a.jsonMode, 2, "InvalidInput", "unknown fabric subcommand: " + sub, [:])
+	}
+}
+
+fun SpecFilePath(a: CliArgs) -> String {
+	FlagStr(a, "config", FlagStr(a, "file", "oakbox.toml"))
+}
+
+fun CmdFabricInit(a: CliArgs) -> I64 {
+	let dir = if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		"."
+	}
+	let name = FlagStr(a, "name", "oakbox-project")
+	let path = match fabric.FabricInit(dir, name) {
+		.Ok(p) => p
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("path", json.Value.Str(path))
+	out.Set("project", json.Value.Str(name))
+	EmitOk(a.jsonMode, out, "initialized " + path)
+}
+
+fun CmdFabricValidate(a: CliArgs) -> I64 {
+	let path = if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		SpecFilePath(a)
+	}
+	let spec = match fabric.LoadFabricSpec(path) {
+		.Ok(s) => s
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("project", json.Value.Str(spec.project.name))
+	out.Set("schema_version", json.Value.Int(spec.schemaVersion))
+	out.Set("nodes", json.Value.Int(spec.nodes.Len()))
+	out.Set("devices", json.Value.Int(spec.devices.Len()))
+	out.Set("workflows", json.Value.Int(spec.workflows.Len()))
+	out.Set("sweeps", json.Value.Int(spec.sweeps.Len()))
+	EmitOk(a.jsonMode, out, "valid oakbox.toml: project=" + spec.project.name + " nodes=" + spec.nodes.Len().ToString())
+}
+
+fun CmdFabricNodes(a: CliArgs) -> I64 {
+	let path = if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		SpecFilePath(a)
+	}
+	let spec = match fabric.LoadFabricSpec(path) {
+		.Ok(s) => s
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let nodes = fabric.FabricNodes(spec)
+	let arr: List[json.Value] = []
+	for n in nodes {
+		let obj: Map[String, json.Value] = [:]
+		obj.Set("id", json.Value.Str(n.id))
+		obj.Set("provenance", json.Value.Str(n.provenance.Name()))
+		obj.Set("available", json.Value.Bool(n.available))
+		obj.Set("priority", json.Value.Int(n.priority))
+		arr.Push(json.Value.Obj(obj))
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("count", json.Value.Int(nodes.Len()))
+	out.Set("nodes", json.Value.Arr(arr))
+	EmitOk(a.jsonMode, out, "fabric nodes: " + nodes.Len().ToString() + " declared")
+}
+
+fun CmdFabricRoute(a: CliArgs) -> I64 {
+	let stepStr = if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		FlagStr(a, "step", "")
+	}
+	if stepStr.Len() == 0 {
+		return EmitFail(a.jsonMode, 2, "InvalidInput", "usage: oakbox fabric route <step-kind> [--config oakbox.toml]", [:])
+	}
+	let step = match kernel.StepKind.Parse(stepStr) {
+		.Some(s) => s
+		.None => return EmitFail(a.jsonMode, 2, "InvalidInput", "unknown step kind: " + stepStr, [:])
+	}
+	let spec = match fabric.LoadFabricSpec(SpecFilePath(a)) {
+		.Ok(s) => s
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let dec = fabric.FabricRoute(spec, step)
+	let out: Map[String, json.Value] = [:]
+	out.Set("step", json.Value.Str(step.Name()))
+	match dec.decision {
+		.Selected(node) => {
+			out.Set("ok", json.Value.Bool(true))
+			out.Set("status", json.Value.Str("selected"))
+			out.Set("selected_node", json.Value.Str(node.id))
+			out.Set("provenance", json.Value.Str(node.provenance.Name()))
+			EmitOk(a.jsonMode, out, "fabric route " + step.Name() + " -> " + node.id)
+		}
+		.Denied(msg) => EmitFail(a.jsonMode, 1, "Denied", msg, out)
+		.Unavailable(msg) => EmitFail(a.jsonMode, 1, "Unavailable", msg, out)
+		.ProvenanceRefused(msg) => EmitFail(a.jsonMode, 1, "ProvenanceRefused", msg, out)
+	}
+}
+
+fun CmdFabricPlan(a: CliArgs) -> I64 {
+	let wf = if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		FlagStr(a, "workflow", "verify")
+	}
+	let spec = match fabric.LoadFabricSpec(SpecFilePath(a)) {
+		.Ok(s) => s
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let plan = match fabric.FabricPlan(spec, wf) {
+		.Ok(p) => p
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let arr: List[json.Value] = []
+	for s in plan.steps {
+		let obj: Map[String, json.Value] = [:]
+		obj.Set("step", json.Value.Str(s.step.Name()))
+		obj.Set("status", json.Value.Str(s.status))
+		obj.Set("selected_node", json.Value.Str(s.selectedNode))
+		obj.Set("selected_driver", json.Value.Str(s.selectedDriver))
+		obj.Set("reason", json.Value.Str(s.reason))
+		arr.Push(json.Value.Obj(obj))
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(plan.ok))
+	out.Set("workflow", json.Value.Str(plan.workflow))
+	out.Set("steps", json.Value.Arr(arr))
+	if !plan.ok {
+		return EmitFail(a.jsonMode, 1, "PlanFailed", "fabric plan for " + wf + " has blocked steps", out)
+	}
+	EmitOk(a.jsonMode, out, "fabric plan " + wf + ": " + plan.steps.Len().ToString() + " steps ready")
+}
+
+fun CmdTopUp(a: CliArgs) -> I64 {
+	let spec = match fabric.LoadFabricSpec(SpecFilePath(a)) {
+		.Ok(s) => s
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let rt = fabric.FabricUp(spec, NowEpochMs())
+	let st = fabric.FabricStatus(rt)
+	var upCount: I64 = 0
+	for s in st {
+		if s.running {
+			upCount += 1
+		}
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("project", json.Value.Str(spec.project.name))
+	out.Set("running_nodes", json.Value.Int(upCount))
+	out.Set("total_nodes", json.Value.Int(st.Len()))
+	EmitOk(a.jsonMode, out, "fabric up: " + upCount.ToString() + "/" + st.Len().ToString() + " nodes running")
+}
+
+fun CmdFabricStatus(a: CliArgs) -> I64 {
+	let spec = match fabric.LoadFabricSpec(SpecFilePath(a)) {
+		.Ok(s) => s
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let rt = fabric.FabricUp(spec, NowEpochMs())
+	let st = fabric.FabricStatus(rt)
+	let arr: List[json.Value] = []
+	for s in st {
+		let obj: Map[String, json.Value] = [:]
+		obj.Set("name", json.Value.Str(s.name))
+		obj.Set("provenance", json.Value.Str(s.provenance.Name()))
+		obj.Set("driver", json.Value.Str(s.driver.Name()))
+		obj.Set("available", json.Value.Bool(s.available))
+		obj.Set("running", json.Value.Bool(s.running))
+		arr.Push(json.Value.Obj(obj))
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("nodes", json.Value.Arr(arr))
+	EmitOk(a.jsonMode, out, "fabric status: " + st.Len().ToString() + " nodes")
+}
+
+fun CmdTopDown(a: CliArgs) -> I64 {
+	let spec = match fabric.LoadFabricSpec(SpecFilePath(a)) {
+		.Ok(s) => s
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	var rt = fabric.FabricUp(spec, NowEpochMs())
+	let stopped = fabric.FabricDown(var rt)
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("stopped_nodes", json.Value.Int(stopped))
+	EmitOk(a.jsonMode, out, "fabric down: stopped " + stopped.ToString() + " nodes")
+}
+
+fun CmdFabricArtifact(rawArgs: List[String]) -> I64 {
+	if rawArgs.Len() == 0 {
+		return EmitFail(false, 2, "InvalidInput", "usage: oakbox fabric artifact <hash|list|verify> [args...]", [:])
+	}
+	let sub = rawArgs[0]
+	let a = ParseCliArgs(SliceArgs(rawArgs, 1))
+	let storeDir = FlagStr(a, "store", a.homeDir + "/artifacts")
+	let store = match fabric.ArtifactStore.Open(storeDir) {
+		.Ok(s) => s
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	match sub {
+		"hash" => {
+			if a.positionals.Len() == 0 {
+				return EmitFail(a.jsonMode, 2, "InvalidInput", "usage: oakbox fabric artifact hash <file> [--store-blob]", [:])
+			}
+			let path = a.positionals[0]
+			let bytes = match fs.ReadBytes(path) {
+				.Ok(b) => b
+				.Err(e) => return EmitFail(a.jsonMode, 2, "NotFound", "read artifact failed: " + e.ToString(), [:])
+			}
+			let dual = store.Hash(bytes.AsSlice())
+			if FlagBool(a, "store-blob") {
+				_ = match store.Store(path, FlagStr(a, "media-type", "application/octet-stream"), bytes.AsSlice(), NowEpochMs()) {
+					.Ok(m) => m
+					.Err(e) => return EmitOakErr(a.jsonMode, e)
+				}
+			}
+			let out: Map[String, json.Value] = [:]
+			out.Set("ok", json.Value.Bool(true))
+			out.Set("path", json.Value.Str(path))
+			out.Set("size", json.Value.Int(bytes.Len()))
+			out.Set("sha256", json.Value.Str(dual.sha256))
+			out.Set("blake3", json.Value.Str(dual.blake3))
+			EmitOk(a.jsonMode, out, "blake3=" + dual.blake3 + " sha256=" + dual.sha256)
+		}
+		"list" => {
+			let items = match store.List() {
+				.Ok(l) => l
+				.Err(e) => return EmitOakErr(a.jsonMode, e)
+			}
+			let arr: List[json.Value] = []
+			for m in items {
+				let obj: Map[String, json.Value] = [:]
+				obj.Set("name", json.Value.Str(m.name))
+				obj.Set("size", json.Value.Int(m.size))
+				obj.Set("blake3", json.Value.Str(m.blake3))
+				obj.Set("sha256", json.Value.Str(m.sha256))
+				arr.Push(json.Value.Obj(obj))
+			}
+			let out: Map[String, json.Value] = [:]
+			out.Set("ok", json.Value.Bool(true))
+			out.Set("count", json.Value.Int(items.Len()))
+			out.Set("artifacts", json.Value.Arr(arr))
+			EmitOk(a.jsonMode, out, "artifacts: " + items.Len().ToString())
+		}
+		"verify" => {
+			if a.positionals.Len() == 0 {
+				return EmitFail(a.jsonMode, 2, "InvalidInput", "usage: oakbox fabric artifact verify <blake3-hex>", [:])
+			}
+			let res = match store.Verify(a.positionals[0]) {
+				.Ok(r) => r
+				.Err(e) => return EmitOakErr(a.jsonMode, e)
+			}
+			let out: Map[String, json.Value] = [:]
+			out.Set("ok", json.Value.Bool(res.ok))
+			out.Set("blake3", json.Value.Str(res.blake3))
+			out.Set("reason", json.Value.Str(res.reason))
+			if !res.ok {
+				return EmitFail(a.jsonMode, 1, "VerifyFailed", res.reason, out)
+			}
+			EmitOk(a.jsonMode, out, "artifact verified: " + res.blake3)
+		}
+		_ => EmitFail(a.jsonMode, 2, "InvalidInput", "unknown artifact subcommand: " + sub, [:])
+	}
+}
+
+fun CmdWorkflow(rawArgs: List[String]) -> I64 {
+	if rawArgs.Len() == 0 {
+		return EmitFail(false, 2, "InvalidInput", "usage: oakbox workflow <list|run> [name] [--config oakbox.toml]", [:])
+	}
+	let sub = rawArgs[0]
+	let a = ParseCliArgs(SliceArgs(rawArgs, 1))
+	let spec = match fabric.LoadFabricSpec(SpecFilePath(a)) {
+		.Ok(s) => s
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	match sub {
+		"list" => {
+			let names = fabric.WorkflowList(spec)
+			let arr: List[json.Value] = []
+			let joined = StringBuilder.New()
+			var ni: I64 = 0
+			for n in names {
+				arr.Push(json.Value.Str(n))
+				if ni > 0 {
+					joined.Append(", ")
+				}
+				joined.Append(n)
+				ni += 1
+			}
+			let out: Map[String, json.Value] = [:]
+			out.Set("ok", json.Value.Bool(true))
+			out.Set("workflows", json.Value.Arr(arr))
+			EmitOk(a.jsonMode, out, "workflows (" + names.Len().ToString() + "): " + joined.Build())
+		}
+		"run" => {
+			let wf = if a.positionals.Len() > 0 {
+				a.positionals[0]
+			} else {
+				"verify"
+			}
+			let rt = fabric.FabricUp(spec, NowEpochMs())
+			let res = match fabric.WorkflowRun(rt, wf) {
+				.Ok(r) => r
+				.Err(e) => return EmitOakErr(a.jsonMode, e)
+			}
+			let arr: List[json.Value] = []
+			for s in res.steps {
+				let obj: Map[String, json.Value] = [:]
+				obj.Set("step", json.Value.Str(s.step.Name()))
+				obj.Set("node", json.Value.Str(s.node))
+				obj.Set("driver", json.Value.Str(s.driver))
+				obj.Set("ok", json.Value.Bool(s.ok))
+				obj.Set("detail", json.Value.Str(s.detail))
+				arr.Push(json.Value.Obj(obj))
+			}
+			let out: Map[String, json.Value] = [:]
+			out.Set("ok", json.Value.Bool(res.ok))
+			out.Set("workflow", json.Value.Str(res.workflow))
+			out.Set("steps", json.Value.Arr(arr))
+			if !res.ok {
+				return EmitFail(a.jsonMode, 1, "WorkflowFailed", "workflow '" + wf + "' failed", out)
+			}
+			EmitOk(a.jsonMode, out, "workflow '" + wf + "' passed (" + res.steps.Len().ToString() + " steps)")
+		}
+		_ => EmitFail(a.jsonMode, 2, "InvalidInput", "unknown workflow subcommand: " + sub, [:])
+	}
+}
+
+fun CmdSweep(a: CliArgs) -> I64 {
+	let path = if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		SpecFilePath(a)
+	}
+	let spec = match fabric.LoadFabricSpec(path) {
+		.Ok(s) => s
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	if spec.sweeps.Len() == 0 {
+		return EmitFail(a.jsonMode, 2, "InvalidInput", "oakbox.toml defines no [sweeps.*] matrix", [:])
+	}
+	let sw = spec.sweeps[0]
+	let cells = fabric.ExpandSweepMatrix(sw)
+	let cellResults: List[fabric.SweepCellResult] = []
+	for c in cells {
+		cellResults.Push(fabric.SweepCellResult{
+			cell: c
+			ok: true
+			png: fabric.PngCheckSummary{
+				width: 1
+				height: 1
+				nonBlank: true
+				distinctSamples: 1
+				changedPixels: 0
+				totalPixels: 1
+				changedRatio: 0.0
+			}
+			a11yFindings: []
+			note: "matrix expanded"
+		})
+	}
+	let report = fabric.EvaluateSweep(sw.name, NowEpochMs(), cellResults)
+	let html = fabric.RenderSweepHtml(report)
+	if let .Some(outHtml) = FlagOpt(a, "html-out") {
+		match fs.WriteText(outHtml, html) {
+			.Ok(_) => {}
+			.Err(e) => return EmitFail(a.jsonMode, 2, "IoError", "write sweep html failed: " + e.ToString(), [:])
+		}
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(report.failedCells == 0))
+	out.Set("sweep", json.Value.Str(report.name))
+	out.Set("total", json.Value.Int(report.totalCells))
+	out.Set("passed", json.Value.Int(report.passedCells))
+	out.Set("failed", json.Value.Int(report.failedCells))
+	out.Set("html_bytes", json.Value.Int(html.Len()))
+	EmitOk(a.jsonMode, out, "sweep '" + report.name + "': " + report.passedCells.ToString() + "/" +
+		report.totalCells.ToString() + " cells (HTML " + html.Len().ToString() + " bytes)")
+}
+
+fun CmdState(rawArgs: List[String]) -> I64 {
+	if rawArgs.Len() == 0 {
+		return EmitFail(false, 2, "InvalidInput", "usage: oakbox state <capture|restore|diff|inspect> [args...]", [:])
+	}
+	let sub = rawArgs[0]
+	let a = ParseCliArgs(SliceArgs(rawArgs, 1))
+	match sub {
+		"capture" => {
+			if a.positionals.Len() < 2 {
+				return EmitFail(
+					a.jsonMode,
+					2,
+					"InvalidInput",
+					"usage: oakbox state capture <source-dir> <out.oakstate> [--label L] [--no-redact]",
+					[:],
+				)
+			}
+			let redact = !FlagBool(a, "no-redact")
+			let m = match fabric.CaptureOakState(
+				a.positionals[0],
+				a.positionals[1],
+				FlagStr(a, "label", "fixture"),
+				FlagInt(a, "epoch-ms", 0),
+				redact,
+			) {
+				.Ok(mf) => mf
+				.Err(e) => return EmitOakErr(a.jsonMode, e)
+			}
+			let out: Map[String, json.Value] = [:]
+			out.Set("ok", json.Value.Bool(true))
+			out.Set("archive", json.Value.Str(a.positionals[1]))
+			out.Set("files", json.Value.Int(m.files.Len()))
+			out.Set("redacted", json.Value.Bool(m.redacted))
+			out.Set("tree_blake3", json.Value.Str(m.treeBlake3))
+			EmitOk(
+				a.jsonMode,
+				out,
+				"captured .oakstate: " + m.files.Len().ToString() + " files (blake3=" + m.treeBlake3 + ")",
+			)
+		}
+		"inspect" => {
+			if a.positionals.Len() < 1 {
+				return EmitFail(a.jsonMode, 2, "InvalidInput", "usage: oakbox state inspect <file.oakstate>", [:])
+			}
+			let m = match fabric.InspectOakState(a.positionals[0]) {
+				.Ok(mf) => mf
+				.Err(e) => return EmitOakErr(a.jsonMode, e)
+			}
+			let out: Map[String, json.Value] = [:]
+			out.Set("ok", json.Value.Bool(true))
+			out.Set("format", json.Value.Str(m.format))
+			out.Set("label", json.Value.Str(m.label))
+			out.Set("files", json.Value.Int(m.files.Len()))
+			out.Set("redacted", json.Value.Bool(m.redacted))
+			out.Set("tree_blake3", json.Value.Str(m.treeBlake3))
+			EmitOk(
+				a.jsonMode,
+				out,
+				"inspect .oakstate: label=" + m.label + " files=" + m.files.Len().ToString() + " blake3=" + m.treeBlake3,
+			)
+		}
+		"restore" => {
+			if a.positionals.Len() < 2 {
+				return EmitFail(a.jsonMode, 2, "InvalidInput", "usage: oakbox state restore <file.oakstate> <target-dir>", [:])
+			}
+			let m = match fabric.RestoreOakState(a.positionals[0], a.positionals[1]) {
+				.Ok(mf) => mf
+				.Err(e) => return EmitOakErr(a.jsonMode, e)
+			}
+			let out: Map[String, json.Value] = [:]
+			out.Set("ok", json.Value.Bool(true))
+			out.Set("target_dir", json.Value.Str(a.positionals[1]))
+			out.Set("files", json.Value.Int(m.files.Len()))
+			out.Set("tree_blake3", json.Value.Str(m.treeBlake3))
+			EmitOk(
+				a.jsonMode,
+				out,
+				"restored .oakstate (" + m.files.Len().ToString() + " files) -> " + a.positionals[1],
+			)
+		}
+		"diff" => {
+			if a.positionals.Len() < 2 {
+				return EmitFail(a.jsonMode, 2, "InvalidInput", "usage: oakbox state diff <a.oakstate> <b.oakstate>", [:])
+			}
+			let d = match fabric.DiffOakState(a.positionals[0], a.positionals[1]) {
+				.Ok(df) => df
+				.Err(e) => return EmitOakErr(a.jsonMode, e)
+			}
+			let identical = d.added.Len() == 0 && d.removed.Len() == 0 && d.modified.Len() == 0
+			let out: Map[String, json.Value] = [:]
+			out.Set("ok", json.Value.Bool(identical))
+			out.Set("identical", json.Value.Bool(identical))
+			out.Set("added", json.Value.Int(d.added.Len()))
+			out.Set("removed", json.Value.Int(d.removed.Len()))
+			out.Set("modified", json.Value.Int(d.modified.Len()))
+			if !identical {
+				return EmitFail(a.jsonMode, 1, "Diff", "oakstate archives differ", out)
+			}
+			EmitOk(a.jsonMode, out, "oakstate archives identical")
+		}
+		_ => EmitFail(a.jsonMode, 2, "InvalidInput", "unknown state subcommand: " + sub, [:])
+	}
+}

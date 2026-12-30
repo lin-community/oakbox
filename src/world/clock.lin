@@ -1,0 +1,115 @@
+//! Deterministic `VirtualClock` completely independent of OS wall time (`oakbox.world`).
+//!
+//! Supports `NowMs`, `Tick`, `Freeze`/`Unfreeze`, `SetMs`, and atomic compare-and-swap
+//! `AdvanceIfExpected(expectedMs, deltaMs)` which rejects stale expectations without mutating.
+
+import std.sync
+
+struct VirtualClockState {
+	nowMs: I64
+	frozen: Bool
+}
+
+/// Thread-safe deterministic virtual millisecond clock independent of wall time.
+pub struct VirtualClock {
+	state: sync.RwLock[VirtualClockState]
+}
+
+def VirtualClock {
+	/// Creates a new `VirtualClock` starting at `startMs` (`>= 0`), unfrozen.
+	pub fun New(startMs: I64) -> VirtualClock ! OakError {
+		if startMs < 0 {
+			return .Err(OakError.New(.InvalidInput, "virtual clock start time must be non-negative"))
+		}
+		.Ok(VirtualClock{
+			state: sync.RwLock[VirtualClockState].New(VirtualClockState{ nowMs: startMs; frozen: false })
+		})
+	}
+
+	/// Creates a `VirtualClock` starting at epoch `0` ms, unfrozen.
+	pub fun Zero() -> VirtualClock {
+		VirtualClock{
+			state: sync.RwLock[VirtualClockState].New(VirtualClockState{ nowMs: 0; frozen: false })
+		}
+	}
+
+	/// Returns the current virtual timestamp in milliseconds.
+	pub fun NowMs(self) -> I64 {
+		self.state.WithRead { st => st.nowMs }
+	}
+
+	/// Returns `true` if the clock is currently frozen.
+	pub fun IsFrozen(self) -> Bool {
+		self.state.WithRead { st => st.frozen }
+	}
+
+	/// Freezes the clock so `Tick` and `AdvanceIfExpected` cannot advance virtual time.
+	pub fun Freeze(self) {
+		self.state.WithWrite { st =>
+			st.frozen = true
+			.()
+		}
+	}
+
+	/// Unfreezes the clock, allowing subsequent `Tick` and `AdvanceIfExpected` calls.
+	pub fun Unfreeze(self) {
+		self.state.WithWrite { st =>
+			st.frozen = false
+			.()
+		}
+	}
+
+	/// Explicitly sets virtual time to `epochMs` (`>= 0`), even while frozen (for replay/restore).
+	pub fun SetMs(self, epochMs: I64) -> I64 ! OakError {
+		if epochMs < 0 {
+			return .Err(OakError.New(.InvalidInput, "virtual clock epochMs must be non-negative"))
+		}
+		let updated = self.state.WithWrite { st =>
+			st.nowMs = epochMs
+			st.nowMs
+		}
+		.Ok(updated)
+	}
+
+	/// Advances virtual time by `deltaMs` (`>= 0`). Rejects negative deltas and frozen clocks.
+	pub fun Tick(self, deltaMs: I64) -> I64 ! OakError {
+		if deltaMs < 0 {
+			return .Err(OakError.New(.InvalidInput, "virtual clock cannot tick backwards"))
+		}
+		var g = self.state.Write()
+		defer g.Unlock()
+		let st = g.Get()
+		if st.frozen {
+			return .Err(OakError.New(.ClockFrozen, "virtual clock is frozen"))
+		}
+		st.nowMs += deltaMs
+		.Ok(st.nowMs)
+	}
+
+	/// Alias for `Tick(deltaMs)` advancing monotonically when unfrozen.
+	pub fun AdvanceMs(self, deltaMs: I64) -> I64 ! OakError {
+		self.Tick(deltaMs)
+	}
+
+	/// Atomically advances the clock by `deltaMs` ONLY IF the current virtual time equals
+	/// `expectedMs` and the clock is unfrozen. Rejects stale expectations without mutating.
+	pub fun AdvanceIfExpected(self, expectedMs: I64, deltaMs: I64) -> I64 ! OakError {
+		if deltaMs < 0 {
+			return .Err(OakError.New(.InvalidInput, "virtual clock deltaMs must be non-negative"))
+		}
+		var g = self.state.Write()
+		defer g.Unlock()
+		let st = g.Get()
+		if st.frozen {
+			return .Err(OakError.New(.ClockFrozen, "virtual clock is frozen"))
+		}
+		if st.nowMs != expectedMs {
+			return .Err(OakError.New(
+				.StaleClock,
+				"stale virtual clock expectation: expected " + expectedMs.ToString() + ", actual " + st.nowMs.ToString(),
+			))
+		}
+		st.nowMs += deltaMs
+		.Ok(st.nowMs)
+	}
+}

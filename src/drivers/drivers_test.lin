@@ -1,0 +1,247 @@
+//! Unit tests for `oakbox.drivers` (M6).
+
+@file:When(BuildTarget.IS_TEST)
+
+import oakbox.kernel
+import oakbox.world
+import std.fs
+import std.testing
+
+@Test
+fun TestDriverProbeAndRoutingGuardrails(t: ^testing.Test) {
+	let probes = ProbeHostDrivers()
+	t.Assert(probes.Len() >= 7, "expected >= 7 probed tools")
+	var sawAdb = false
+	var sawSimctl = false
+	var sawHdc = false
+	var sawQemu = false
+	for p in probes {
+		t.Assert(p.licensingNotice.Len() > 0, "licensingNotice must be present for " + p.tool)
+		t.Assert(p.limitsNotice.Len() > 0, "limitsNotice must be present for " + p.tool)
+		if p.tool == "adb" {
+			sawAdb = true
+		}
+		if p.tool == "xcrun simctl" {
+			sawSimctl = true
+		}
+		if p.tool == "hdc" {
+			sawHdc = true
+		}
+		if p.tool == "qemu-system-x86_64" {
+			sawQemu = true
+		}
+	}
+	t.Assert(sawAdb && sawSimctl && sawHdc && sawQemu, "expected adb, simctl, hdc, qemu probes")
+
+	let policy = kernel.RoutingPolicy.Default()
+	let linuxOnly = [
+		kernel.NodeDescriptor{
+			id: "emu-1"
+			provenance: .LinuxEmulated
+			available: true
+			priority: 50
+			labels: ["driver": "android"]
+		},
+	]
+	let signDecision = DriverRoute(policy, .Sign, linuxOnly)
+	match signDecision.decision {
+		.ProvenanceRefused(_) => {}
+		_ => t.Fail("sign step must be ProvenanceRefused without AppleHardware node")
+	}
+
+	let withMac = [
+		kernel.NodeDescriptor{
+			id: "emu-1"
+			provenance: .LinuxEmulated
+			available: true
+			priority: 90
+			labels: ["driver": "android"]
+		},
+		kernel.NodeDescriptor{
+			id: "mac-1"
+			provenance: .AppleHardware
+			available: true
+			priority: 10
+			labels: ["driver": "mac-native"]
+		},
+	]
+	let releaseDecision = DriverRoute(policy, .Release, withMac)
+	match releaseDecision.decision {
+		.Selected(node) => t.Equal(node.id, "mac-1")
+		_ => t.Fail("expected AppleHardware selection for release")
+	}
+	t.Equal(releaseDecision.selectedDriver ?? .Local, DriverKind.MacNative)
+}
+
+@Test
+fun TestSafeArgvAndMobileBuilders(t: ^testing.Test) {
+	t.Assert(ValidateSafeArgv("sh", ["-c", "echo hi"]).IsErr(), "shell wrapper must be rejected")
+	t.Assert(ValidateSafeArgv("adb;rm", []).IsErr(), "metacharacters must be rejected")
+	t.Assert(ValidateSafeArgv("adb", ["ok\0bad"]).IsErr(), "NUL byte must be rejected")
+
+	let stopArgv = BuildAdbForceStopArgv("emulator-5554", "com.example.app")
+	t.Assert(stopArgv.IsOk(), "valid adb force-stop argv")
+	t.Assert(BuildAdbForceStopArgv("emu;id", "com.example.app").IsErr(), "unsafe adb serial rejected")
+
+	let snapArgv = BuildAdbSnapshotArgv("emulator-5554", "save", "boot_1")
+	t.Assert(snapArgv.IsOk(), "valid avd snapshot argv")
+	t.Assert(BuildAdbSnapshotArgv("emulator-5554", "exec", "x").IsErr(), "unknown snapshot op rejected")
+
+	let simArgv = BuildSimctlGetAppContainerArgv("ABCD-1234", "com.example.ios")
+	t.Assert(simArgv.IsOk(), "valid simctl argv")
+
+	let hdcArgv = BuildHdcForceStopArgv("127.0.0.1:5555", "com.example.harmony")
+	t.Assert(hdcArgv.IsOk(), "valid hdc argv")
+
+	let adbParsed = ParseAdbDevicesOutput("""
+		List of devices attached
+		emulator-5554	device
+		127.0.0.1:5555	offline
+
+		""")
+	t.Equal(adbParsed.Len(), 2)
+	t.Equal(adbParsed[0].id, "emulator-5554")
+	t.Equal(adbParsed[1].state, "offline")
+
+	let hdcParsed = ParseHdcTargetsOutput("127.0.0.1:8710\n[Empty]\n")
+	t.Equal(hdcParsed.Len(), 1)
+}
+
+@Test
+fun TestLocalDriverLeasedLifecycle(t: ^testing.Test) {
+	let base = t.TempDir()
+	let home = base + "/home"
+	let src = base + "/src"
+	let dst = base + "/dst"
+	_ = fs.EnsureDir(src)
+	_ = fs.EnsureDir(dst)
+	_ = fs.WriteText(src + "/state.json", #"{"ok":true,"n":42}"#)
+
+	let drv = match NewLocalDriver("dev-local-1", home) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("NewLocalDriver failed: " + e.ToString())
+			return
+		}
+	}
+	var journal = match kernel.FileJournal.Open(base + "/lease.journal", "dev-local-1") {
+		.Ok(j) => j
+		.Err(e) => {
+			t.Fail("FileJournal.Open failed: " + e.ToString())
+			return
+		}
+	}
+	let running = kernel.DeviceRuntimeState{ running: true; frozen: false; allEffectsCleared: false }
+	let lease = match drv.AcquireLease(var journal, "runner-a", running, 1000, 5000) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("AcquireLease failed: " + e.ToString())
+			return
+		}
+	}
+	let snap = match drv.Capture(var journal, lease, src, 1200) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Capture failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(kernel.IsValidHex64(snap.worldDigest), "snapshot worldDigest must be 64-char hex")
+	_ = match drv.Teardown(var journal, lease, 1500) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("Teardown failed: " + e.ToString())
+			return
+		}
+	}
+
+	let stoppedCleared = kernel.DeviceRuntimeState{ running: false; frozen: false; allEffectsCleared: true }
+	let offLease = match drv.Restore(var journal, "runner-b", stoppedCleared, snap, dst, 2000, 5000) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("Restore failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(offLease.state, kernel.LeaseState.OfflineRestore)
+	let restoredText = fs.ReadText(dst + "/state.json") ?? ""
+	t.Equal(restoredText, #"{"ok":true,"n":42}"#)
+
+	let reconciled = match drv.Reconcile(var journal, 9000) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("Reconcile failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(reconciled.state, kernel.LeaseState.Free)
+}
+
+@Test
+fun TestQemuVmDriverAndMotionReplay(t: ^testing.Test) {
+	let cfg = VmLaunchConfig{
+		arch: "x86_64"
+		accel: .TcgIcount
+		memoryMb: 512
+		cpus: 1
+		qmpPort: 4455u16
+		icountShift: 3
+		rrLogPath: "run.rr"
+		recordMode: true
+	}
+	let argv = match BuildQemuLaunchArgv(cfg) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("BuildQemuLaunchArgv failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(argv.Len() >= 6, "expected qemu argv flags")
+
+	let badKvm = VmLaunchConfig{
+		arch: "x86_64"
+		accel: .Kvm
+		cpus: 2
+		recordMode: true
+		rrLogPath: "x.rr"
+	}
+	t.Assert(BuildQemuLaunchArgv(badKvm).IsErr(), "KVM + icount RR must be rejected")
+
+	var vm = QemuVmDriver.New("vm-0", "/tmp", cfg, 77u64)
+	t.Assert(vm.StandbyCommand().Contains("stop"), "QMP standby command")
+	t.Assert(vm.WakeCommand().Contains("cont"), "QMP wake command")
+	t.Assert(vm.RegisterSampleCommand().Contains("info registers"), "QMP register sample")
+	_ = vm.RecordCheckpoint(100, "0x1000", "rax=1", "boot")
+	var replay = world.IcountLedger.New("vm-0", 77u64)
+	_ = replay.RecordStep(100, "0x1000", "rax=1", "boot")
+	match vm.VerifyReplay(replay) {
+		.Matched(n) => t.Equal(n, 1)
+		_ => t.Fail("expected Matched replay outcome")
+	}
+
+	let stillJson = match BuildPresetMotionJson(.Stillness, 4) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("stillness json failed: " + e.ToString())
+			return
+		}
+	}
+	let stillRes = match PlayMotion(stillJson, 0, "emulator-5554") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("PlayMotion stillness failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(stillRes.profile, MotionProfile.Stillness)
+	t.Assert(stillRes.accelMagnitude > 9.7 && stillRes.accelMagnitude < 9.9, "gravity magnitude ~9.81")
+
+	let tiltJson = BuildPresetMotionJson(.Tilt, 5) ?? ""
+	let tiltRes = PlayMotion(tiltJson, 4, "emulator-5554")
+	t.Assert(tiltRes.IsOk(), "PlayMotion tilt ok")
+
+	let walkJson = BuildPresetMotionJson(.Walk, 6) ?? ""
+	let walkRes = PlayMotion(walkJson, 3, "emulator-5554")
+	t.Assert(walkRes.IsOk(), "PlayMotion walk ok")
+	t.Assert(PlayMotion(walkJson, 99, "emulator-5554").IsErr(), "out-of-range step rejected")
+}

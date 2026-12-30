@@ -1,0 +1,512 @@
+//! Content-addressed `WorldStore` under `OAKBOX_HOME` (`oakbox.world`).
+//!
+//! - `Snap(dir, epochMs)` seals `<digest>.oakworld` manifest (ordered paths, modes, sizes,
+//!   SHA-256 + BLAKE3, `epoch_ms`) + CAS blobs.
+//! - `Fork(digest, label)` creates a writable isolated copy under `<home>/forks/<label>`,
+//!   rejecting duplicate labels and keeping the parent snapshot immutable.
+//! - `Restore(digest, targetDir)` verifies integrity and restores cleanly.
+//! - `RecoverStaging()` performs lock-checked cleanup of abandoned staging files.
+//! - Enforces 1 GiB/file, 4 GiB total, 250,000 entries, and fail-closed symlink/traversal guards.
+
+import oakbox.kernel
+import std.fs
+import std.json
+import std.strings
+
+/// Default maximum files per world snapshot (`250,000`).
+pub const DEFAULT_MAX_WORLD_ENTRIES: I64 = 250_000
+
+/// Default maximum single-file byte limit (`1 GiB`).
+pub const DEFAULT_MAX_WORLD_FILE_BYTES: I64 = 1_073_741_824
+
+/// Default maximum cumulative snapshot byte limit (`4 GiB`).
+pub const DEFAULT_MAX_WORLD_TOTAL_BYTES: I64 = 4_294_967_296
+
+/// Default maximum relative path length.
+pub const DEFAULT_MAX_WORLD_PATH_LEN: I64 = 1024
+
+/// Resource caps enforced fail-closed by `WorldStore`.
+pub struct WorldLimits {
+	pub maxEntries: I64 = DEFAULT_MAX_WORLD_ENTRIES
+	pub maxFileBytes: I64 = DEFAULT_MAX_WORLD_FILE_BYTES
+	pub maxTotalBytes: I64 = DEFAULT_MAX_WORLD_TOTAL_BYTES
+	pub maxPathLen: I64 = DEFAULT_MAX_WORLD_PATH_LEN
+}
+
+def WorldLimits {
+	/// Returns default `simbox`-parity limits (1 GiB/file, 4 GiB total, 250k entries).
+	pub fun Default() -> WorldLimits {
+		WorldLimits{}
+	}
+}
+
+/// File entry recorded in a sealed `<digest>.oakworld` manifest.
+pub struct WorldFileEntry {
+	pub path: String
+	pub mode: I64 = 420 // 0644
+	pub size: I64
+	pub sha256: String
+	pub blake3: String
+}
+
+/// Immutable sealed `<digest>.oakworld` snapshot manifest.
+pub struct WorldSnapshot {
+	pub digest: String
+	pub epochMs: I64
+	pub totalFiles: I64
+	pub totalBytes: I64
+	pub files: List[WorldFileEntry]
+}
+
+/// Writable isolated fork created by `WorldStore.Fork`.
+pub struct WorldFork {
+	pub label: String
+	pub parentDigest: String
+	pub workDir: String
+	pub manifest: WorldSnapshot
+}
+
+/// Content-addressed world snapshot & fork store rooted under `OAKBOX_HOME`.
+pub struct WorldStore {
+	pub homeDir: String
+	pub limits: WorldLimits
+}
+
+def WorldStore {
+	/// Opens or initializes a `WorldStore` under `homeDir` (`OAKBOX_HOME`) with default limits.
+	pub fun Open(homeDir: String) -> WorldStore ! OakError {
+		WorldStore.OpenWithLimits(homeDir, WorldLimits.Default())
+	}
+
+	/// Opens or initializes a `WorldStore` under `homeDir` with custom `WorldLimits`.
+	pub fun OpenWithLimits(homeDir: String, limits: WorldLimits) -> WorldStore ! OakError {
+		if homeDir.Trim().Len() == 0 {
+			return .Err(OakError.New(.InvalidPath, "OAKBOX_HOME directory cannot be empty"))
+		}
+		if limits.maxEntries <= 0 || limits.maxFileBytes <= 0 || limits.maxTotalBytes <= 0 ||
+				limits.maxPathLen <= 0 {
+			return .Err(OakError.New(.InvalidInput, "WorldLimits must be positive"))
+		}
+		let cleanHome = TrimTrailingSlash(homeDir)
+		match fs.Lstat(cleanHome) {
+			.Ok(meta) => {
+				if meta.isSymlink {
+					return .Err(OakError.New(.SymlinkRejected, "OAKBOX_HOME cannot be a symlink"))
+				}
+				if !meta.isDir {
+					return .Err(OakError.New(.InvalidPath, "OAKBOX_HOME is not a directory"))
+				}
+			}
+			.Err(_) => {
+				match fs.EnsureDir(cleanHome) {
+					.Ok(_) => {}
+					.Err(e) => return .Err(OakError.New(.IoError, "create OAKBOX_HOME failed: " + e.ToString()))
+				}
+			}
+		}
+		for sub in ["blobs", "worlds", "forks", "staging"] {
+			match fs.EnsureDir(JoinPath(cleanHome, sub)) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(OakError.New(.IoError, "create store subdir failed: " + e.ToString()))
+			}
+		}
+		.Ok(WorldStore{ homeDir: cleanHome; limits: limits })
+	}
+
+	fun BlobPath(self, blake3Hex: String) -> String {
+		JoinPath(JoinPath(self.homeDir, "blobs"), blake3Hex)
+	}
+
+	fun WorldPath(self, digest: String) -> String {
+		JoinPath(JoinPath(self.homeDir, "worlds"), digest + ".oakworld")
+	}
+
+	fun ForkPath(self, label: String) -> String {
+		JoinPath(JoinPath(self.homeDir, "forks"), label)
+	}
+
+	fun StagingDir(self) -> String {
+		JoinPath(self.homeDir, "staging")
+	}
+
+	/// Captures `dir` into a sealed `<digest>.oakworld` manifest + content-addressed CAS blobs.
+	pub fun Snap(self, dir: String, epochMs: I64) -> WorldSnapshot ! OakError {
+		if epochMs < 0 {
+			return .Err(OakError.New(.InvalidInput, "epochMs must be non-negative"))
+		}
+		let cleanDir = TrimTrailingSlash(dir)
+		let meta = match fs.Lstat(cleanDir) {
+			.Ok(m) => m
+			.Err(e) => return .Err(OakError.New(.NotFound, "snap dir not found: " + e.ToString()))
+		}
+		if meta.isSymlink {
+			return .Err(OakError.New(.SymlinkRejected, "snap dir cannot be a symlink"))
+		}
+		if !meta.isDir {
+			return .Err(OakError.New(.InvalidPath, "snap dir must be a directory"))
+		}
+		let entries: List[WorldFileEntry] = []
+		var totalBytes: I64 = 0
+		try self.WalkCapture(cleanDir, "", entries, var totalBytes)
+		let sorted = SortFileEntries(entries)
+		let digest = ComputeWorldDigest(epochMs, sorted)
+		let snap = WorldSnapshot{
+			digest: digest
+			epochMs: epochMs
+			totalFiles: sorted.Len()
+			totalBytes: totalBytes
+			files: sorted
+		}
+		try self.SealManifest(snap)
+		.Ok(snap)
+	}
+
+	fun WalkCapture(
+		self,
+		rootDir: String,
+		relPrefix: String,
+		entries: List[WorldFileEntry],
+		var totalBytes: I64,
+	) -> Unit ! OakError {
+		let curDir = if relPrefix.Len() == 0 {
+			rootDir
+		} else {
+			JoinPath(rootDir, relPrefix)
+		}
+		let names = match fs.ListEntries(curDir) {
+			.Ok(list) => list
+			.Err(e) => return .Err(OakError.New(.IoError, "list dir failed: " + e.ToString()))
+		}
+		var sortedNames = names
+		SortStrings(var sortedNames)
+		for name in sortedNames {
+			if name == "." || name == ".." {
+				continue
+			}
+			let rel = if relPrefix.Len() == 0 {
+				name
+			} else {
+				relPrefix + "/" + name
+			}
+			_ = try ValidateRelPath(rel, self.limits.maxPathLen)
+			let full = JoinPath(rootDir, rel)
+			let meta = match fs.Lstat(full) {
+				.Ok(m) => m
+				.Err(e) => return .Err(OakError.New(.IoError, "lstat failed for " + rel + ": " + e.ToString()))
+			}
+			if meta.isSymlink {
+				return .Err(OakError.New(.SymlinkRejected, "symlink rejected during snap: " + rel))
+			}
+			if meta.isDir {
+				try self.WalkCapture(rootDir, rel, entries, var totalBytes)
+				continue
+			}
+			if !meta.isFile {
+				return .Err(OakError.New(.InvalidPath, "unsupported non-regular file: " + rel))
+			}
+			if entries.Len() + 1 > self.limits.maxEntries {
+				return .Err(OakError.New(.LimitExceeded, "world snapshot exceeds maxEntries"))
+			}
+			if meta.size > self.limits.maxFileBytes {
+				return .Err(OakError.New(.LimitExceeded, "file exceeds maxFileBytes: " + rel))
+			}
+			let data = match fs.ReadBytes(full) {
+				.Ok(b) => b
+				.Err(e) => return .Err(OakError.New(.IoError, "read file failed: " + e.ToString()))
+			}
+			if data.Len() > self.limits.maxFileBytes {
+				return .Err(OakError.New(.LimitExceeded, "file bytes exceed maxFileBytes: " + rel))
+			}
+			if data.Len() > self.limits.maxTotalBytes - totalBytes {
+				return .Err(OakError.New(.LimitExceeded, "world snapshot exceeds maxTotalBytes"))
+			}
+			totalBytes += data.Len()
+			let dual = kernel.HashDual(data.AsSlice())
+			let blobPath = self.BlobPath(dual.blake3)
+			if !fs.Exists(blobPath) {
+				try self.WriteFileAtomic(blobPath, data.AsSlice(), "blob-" + dual.blake3)
+			}
+			entries.Push(WorldFileEntry{
+				path: rel
+				mode: 420
+				size: data.Len()
+				sha256: dual.sha256
+				blake3: dual.blake3
+			})
+		}
+		.Ok(.())
+	}
+
+	/// Loads and cryptographically verifies a sealed `<digest>.oakworld` manifest.
+	pub fun Load(self, digest: String) -> WorldSnapshot ! OakError {
+		if !kernel.IsValidHex64(digest) {
+			return .Err(OakError.New(.InvalidPath, "invalid oakworld digest: " + digest))
+		}
+		let p = self.WorldPath(digest)
+		if !fs.Exists(p) {
+			return .Err(OakError.New(.NotFound, "world snapshot not found: " + digest))
+		}
+		let raw = match fs.ReadText(p) {
+			.Ok(s) => s
+			.Err(e) => return .Err(OakError.New(.IoError, "read oakworld manifest failed: " + e.ToString()))
+		}
+		let val = match json.Parse(raw) {
+			.Ok(v) => v
+			.Err(e) => return .Err(OakError.New(.JsonError, "corrupt oakworld manifest: " + e.ToString()))
+		}
+		let storedDigest = match val.GetStr("digest") {
+			.Some(s) => s
+			.None => return .Err(OakError.New(.JsonError, "oakworld manifest missing digest"))
+		}
+		let epochMs = match val.GetInt("epoch_ms") {
+			.Some(n) => n
+			.None => return .Err(OakError.New(.JsonError, "oakworld manifest missing epoch_ms"))
+		}
+		let arr = match val.GetArr("files") {
+			.Some(a) => a
+			.None => return .Err(OakError.New(.JsonError, "oakworld manifest missing files"))
+		}
+		if arr.Len() > self.limits.maxEntries {
+			return .Err(OakError.New(.LimitExceeded, "oakworld manifest exceeds maxEntries"))
+		}
+		let files: List[WorldFileEntry] = List[WorldFileEntry].WithCapacity(arr.Len())
+		var totalBytes: I64 = 0
+		for item in arr {
+			let fpath = match item.GetStr("path") {
+				.Some(s) => s
+				.None => return .Err(OakError.New(.JsonError, "file entry missing path"))
+			}
+			_ = try ValidateRelPath(fpath, self.limits.maxPathLen)
+			let fmode = item.GetInt("mode") ?? 420
+			let fsize = match item.GetInt("size") {
+				.Some(n) => n
+				.None => return .Err(OakError.New(.JsonError, "file entry missing size"))
+			}
+			if fsize < 0 || fsize > self.limits.maxFileBytes {
+				return .Err(OakError.New(.LimitExceeded, "invalid file size in manifest: " + fpath))
+			}
+			let sha = match item.GetStr("sha256") {
+				.Some(h) => h
+				.None => return .Err(OakError.New(.JsonError, "file entry missing sha256"))
+			}
+			let b3 = match item.GetStr("blake3") {
+				.Some(h) => h
+				.None => return .Err(OakError.New(.JsonError, "file entry missing blake3"))
+			}
+			if !kernel.IsValidHex64(sha) || !kernel.IsValidHex64(b3) {
+				return .Err(OakError.New(.JsonError, "invalid file digest in manifest: " + fpath))
+			}
+			if fsize > self.limits.maxTotalBytes - totalBytes {
+				return .Err(OakError.New(.LimitExceeded, "manifest totalBytes exceeds cap"))
+			}
+			totalBytes += fsize
+			files.Push(WorldFileEntry{
+				path: fpath
+				mode: fmode
+				size: fsize
+				sha256: sha
+				blake3: b3
+			})
+		}
+		let sorted = SortFileEntries(files)
+		let recomputed = ComputeWorldDigest(epochMs, sorted)
+		if storedDigest != digest || recomputed != digest {
+			return .Err(OakError.New(.VerifyFailed, "oakworld manifest digest mismatch for " + digest))
+		}
+		.Ok(WorldSnapshot{
+			digest: digest
+			epochMs: epochMs
+			totalFiles: sorted.Len()
+			totalBytes: totalBytes
+			files: sorted
+		})
+	}
+
+	/// Creates a writable isolated copy of sealed snapshot `digest` under `<home>/forks/<label>`.
+	/// Rejects duplicate `label`s and leaves the parent snapshot completely immutable.
+	pub fun Fork(self, digest: String, label: String) -> WorldFork ! OakError {
+		try ValidateLabel(label)
+		let forkDir = self.ForkPath(label)
+		if fs.Exists(forkDir) {
+			return .Err(OakError.New(.AlreadyExists, "fork label already exists: " + label))
+		}
+		let snap = try self.Restore(digest, forkDir)
+		.Ok(WorldFork{
+			label: label
+			parentDigest: digest
+			workDir: forkDir
+			manifest: snap
+		})
+	}
+
+	/// Cleanly restores sealed snapshot `digest` into `targetDir`, verifying every file's
+	/// path, symlink boundary, SHA-256, and BLAKE3 integrity.
+	pub fun Restore(self, digest: String, targetDir: String) -> WorldSnapshot ! OakError {
+		let snap = try self.Load(digest)
+		let cleanTarget = TrimTrailingSlash(targetDir)
+		match fs.Lstat(cleanTarget) {
+			.Ok(meta) => {
+				if meta.isSymlink {
+					return .Err(OakError.New(.SymlinkRejected, "targetDir cannot be a symlink"))
+				}
+				if !meta.isDir {
+					return .Err(OakError.New(.InvalidPath, "targetDir exists and is not a directory"))
+				}
+				let existing = match fs.ListEntries(cleanTarget) {
+					.Ok(l) => l
+					.Err(e) => return .Err(OakError.New(.IoError, "list targetDir failed: " + e.ToString()))
+				}
+				for name in existing {
+					if name == "." || name == ".." {
+						continue
+					}
+					match fs.RemoveAll(JoinPath(cleanTarget, name)) {
+						.Ok(_) => {}
+						.Err(e) => return .Err(OakError.New(.IoError, "clean targetDir failed: " + e.ToString()))
+					}
+				}
+			}
+			.Err(_) => {
+				match fs.EnsureDir(cleanTarget) {
+					.Ok(_) => {}
+					.Err(e) => return .Err(OakError.New(.IoError, "create targetDir failed: " + e.ToString()))
+				}
+			}
+		}
+		for entry in snap.files {
+			_ = try ValidateRelPath(entry.path, self.limits.maxPathLen)
+			try CheckNoSymlinkChain(cleanTarget, entry.path)
+			let bytes = try self.ReadBlobVerified(entry.blake3, entry.sha256)
+			if bytes.Len() != entry.size {
+				return .Err(OakError.New(.VerifyFailed, "blob size mismatch for " + entry.path))
+			}
+			let parentRel = ParentDirOfRel(entry.path)
+			if parentRel.Len() > 0 {
+				match fs.EnsureDir(JoinPath(cleanTarget, parentRel)) {
+					.Ok(_) => {}
+					.Err(e) => return .Err(OakError.New(.IoError, "create parent dir failed: " + e.ToString()))
+				}
+			}
+			match fs.WriteBytes(JoinPath(cleanTarget, entry.path), bytes.AsSlice()) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(OakError.New(.IoError, "restore write failed: " + e.ToString()))
+			}
+		}
+		.Ok(snap)
+	}
+
+	/// Performs lock-checked cleanup of abandoned staging artifacts under `<home>/staging/`.
+	pub fun RecoverStaging(self) -> I64 ! OakError {
+		let stDir = self.StagingDir()
+		if !fs.Exists(stDir) {
+			return .Ok(0)
+		}
+		let entries = match fs.ListEntries(stDir) {
+			.Ok(l) => l
+			.Err(e) => return .Err(OakError.New(.IoError, "list staging dir failed: " + e.ToString()))
+		}
+		var cleaned: I64 = 0
+		for name in entries {
+			if name == "." || name == ".." || name.EndsWith(".lock") {
+				continue
+			}
+			if fs.Exists(JoinPath(stDir, name + ".lock")) {
+				continue
+			}
+			match fs.RemoveAll(JoinPath(stDir, name)) {
+				.Ok(_) => {
+					cleaned += 1
+				}
+				.Err(e) => return .Err(OakError.New(.IoError, "remove staging artifact failed: " + e.ToString()))
+			}
+		}
+		.Ok(cleaned)
+	}
+
+	/// Lists all sealed `.oakworld` snapshot digests in lexicographical order.
+	pub fun List(self) -> List[String] ! OakError {
+		let worldsDir = JoinPath(self.homeDir, "worlds")
+		let entries = match fs.ListWithExt(worldsDir, ".oakworld") {
+			.Ok(l) => l
+			.Err(e) => return .Err(OakError.New(.IoError, "list worlds failed: " + e.ToString()))
+		}
+		var out: List[String] = List[String].WithCapacity(entries.Len())
+		for f in entries {
+			if f.Len() > 9 {
+				out.Push(String.FromBytes(f.Bytes()[0..f.Len() - 9]))
+			}
+		}
+		SortStrings(var out)
+		.Ok(out)
+	}
+
+	/// Reads and verifies a content-addressed blob by its BLAKE3 hex digest.
+	pub fun ReadBlob(self, blake3Hex: String) -> List[U8] ! OakError {
+		if !kernel.IsValidHex64(blake3Hex) {
+			return .Err(OakError.New(.InvalidPath, "invalid blake3 hex"))
+		}
+		let bytes = match fs.ReadBytes(self.BlobPath(blake3Hex)) {
+			.Ok(b) => b
+			.Err(e) => return .Err(OakError.New(.NotFound, "blob not found: " + e.ToString()))
+		}
+		if kernel.Blake3Hex(bytes.AsSlice()) != blake3Hex {
+			return .Err(OakError.New(.VerifyFailed, "blob blake3 mismatch for " + blake3Hex))
+		}
+		.Ok(bytes)
+	}
+
+	/// Reads and verifies a content-addressed blob against both BLAKE3 and SHA-256 digests.
+	pub fun ReadBlobVerified(self, blake3Hex: String, sha256Hex: String) -> List[U8] ! OakError {
+		let bytes = try self.ReadBlob(blake3Hex)
+		if kernel.Sha256Hex(bytes.AsSlice()) != sha256Hex {
+			return .Err(OakError.New(.VerifyFailed, "blob sha256 mismatch for " + blake3Hex))
+		}
+		.Ok(bytes)
+	}
+
+	fun SealManifest(self, snap: WorldSnapshot) -> Unit ! OakError {
+		let obj: Map[String, json.Value] = [:]
+		obj.Set("format", json.Value.Str("oakworld/v1"))
+		obj.Set("digest", json.Value.Str(snap.digest))
+		obj.Set("epoch_ms", json.Value.Int(snap.epochMs))
+		obj.Set("total_files", json.Value.Int(snap.totalFiles))
+		obj.Set("total_bytes", json.Value.Int(snap.totalBytes))
+		let arr: List[json.Value] = List[json.Value].WithCapacity(snap.files.Len())
+		for f in snap.files {
+			let fo: Map[String, json.Value] = [:]
+			fo.Set("path", json.Value.Str(f.path))
+			fo.Set("mode", json.Value.Int(f.mode))
+			fo.Set("size", json.Value.Int(f.size))
+			fo.Set("sha256", json.Value.Str(f.sha256))
+			fo.Set("blake3", json.Value.Str(f.blake3))
+			arr.Push(json.Value.Obj(fo))
+		}
+		obj.Set("files", json.Value.Arr(arr))
+		let content = kernel.CanonicalJsonString(json.Value.Obj(obj)) + "\n"
+		self.WriteFileAtomic(self.WorldPath(snap.digest), content.Bytes(), "manifest-" + snap.digest)
+	}
+
+	fun WriteFileAtomic(self, destPath: String, data: Slice[U8], tag: String) -> Unit ! OakError {
+		let tmpName = tag + ".tmp"
+		let tmpPath = JoinPath(self.StagingDir(), tmpName)
+		let lockPath = JoinPath(self.StagingDir(), tmpName + ".lock")
+		_ = fs.WriteText(lockPath, "locked\n")
+		defer {
+			_ = fs.Remove(lockPath)
+		}
+		match fs.WriteBytes(tmpPath, data) {
+			.Ok(_) => {}
+			.Err(e) => {
+				_ = fs.Remove(tmpPath)
+				return .Err(OakError.New(.IoError, "write staging file failed: " + e.ToString()))
+			}
+		}
+		match fs.Rename(tmpPath, destPath) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => {
+				_ = fs.Remove(tmpPath)
+				.Err(OakError.New(.IoError, "atomic rename failed: " + e.ToString()))
+			}
+		}
+	}
+}

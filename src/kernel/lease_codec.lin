@@ -1,0 +1,163 @@
+//! Checksummed JSON encoding/decoding helpers for `FileJournal` (`oakbox.kernel`).
+
+import std.hash
+import std.json
+
+fun U32ToHex8(v: U32) -> String {
+	let hexChars = "0123456789abcdef"
+	let sb = StringBuilder.WithCapacity(8)
+	var shift: I64 = 28
+	for shift >= 0 {
+		let nib = ((v >> (shift as U32)) & 0xFu32) as I64
+		sb.AppendByte(hexChars.ByteAt(nib))
+		shift -= 4
+	}
+	sb.Build()
+}
+
+fun BuildPayloadJson(
+	seq: I64,
+	deviceId: String,
+	op: String,
+	state: LeaseState,
+	holder: String,
+	revision: I64,
+	generation: I64,
+	tsMs: I64,
+	expiresAtMs: I64,
+	cooldownUntilMs: I64,
+	prevSha256: String,
+) -> String {
+	let obj: Map[String, json.Value] = [:]
+	obj.Set("seq", json.Value.Int(seq))
+	obj.Set("device_id", json.Value.Str(deviceId))
+	obj.Set("op", json.Value.Str(op))
+	obj.Set("state", json.Value.Str(state.Name()))
+	obj.Set("holder", json.Value.Str(holder))
+	obj.Set("revision", json.Value.Int(revision))
+	obj.Set("generation", json.Value.Int(generation))
+	obj.Set("ts_ms", json.Value.Int(tsMs))
+	obj.Set("expires_at_ms", json.Value.Int(expiresAtMs))
+	obj.Set("cooldown_until_ms", json.Value.Int(cooldownUntilMs))
+	obj.Set("prev_sha256", json.Value.Str(prevSha256))
+	CanonicalJsonString(json.Value.Obj(obj))
+}
+
+fun EncodeJournalEntryLine(entry: JournalEntry) -> String {
+	let obj: Map[String, json.Value] = [:]
+	obj.Set("seq", json.Value.Int(entry.seq))
+	obj.Set("device_id", json.Value.Str(entry.deviceId))
+	obj.Set("op", json.Value.Str(entry.op))
+	obj.Set("state", json.Value.Str(entry.state.Name()))
+	obj.Set("holder", json.Value.Str(entry.holder))
+	obj.Set("revision", json.Value.Int(entry.revision))
+	obj.Set("generation", json.Value.Int(entry.generation))
+	obj.Set("ts_ms", json.Value.Int(entry.tsMs))
+	obj.Set("expires_at_ms", json.Value.Int(entry.expiresAtMs))
+	obj.Set("cooldown_until_ms", json.Value.Int(entry.cooldownUntilMs))
+	obj.Set("prev_sha256", json.Value.Str(entry.prevSha256))
+	obj.Set("crc32", json.Value.Str(entry.crc32Hex))
+	obj.Set("sha256", json.Value.Str(entry.sha256Hex))
+	CanonicalJsonString(json.Value.Obj(obj))
+}
+
+fun DecodeAndVerifyEntry(
+	line: String,
+	expectedDeviceId: String,
+	expectedPrev: String,
+	expectedSeq: I64,
+) -> JournalEntry ! KernelError {
+	let val = match json.Parse(line) {
+		.Ok(v) => v
+		.Err(e) => return .Err(KernelError.New(.CorruptJournal, "journal JSON parse error: " + e.ToString()))
+	}
+	let seq = match val.GetInt("seq") {
+		.Some(v) => v
+		.None => return .Err(KernelError.New(.CorruptJournal, "journal entry missing seq"))
+	}
+	if seq != expectedSeq {
+		return .Err(KernelError.New(.CorruptJournal, "journal seq discontinuity"))
+	}
+	let deviceId = match val.GetStr("device_id") {
+		.Some(v) => v
+		.None => return .Err(KernelError.New(.CorruptJournal, "journal entry missing device_id"))
+	}
+	if deviceId != expectedDeviceId {
+		return .Err(KernelError.New(.DeviceMismatch, "journal bound to device '" + deviceId + "', not '" + expectedDeviceId + "'"))
+	}
+	let op = match val.GetStr("op") {
+		.Some(v) => v
+		.None => return .Err(KernelError.New(.CorruptJournal, "journal entry missing op"))
+	}
+	let stateStr = match val.GetStr("state") {
+		.Some(v) => v
+		.None => return .Err(KernelError.New(.CorruptJournal, "journal entry missing state"))
+	}
+	let state = match LeaseState.Parse(stateStr) {
+		.Some(st) => st
+		.None => return .Err(KernelError.New(.CorruptJournal, "journal entry invalid state: " + stateStr))
+	}
+	let holder = val.GetStr("holder") ?? ""
+	let revision = match val.GetInt("revision") {
+		.Some(v) => v
+		.None => return .Err(KernelError.New(.CorruptJournal, "journal entry missing revision"))
+	}
+	let generation = match val.GetInt("generation") {
+		.Some(v) => v
+		.None => return .Err(KernelError.New(.CorruptJournal, "journal entry missing generation"))
+	}
+	let tsMs = match val.GetInt("ts_ms") {
+		.Some(v) => v
+		.None => return .Err(KernelError.New(.CorruptJournal, "journal entry missing ts_ms"))
+	}
+	let expiresAtMs = val.GetInt("expires_at_ms") ?? 0
+	let cooldownUntilMs = val.GetInt("cooldown_until_ms") ?? 0
+	let prevSha256 = match val.GetStr("prev_sha256") {
+		.Some(v) => v
+		.None => return .Err(KernelError.New(.CorruptJournal, "journal entry missing prev_sha256"))
+	}
+	if prevSha256 != expectedPrev {
+		return .Err(KernelError.New(.CorruptJournal, "journal hash chain broken at seq " + seq.ToString()))
+	}
+	let crc32Hex = match val.GetStr("crc32") {
+		.Some(v) => v
+		.None => return .Err(KernelError.New(.CorruptJournal, "journal entry missing crc32"))
+	}
+	let sha256Hex = match val.GetStr("sha256") {
+		.Some(v) => v
+		.None => return .Err(KernelError.New(.CorruptJournal, "journal entry missing sha256"))
+	}
+	let payload = BuildPayloadJson(
+		seq,
+		deviceId,
+		op,
+		state,
+		holder,
+		revision,
+		generation,
+		tsMs,
+		expiresAtMs,
+		cooldownUntilMs,
+		prevSha256,
+	)
+	let expectedCrc = U32ToHex8(hash.Crc32(payload.Bytes()))
+	let expectedSha = hash.Sha256Hex(payload.Bytes())
+	if crc32Hex != expectedCrc || sha256Hex != expectedSha {
+		return .Err(KernelError.New(.CorruptJournal, "journal checksum mismatch at seq " + seq.ToString()))
+	}
+	.Ok(JournalEntry{
+		seq: seq
+		deviceId: deviceId
+		op: op
+		state: state
+		holder: holder
+		revision: revision
+		generation: generation
+		tsMs: tsMs
+		expiresAtMs: expiresAtMs
+		cooldownUntilMs: cooldownUntilMs
+		prevSha256: prevSha256
+		crc32Hex: crc32Hex
+		sha256Hex: sha256Hex
+	})
+}

@@ -1,0 +1,284 @@
+//! Unit tests for `oakbox.fabric` (M7): `oakbox.toml` v1, runner/workflows,
+//! CAS `ArtifactStore`, visual sweep + offline zero-CDN HTML, `.oakstate` roundtrip
+//! & tamper detection, `simlock`, `maestro` YAML, and `agent-device` argv allowlist.
+
+@file:When(BuildTarget.IS_TEST)
+
+import image
+import oakbox.kernel
+import std.fs
+import std.testing
+
+fun MakeTestPng(w: I64, h: I64, striped: Bool) -> List[U8] {
+	let img = image.Image.New(w, h)
+	var y: I64 = 0
+	for y < h {
+		var x: I64 = 0
+		for x < w {
+			let off = (y * w + x) * 4
+			if striped && x % 2 == 0 {
+				img.pixels[off] = 16u8
+				img.pixels[off + 1] = 185u8
+				img.pixels[off + 2] = 129u8
+				img.pixels[off + 3] = 255u8
+			} else {
+				img.pixels[off] = 15u8
+				img.pixels[off + 1] = 23u8
+				img.pixels[off + 2] = 42u8
+				img.pixels[off + 3] = 255u8
+			}
+			x += 1
+		}
+		y += 1
+	}
+	match image.EncodePng(img) {
+		.Ok(b) => b
+		.Err(_) => []
+	}
+}
+
+@Test
+fun TestFabricTomlSpecInitPlanAndWorkflowRun(t: ^testing.Test) {
+	let base = t.TempDir()
+	let initPath = match FabricInit(base, "demo-app") {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("FabricInit failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(FabricInit(base, "demo-app").IsErr(), "duplicate FabricInit must fail closed")
+	let spec = match LoadFabricSpec(initPath) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("LoadFabricSpec failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(spec.schemaVersion, 1)
+	t.Equal(spec.project.name, "demo-app")
+	t.Equal(FabricNodes(spec).Len(), 1)
+	t.Equal(WorkflowList(spec).Len(), 1)
+
+	let plan = match FabricPlan(spec, "verify") {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("FabricPlan failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(plan.ok, "default verify workflow plan must succeed")
+	var rt = FabricUp(spec, 1000)
+	t.Assert(FabricStatus(rt)[0].running, "node running after FabricUp")
+	let runRes = match WorkflowRun(rt, "verify") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("WorkflowRun failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(runRes.ok && runRes.steps.Len() == 3, "verify workflow executed 3 steps")
+	t.Equal(FabricDown(var rt), 1)
+
+	t.Assert(ParseFabricSpec(#"schema_version = 2\#n[project]\#nname = "x"\#n"#).IsErr(), "bad schema_version rejected")
+}
+
+@Test
+fun TestArtifactStoreDualHashAndVerify(t: ^testing.Test) {
+	let base = t.TempDir()
+	let store = match ArtifactStore.Open(base) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("ArtifactStore.Open failed: " + e.ToString())
+			return
+		}
+	}
+	let meta = match store.Store("report.txt", "text/plain", "hello oakbox".Bytes(), 1234) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("Store failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(kernel.IsValidHex64(meta.sha256) && kernel.IsValidHex64(meta.blake3), "dual hex digests valid")
+	let list = store.List()
+	t.Assert(list.IsOk(), "List ok")
+	let ver = match store.Verify(meta.blake3) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("Verify failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(ver.ok, "fresh artifact must verify")
+
+	_ = fs.WriteBytes(base + "/blobs/" + meta.blake3, "corrupt data".Bytes())
+	let badVer = match store.Verify(meta.blake3) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("Verify after tamper errored: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(!badVer.ok, "tampered blob must fail Verify")
+}
+
+@Test
+fun TestSweepPngDiffA11yAndOfflineHtml(t: ^testing.Test) {
+	let pngA = MakeTestPng(8, 8, false)
+	let pngB = MakeTestPng(8, 8, true)
+	t.Assert(pngA.Len() > 0 && pngB.Len() > 0, "encoded PNGs non-empty")
+
+	let blankChk = match CheckPngNonBlank(pngA) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("CheckPngNonBlank A failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(!blankChk.nonBlank, "solid PNG must be detected blank")
+
+	let diffChk = match ComparePngBuffers(pngA, pngB) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("ComparePngBuffers failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(diffChk.nonBlank && diffChk.changedPixels > 0, "striped PNG differs and is non-blank")
+
+	let a11yJson = #"{"role":"window","children":[{"role":"button","label":"","width":0,"height":24},{"role":"button","label":"OK","width":48,"height":24}]}"#
+	let findings = match AuditAccessibilityJson(a11yJson) {
+		.Ok(fs) => fs
+		.Err(e) => {
+			t.Fail("AuditAccessibilityJson failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(findings.Len(), 2)
+
+	let spec = FabricSweepSpec{
+		name: "smoke"
+		devices: ["local"]
+		postures: ["portrait", "landscape"]
+		appearances: ["light", "dark"]
+		locales: ["en-US"]
+	}
+	let cells = ExpandSweepMatrix(spec)
+	t.Equal(cells.Len(), 4)
+
+	let report = EvaluateSweep("smoke", 9999, [
+		SweepCellResult{
+			cell: cells[0]
+			ok: true
+			png: diffChk
+			a11yFindings: []
+			note: "ok"
+		},
+	])
+	let html = RenderSweepHtml(report)
+	t.Assert(html.Contains("oakbox Sweep Report: smoke"), "HTML title/header present")
+	t.Assert(!html.Contains("http://") && !html.Contains("https://"), "HTML must be 100% offline zero-CDN")
+}
+
+@Test
+fun TestOakStateRoundtripRedactionAndTamperDetection(t: ^testing.Test) {
+	let base = t.TempDir()
+	let src = base + "/src"
+	let dst = base + "/dst"
+	_ = fs.EnsureDir(src + "/sub")
+	_ = fs.WriteText(src + "/config.json", #"{"api_key":"super-secret-123","mode":"test"}"#)
+	_ = fs.WriteText(src + "/sub/notes.txt", "hello deterministic world")
+
+	let archive = base + "/fixture.oakstate"
+	let cap = match CaptureOakState(src, archive, "snap-1", 4200, true) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("CaptureOakState failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(cap.redacted && cap.files.Len() == 2, "captured 2 redacted files")
+
+	let insp = match InspectOakState(archive) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("InspectOakState failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(insp.treeBlake3, cap.treeBlake3)
+
+	_ = match RestoreOakState(archive, dst) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("RestoreOakState failed: " + e.ToString())
+			return
+		}
+	}
+	let restoredCfg = fs.ReadText(dst + "/config.json") ?? ""
+	t.Assert(!restoredCfg.Contains("super-secret-123"), "secret must be redacted inside .oakstate")
+	t.Assert(restoredCfg.Contains("[REDACTED]"), "redaction mask must be present")
+
+	let diffSame = match DiffOakState(archive, archive) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("DiffOakState failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(
+		diffSame.added.Len() == 0 && diffSame.removed.Len() == 0 && diffSame.modified.Len() == 0,
+		"self-diff empty",
+	)
+
+	// Tamper one byte of archive and verify fail-closed refusal.
+	let raw = fs.ReadBytes(archive) ?? []
+	raw[raw.Len() - 1] = raw[raw.Len() - 1] ^ 0xFFu8
+	_ = fs.WriteBytes(archive, raw.AsSlice())
+	t.Assert(InspectOakState(archive).IsErr(), "tampered .oakstate must fail verification")
+}
+
+@Test
+fun TestInteropSimlockMaestroAndAgentDevice(t: ^testing.Test) {
+	let base = t.TempDir()
+	let mgr = match SimlockManager.Open(base) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("SimlockManager.Open failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(mgr.Acquire("emu-1", "alice", 100, 500).IsOk(), "alice acquires simlock")
+	t.Assert(mgr.Acquire("emu-1", "bob", 200, 500).IsErr(), "bob blocked while alice holds lease")
+	t.Assert(mgr.Acquire("emu-1", "bob", 700, 500).IsOk(), "bob acquires expired simlock")
+	t.Assert(mgr.Release("emu-1", "alice").IsErr(), "alice cannot release bob lock")
+	t.Assert(mgr.Release("emu-1", "bob").IsOk(), "bob releases own lock")
+
+	let flowYaml = """
+		appId: com.oakbox.demo
+		---
+		- launchApp
+		- tapOn: Sign In
+		- assertVisible: Welcome
+
+		"""
+	let flow = match ValidateMaestroYaml(flowYaml) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("ValidateMaestroYaml failed: " + e.ToString())
+			return
+		}
+	}
+	let runOk = RunMaestroSubset(flow, ["Welcome Back"])
+	t.Assert(runOk.ok && runOk.executed == 3, "maestro subset passed")
+	let runFail = RunMaestroSubset(flow, ["Login Error"])
+	t.Assert(!runFail.ok, "maestro assertVisible fails when missing")
+
+	let badYaml = "appId: com.oakbox.demo\n---\n- evalShell: whoami\n"
+	t.Assert(ValidateMaestroYaml(badYaml).IsErr(), "unsupported maestro action rejected")
+
+	t.Assert(BuildAgentDeviceArgv("screenshot", ["out.png"]).IsOk(), "allowed agent-device cmd")
+	t.Assert(BuildAgentDeviceArgv("rm", ["-rf", "/"]).IsErr(), "disallowed agent-device cmd rejected")
+	t.Assert(BuildAgentDeviceArgv("tap", ["10;id"]).IsErr(), "shell metacharacter rejected")
+}

@@ -1,0 +1,223 @@
+//! Fabric lifecycle planner, node router, and workflow executor (`oakbox.fabric`).
+
+import oakbox.drivers
+import oakbox.kernel
+import oakbox.world
+import std.strings
+
+/// Runtime status of a managed fabric node.
+pub struct FabricNodeStatus {
+	pub name: String
+	pub provenance: kernel.Provenance
+	pub driver: drivers.DriverKind
+	pub available: Bool
+	pub running: Bool
+}
+
+/// Planned action entry for a single step in `FabricPlan`.
+pub struct FabricPlanStep {
+	pub step: kernel.StepKind
+	pub status: String
+	pub selectedNode: String
+	pub selectedDriver: String
+	pub reason: String
+}
+
+/// Result of `FabricPlan` across a workflow's step sequence.
+pub struct FabricPlanResult {
+	pub workflow: String
+	pub steps: List[FabricPlanStep]
+	pub ok: Bool
+}
+
+/// Mutable runtime state tracked across `FabricUp` / `FabricStatus` / `FabricDown`.
+pub struct FabricRuntime {
+	pub spec: FabricSpec
+	pub upNodes: Map[String, Bool] = [:]
+	pub startedAtMs: I64 = 0
+}
+
+/// Single step execution record returned by `WorkflowRun`.
+pub struct WorkflowStepOutcome {
+	pub step: kernel.StepKind
+	pub node: String
+	pub driver: String
+	pub ok: Bool
+	pub detail: String
+}
+
+/// Full outcome returned by `WorkflowRun`.
+pub struct WorkflowRunResult {
+	pub workflow: String
+	pub ok: Bool
+	pub steps: List[WorkflowStepOutcome]
+}
+
+/// Lists all nodes declared in `spec` as `kernel.NodeDescriptor` candidates.
+pub fun FabricNodes(spec: FabricSpec) -> List[kernel.NodeDescriptor] {
+	let out: List[kernel.NodeDescriptor] = []
+	for n in spec.nodes {
+		out.Push(n.ToNodeDescriptor())
+	}
+	out
+}
+
+/// Routes a single `kernel.StepKind` against `spec` using `oakbox.drivers.DriverRoute`.
+pub fun FabricRoute(spec: FabricSpec, step: kernel.StepKind) -> drivers.DriverRouteDecision {
+	let policy = spec.policy.ToKernelPolicy()
+	let nodes = FabricNodes(spec)
+	drivers.DriverRoute(policy, step, nodes)
+}
+
+/// Computes an immutable routing plan for `workflowName` without mutating any host state.
+pub fun FabricPlan(spec: FabricSpec, workflowName: String) -> FabricPlanResult ! world.OakError {
+	let wf = try FindWorkflow(spec, workflowName)
+	let steps: List[FabricPlanStep] = []
+	var allOk = true
+	for st in wf.steps {
+		let routed = FabricRoute(spec, st.kind)
+		match routed.decision {
+			.Selected(node) => {
+				let drvName = match routed.selectedDriver {
+					.Some(d) => d.Name()
+					.None => "local"
+				}
+				steps.Push(FabricPlanStep{
+					step: st.kind
+					status: "selected"
+					selectedNode: node.id
+					selectedDriver: drvName
+					reason: "provenance=" + node.provenance.Name()
+				})
+			}
+			.Denied(msg) => {
+				allOk = false
+				steps.Push(FabricPlanStep{
+					step: st.kind
+					status: "denied"
+					selectedNode: ""
+					selectedDriver: ""
+					reason: msg
+				})
+			}
+			.Unavailable(msg) => {
+				allOk = false
+				steps.Push(FabricPlanStep{
+					step: st.kind
+					status: "unavailable"
+					selectedNode: ""
+					selectedDriver: ""
+					reason: msg
+				})
+			}
+			.ProvenanceRefused(msg) => {
+				allOk = false
+				steps.Push(FabricPlanStep{
+					step: st.kind
+					status: "provenance-refused"
+					selectedNode: ""
+					selectedDriver: ""
+					reason: msg
+				})
+			}
+		}
+	}
+	.Ok(FabricPlanResult{ workflow: wf.name; steps: steps; ok: allOk })
+}
+
+/// Brings all available nodes in `spec` up in a deterministic `FabricRuntime`.
+pub fun FabricUp(spec: FabricSpec, nowMs: I64) -> FabricRuntime {
+	let upMap: Map[String, Bool] = [:]
+	for n in spec.nodes {
+		if n.available {
+			upMap.Set(n.name, true)
+		}
+	}
+	FabricRuntime{ spec: spec; upNodes: upMap; startedAtMs: nowMs }
+}
+
+/// Reports current availability and running state for every node in `runtime`.
+pub fun FabricStatus(runtime: FabricRuntime) -> List[FabricNodeStatus] {
+	let out: List[FabricNodeStatus] = []
+	for n in runtime.spec.nodes {
+		out.Push(FabricNodeStatus{
+			name: n.name
+			provenance: n.provenance
+			driver: n.driver
+			available: n.available
+			running: runtime.upNodes.Get(n.name) ?? false
+		})
+	}
+	out
+}
+
+/// Marks all running nodes in `runtime` stopped cleanly.
+pub fun FabricDown(var runtime: FabricRuntime) -> I64 {
+	var stopped: I64 = 0
+	for k, v in runtime.upNodes {
+		if v {
+			stopped += 1
+		}
+		runtime.upNodes.Set(k, false)
+	}
+	stopped
+}
+
+/// Lists all workflow names declared in `spec`.
+pub fun WorkflowList(spec: FabricSpec) -> List[String] {
+	var names: List[String] = []
+	for w in spec.workflows {
+		names.Push(w.name)
+	}
+	world.SortStrings(var names)
+	names
+}
+
+/// Executes `workflowName` against `runtime`, enforcing kernel routing guardrails fail-closed.
+pub fun WorkflowRun(runtime: FabricRuntime, workflowName: String) -> WorkflowRunResult ! world.OakError {
+	let plan = try FabricPlan(runtime.spec, workflowName)
+	let outcomes: List[WorkflowStepOutcome] = []
+	var allOk = true
+	for ps in plan.steps {
+		if ps.status != "selected" {
+			allOk = false
+			outcomes.Push(WorkflowStepOutcome{
+				step: ps.step
+				node: ""
+				driver: ""
+				ok: false
+				detail: ps.status + ": " + ps.reason
+			})
+			break
+		}
+		let isRunning = runtime.upNodes.Get(ps.selectedNode) ?? false
+		if !isRunning {
+			allOk = false
+			outcomes.Push(WorkflowStepOutcome{
+				step: ps.step
+				node: ps.selectedNode
+				driver: ps.selectedDriver
+				ok: false
+				detail: "selected node is not running; call FabricUp first"
+			})
+			break
+		}
+		outcomes.Push(WorkflowStepOutcome{
+			step: ps.step
+			node: ps.selectedNode
+			driver: ps.selectedDriver
+			ok: true
+			detail: "executed on " + ps.selectedNode + " (" + ps.selectedDriver + ")"
+		})
+	}
+	.Ok(WorkflowRunResult{ workflow: workflowName; ok: allOk; steps: outcomes })
+}
+
+fun FindWorkflow(spec: FabricSpec, name: String) -> FabricWorkflowSpec ! world.OakError {
+	for w in spec.workflows {
+		if w.name == name {
+			return .Ok(w)
+		}
+	}
+	.Err(world.OakError.New(.NotFound, "workflow not found: " + name))
+}

@@ -1,0 +1,479 @@
+//! Deterministic SplitMix64 fault engine, 4,096-event ring buffer with cursor-gap detection,
+//! loopback SSRF allowlist, and HTTP/1.1 framing helpers (`oakbox.world`).
+
+import smart_http
+import std.strings
+import std.sync
+
+/// Ring buffer capacity for `FaultEngine` trace events (`4,096`).
+pub const FAULT_RING_CAPACITY: I64 = 4096
+
+/// All deterministic fault injection modes supported by `FaultEngine` and `FaultProxy`.
+pub enum FaultAction {
+	Pass
+	DropAfterCommit
+	DelayMs(I64)
+	InjectStatus(I64, String)
+	TruncateBody(I64)
+	ResetTcp
+	CorruptJson
+	Offline
+	Reconnect
+	DropProbability(F64)
+}
+
+def FaultAction {
+	/// Returns the canonical `.oaktrace` event kind string for this action.
+	pub fun EventKind(self) -> String {
+		match self {
+			.Pass => "fault.pass"
+			.DropAfterCommit => "fault.drop_after_commit"
+			.DelayMs(_) => "fault.delay"
+			.InjectStatus(_, _) => "fault.inject_status"
+			.TruncateBody(_) => "fault.truncate_body"
+			.ResetTcp => "fault.reset_tcp"
+			.CorruptJson => "fault.corrupt_json"
+			.Offline => "fault.offline"
+			.Reconnect => "fault.reconnect"
+			.DropProbability(_) => "fault.drop_probability"
+		}
+	}
+
+	/// Returns a human-readable description of this action.
+	pub fun Describe(self) -> String {
+		match self {
+			.Pass => "pass"
+			.DropAfterCommit => "drop_after_commit"
+			.DelayMs(ms) => "delay_ms(" + ms.ToString() + ")"
+			.InjectStatus(code, _) => "inject_status(" + code.ToString() + ")"
+			.TruncateBody(n) => "truncate_body(" + n.ToString() + ")"
+			.ResetTcp => "reset_tcp"
+			.CorruptJson => "corrupt_json"
+			.Offline => "offline"
+			.Reconnect => "reconnect"
+			.DropProbability(p) => "drop_probability(" + p.ToString() + ")"
+		}
+	}
+}
+
+def FaultAction: ToString {
+	pub fun ToString(self) -> String {
+		self.Describe()
+	}
+}
+
+/// Declarative fault rule matching HTTP method, path prefix, sequence number, and probability.
+pub struct FaultRule {
+	pub id: String
+	pub method: String = "*"
+	pub pathPrefix: String = "/"
+	pub targetSeq: I64 = 0
+	pub probability: F64 = 1.0
+	pub action: FaultAction = .Pass
+}
+
+/// Deterministic 64-bit SplitMix64 PRNG.
+pub struct SplitMix64 {
+	pub state: U64
+}
+
+def SplitMix64 {
+	/// Creates a new SplitMix64 generator initialized with `seed`.
+	pub fun New(seed: U64) -> SplitMix64 {
+		SplitMix64{ state: seed }
+	}
+
+	/// Generates the next deterministic 64-bit unsigned integer.
+	pub fun NextU64(var self) -> U64 {
+		self.state = self.state + 0x9E37_79B9_7F4A_7C15u64
+		var z = self.state
+		z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+		z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+		z ^ (z >> 31u64)
+	}
+
+	/// Generates a uniform deterministic float in `[0.0, 1.0)`.
+	pub fun NextFloat01(var self) -> F64 {
+		let top53 = self.NextU64() >> 11u64
+		top53 as F64 / 9007199254740992.0
+	}
+}
+
+/// Result of reading events from the 4,096-event ring buffer starting at a cursor.
+pub struct EventRingSlice {
+	pub events: List[TraceEvent]
+	pub nextCursor: I64
+	pub droppedCount: I64
+	pub gapDetected: Bool
+}
+
+/// Outcome of evaluating a request against `FaultEngine`.
+pub struct FaultDecision {
+	pub seq: I64
+	pub action: FaultAction
+	pub matchedRuleId: String
+	pub event: TraceEvent
+}
+
+struct FaultEngineState {
+	rng: SplitMix64
+	seq: I64
+	rules: List[FaultRule]
+	offline: Bool
+	ring: List[TraceEvent]
+	ringHead: I64
+	ringCount: I64
+	totalEmitted: I64
+}
+
+fun PushRingEvent(st: ^FaultEngineState, ev: TraceEvent) {
+	if st.ring.Len() < FAULT_RING_CAPACITY {
+		st.ring.Push(ev)
+		st.ringCount = st.ring.Len()
+	} else {
+		st.ring[st.ringHead] = ev
+		st.ringHead = (st.ringHead + 1) % FAULT_RING_CAPACITY
+		st.ringCount = FAULT_RING_CAPACITY
+	}
+	st.totalEmitted += 1
+}
+
+/// Seeded, thread-safe deterministic fault engine with 4,096-event ring buffer & cursor-gap detection.
+pub struct FaultEngine {
+	clock: VirtualClock
+	state: sync.RwLock[FaultEngineState]
+}
+
+def FaultEngine {
+	/// Creates a new `FaultEngine` with `seed`, ordered `rules`, and `clock`.
+	pub fun New(seed: U64, rules: List[FaultRule], clock: VirtualClock) -> FaultEngine {
+		let copied: List[FaultRule] = List[FaultRule].WithCapacity(rules.Len())
+		for r in rules {
+			copied.Push(r)
+		}
+		let st = FaultEngineState{
+			rng: SplitMix64.New(seed)
+			seq: 0
+			rules: copied
+			offline: false
+			ring: List[TraceEvent].WithCapacity(256)
+			ringHead: 0
+			ringCount: 0
+			totalEmitted: 0
+		}
+		FaultEngine{ clock: clock; state: sync.RwLock[FaultEngineState].New(st) }
+	}
+
+	/// Returns the `VirtualClock` attached to this engine.
+	pub fun Clock(self) -> VirtualClock {
+		self.clock
+	}
+
+	/// Explicitly toggles network offline mode (`true` = `Offline`, `false` = `Reconnect`).
+	pub fun SetOffline(self, offline: Bool) {
+		let nowMs = self.clock.NowMs()
+		self.state.WithWrite { st =>
+			st.offline = offline
+			st.seq += 1
+			let ev = TraceEvent{
+				seq: st.seq
+				tsMs: nowMs
+				kind: if offline {
+					"fault.offline"
+				} else {
+					"fault.reconnect"
+				}
+				target: "network"
+				detail: if offline { "offline" } else { "reconnect" }
+				ruleId: ""
+				metadata: [:]
+			}
+			PushRingEvent(st, ev)
+			.()
+		}
+	}
+
+	/// Returns `true` if the engine is currently in simulated `Offline` state.
+	pub fun IsOffline(self) -> Bool {
+		self.state.WithRead { st => st.offline }
+	}
+
+	/// Evaluates an HTTP request (`method`, `path`) deterministically and records a `TraceEvent`.
+	pub fun Evaluate(self, method: String, path: String) -> FaultDecision {
+		let normMethod = smart_http.HttpMethod.Parse(method.Trim().ToAsciiUpper()).AsStr()
+		let cleanPath = StripQueryString(path)
+		let nowMs = self.clock.NowMs()
+		self.state.WithWrite { st =>
+			st.seq += 1
+			let seq = st.seq
+			var chosen: FaultAction = .Pass
+			var matchedId = ""
+			var matchedExplicit = false
+			for rule in st.rules {
+				if !MatchesRule(rule, normMethod, cleanPath, seq) {
+					continue
+				}
+				var fired = false
+				if rule.probability >= 1.0 {
+					fired = true
+				} else if rule.probability > 0.0 {
+					fired = st.rng.NextFloat01() < rule.probability
+				}
+				if fired {
+					matchedId = rule.id
+					matchedExplicit = true
+					match rule.action {
+						.Offline => {
+							st.offline = true
+							chosen = .Offline
+						}
+						.Reconnect => {
+							st.offline = false
+							chosen = .Reconnect
+						}
+						.DropProbability(p) => {
+							if p >= 1.0 || (p > 0.0 && st.rng.NextFloat01() < p) {
+								chosen = .ResetTcp
+							} else {
+								chosen = .Pass
+							}
+						}
+						_ => {
+							chosen = rule.action
+						}
+					}
+					break
+				}
+			}
+			if !matchedExplicit && st.offline {
+				chosen = .Offline
+			}
+			let meta: Map[String, String] = [:]
+			meta.Set("action", chosen.Describe())
+			meta.Set("method", normMethod)
+			meta.Set("path", cleanPath)
+			meta.Set("offline", if st.offline { "true" } else { "false" })
+			let ev = TraceEvent{
+				seq: seq
+				tsMs: nowMs
+				kind: chosen.EventKind()
+				target: normMethod + " " + cleanPath
+				detail: chosen.Describe()
+				ruleId: matchedId
+				metadata: meta
+			}
+			PushRingEvent(st, ev)
+			FaultDecision{
+				seq: seq
+				action: chosen
+				matchedRuleId: matchedId
+				event: ev
+			}
+		}
+	}
+
+	/// Appends an auxiliary `TraceEvent` to the 4,096-event ring buffer.
+	pub fun RecordEvent(
+		self,
+		kind: String,
+		target: String,
+		ruleId: String,
+		detail: String,
+		metadata: Map[String, String],
+	) -> TraceEvent {
+		let nowMs = self.clock.NowMs()
+		self.state.WithWrite { st =>
+			st.seq += 1
+			let ev = TraceEvent{
+				seq: st.seq
+				tsMs: nowMs
+				kind: kind
+				target: target
+				detail: detail
+				ruleId: ruleId
+				metadata: metadata
+			}
+			PushRingEvent(st, ev)
+			ev
+		}
+	}
+
+	/// Reads events emitted after `cursor` (`0` = from oldest available), reporting cursor-gap
+	/// detection whenever more than `4,096` events have overwritten the requested `cursor`.
+	pub fun EventsSince(self, cursor: I64) -> EventRingSlice {
+		self.state.WithRead { st =>
+			let total = st.totalEmitted
+			let oldestSeq = total - st.ringCount
+			let effCursor = if cursor < 0 { 0 } else { cursor }
+			var gap = false
+			var dropped: I64 = 0
+			var startOffset: I64 = 0
+			if effCursor < oldestSeq {
+				gap = true
+				dropped = oldestSeq - effCursor
+				startOffset = 0
+			} else if effCursor >= total {
+				return EventRingSlice{
+					events: []
+					nextCursor: total
+					droppedCount: 0
+					gapDetected: false
+				}
+			} else {
+				startOffset = effCursor - oldestSeq
+			}
+			let take = st.ringCount - startOffset
+			let out: List[TraceEvent] = List[TraceEvent].WithCapacity(take)
+			var i = startOffset
+			for i < st.ringCount {
+				let idx = (st.ringHead + i) % st.ring.Len()
+				out.Push(st.ring[idx])
+				i += 1
+			}
+			EventRingSlice{
+				events: out
+				nextCursor: total
+				droppedCount: dropped
+				gapDetected: gap
+			}
+		}
+	}
+
+	/// Returns all currently retained events in chronological order (up to 4,096).
+	pub fun Events(self) -> List[TraceEvent] {
+		self.EventsSince(0).events
+	}
+}
+
+/// Strips the `?query` suffix from an HTTP request target.
+pub fun StripQueryString(target: String) -> String {
+	match target.IndexOf("?") {
+		.Some(idx) => String.FromBytes(target.Bytes()[0..idx])
+		.None => target
+	}
+}
+
+fun MatchesRule(rule: FaultRule, method: String, path: String, seq: I64) -> Bool {
+	let rm = rule.method.Trim().ToAsciiUpper()
+	if rm != "*" && rm != "" && rm != method {
+		return false
+	}
+	if rule.pathPrefix.Len() > 0 && !path.StartsWith(rule.pathPrefix) {
+		return false
+	}
+	if rule.targetSeq > 0 && rule.targetSeq != seq {
+		return false
+	}
+	true
+}
+
+/// Strictly validates loopback host allowlist: ONLY `127.0.0.1`, `localhost`, `::1`, `[::1]`.
+pub fun ValidateLoopbackHost(host: String) -> String ! OakError {
+	let trimmed = host.Trim()
+	if trimmed.Len() == 0 {
+		return .Err(OakError.New(.SsrfBlocked, "ssrf: empty host rejected"))
+	}
+	let lower = trimmed.ToAsciiLower()
+	if lower == "127.0.0.1" || lower == "localhost" {
+		return .Ok("127.0.0.1")
+	}
+	if lower == "::1" || lower == "[::1]" {
+		return .Ok("::1")
+	}
+	.Err(OakError.New(.SsrfBlocked, "ssrf: non-loopback host blocked (only 127.0.0.1, localhost, ::1 allowed): " + trimmed))
+}
+
+/// Strictly validates loopback host + non-zero port against SSRF.
+pub fun ValidateLoopbackTarget(host: String, port: U16) -> String ! OakError {
+	let canonical = try ValidateLoopbackHost(host)
+	if port == 0u16 {
+		return .Err(OakError.New(.InvalidInput, "target port must be non-zero"))
+	}
+	.Ok(canonical)
+}
+
+/// Parsed HTTP/1.1 request message.
+pub struct RawHttpRequest {
+	pub method: String
+	pub target: String
+	pub version: String
+	pub headers: List[smart_http.HeaderEntry]
+	pub body: List[U8]
+}
+
+/// Parsed HTTP/1.1 response message.
+pub struct RawHttpResponse {
+	pub version: String
+	pub status: I64
+	pub reason: String
+	pub headers: List[smart_http.HeaderEntry]
+	pub body: List[U8]
+}
+
+/// Corrupts JSON payload bytes deterministically so strict JSON parsers reject them.
+pub fun CorruptJsonBytes(body: Slice[U8]) -> List[U8] {
+	let n = body.Len()
+	if n > 2 {
+		let cut = n / 2
+		let out: List[U8] = List[U8].WithCapacity(cut + 20)
+		out.AppendSlice(body[0..cut])
+		out.AppendSlice(#","__oakbox_corrupt":"#.Bytes())
+		return out
+	}
+	let fallback = #"{"__oakbox_corrupt":"#
+	let out: List[U8] = List[U8].WithCapacity(fallback.Len())
+	out.AppendSlice(fallback.Bytes())
+	out
+}
+
+/// Truncates `body` to at most `maxBytes` bytes.
+pub fun TruncateBodyBytes(body: Slice[U8], maxBytes: I64) -> List[U8] {
+	let cap = if maxBytes <= 0 {
+		0
+	} else if maxBytes < body.Len() {
+		maxBytes
+	} else {
+		body.Len()
+	}
+	let out: List[U8] = List[U8].WithCapacity(cap)
+	if cap > 0 {
+		out.AppendSlice(body[0..cap])
+	}
+	out
+}
+
+/// Standard HTTP/1.1 reason phrase for common status codes.
+pub fun HttpReasonPhrase(status: I64) -> String {
+	match status {
+		200 => "OK"
+		201 => "Created"
+		204 => "No Content"
+		400 => "Bad Request"
+		401 => "Unauthorized"
+		403 => "Forbidden"
+		404 => "Not Found"
+		405 => "Method Not Allowed"
+		409 => "Conflict"
+		415 => "Unsupported Media Type"
+		417 => "Expectation Failed"
+		429 => "Too Many Requests"
+		500 => "Internal Server Error"
+		502 => "Bad Gateway"
+		503 => "Service Unavailable"
+		504 => "Gateway Timeout"
+		_ => "Status"
+	}
+}
+
+/// Builds wire bytes for a synthetic HTTP/1.1 response with `Connection: close`.
+pub fun BuildHttpResponseBytes(status: I64, contentType: String, body: Slice[U8]) -> List[U8] {
+	let head = "HTTP/1.1 " + status.ToString() + " " + HttpReasonPhrase(status) + "\r\n" +
+		"Content-Type: " + contentType + "\r\n" + "Content-Length: " + body.Len().ToString() +
+		"\r\n" + "Connection: close\r\n\r\n"
+	let out: List[U8] = List[U8].WithCapacity(head.Len() + body.Len())
+	out.AppendSlice(head.Bytes())
+	if body.Len() > 0 {
+		out.AppendSlice(body)
+	}
+	out
+}

@@ -1,0 +1,109 @@
+//! Safe direct-argv host execution helpers for `oakbox.drivers`.
+//!
+//! All public symbols are exported strictly from this unconditional file; platform
+//! backends live in package-private `driver_host_native.lin` and `driver_host_wasi.lin`.
+
+import oakbox.world
+import std.strings
+
+/// Captured output from a direct-argv host command invocation (never via a shell).
+pub struct HostCommandOutput {
+	pub status: I64
+	pub stdout: String
+	pub stderr: String
+}
+
+/// Validates a direct program path/name and argument list against NUL/control bytes
+/// and shell-injection wrappers (`sh -c`, `bash -c`, `cmd /c`).
+pub fun ValidateSafeArgv(program: String, args: List[String]) -> Unit ! world.OakError {
+	let p = program.Trim()
+	if p.Len() == 0 {
+		return .Err(world.OakError.New(.InvalidInput, "driver argv: program cannot be empty"))
+	}
+	if HasControlOrNul(p) {
+		return .Err(world.OakError.New(.InvalidInput, "driver argv: control/NUL byte in program"))
+	}
+	if p.Contains(";") || p.Contains("|") || p.Contains("&") || p.Contains("`") || p.Contains("$(") {
+		return .Err(world.OakError.New(.InvalidInput, "driver argv: shell metacharacter rejected in program: " + p))
+	}
+	let base = ProgramBasename(p).ToAsciiLower()
+	if base == "sh" || base == "bash" || base == "zsh" || base == "dash" || base == "fish" ||
+			base == "cmd" || base == "cmd.exe" || base == "powershell" || base == "pwsh" {
+		return .Err(world.OakError.New(.InvalidInput, "driver argv: direct shell invocation rejected: " + p))
+	}
+	for a in args {
+		if HasControlOrNul(a) {
+			return .Err(world.OakError.New(.InvalidInput, "driver argv: control/NUL byte in argument"))
+		}
+	}
+	.Ok(.())
+}
+
+/// Validates that an identifier/serial/bundle/snapshot token contains only safe characters.
+pub fun ValidateSafeToken(value: String, label: String) -> Unit ! world.OakError {
+	let n = value.Len()
+	if n == 0 || n > 128 {
+		return .Err(world.OakError.New(.InvalidInput, label + " must be 1..=128 bytes"))
+	}
+	var i: I64 = 0
+	for i < n {
+		let b = value.ByteAt(i)
+		let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') ||
+			b == b'.' || b == b'_' || b == b'-' || b == b':' || b == b'/'
+		if !ok {
+			return .Err(world.OakError.New(.InvalidInput, label + " contains unsafe character: " + value))
+		}
+		i += 1
+	}
+	if value.Contains("..") {
+		return .Err(world.OakError.New(.InvalidPath, label + " must not contain '..'"))
+	}
+	.Ok(.())
+}
+
+/// Returns the detected host OS name (`macos`, `linux`, `windows`, `wasi`, or `other`).
+pub fun HostOsName() -> String {
+	PlatHostOsName()
+}
+
+/// Probes whether `binary` exists on `PATH` (or absolute path) and returns its resolved path.
+pub fun ProbeBinaryOnPath(binary: String) -> ?String {
+	if binary.Trim().Len() == 0 || HasControlOrNul(binary) {
+		return .None
+	}
+	PlatProbeBinary(binary.Trim())
+}
+
+/// Executes `program` with explicit `args` directly without invoking any shell.
+pub fun RunHostCommand(program: String, args: List[String], cwd: String) -> HostCommandOutput ! world.OakError {
+	try ValidateSafeArgv(program, args)
+	if cwd.Len() > 0 && HasControlOrNul(cwd) {
+		return .Err(world.OakError.New(.InvalidPath, "driver argv: control/NUL byte in cwd"))
+	}
+	PlatRunCommand(program.Trim(), args, cwd)
+}
+
+fun HasControlOrNul(s: String) -> Bool {
+	var i: I64 = 0
+	let n = s.Len()
+	for i < n {
+		let b = s.ByteAt(i)
+		if b == 0u8 || (b < 0x20u8 && b != b'\t') || b == 0x7Fu8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fun ProgramBasename(path: String) -> String {
+	match path.LastIndexOf("/") {
+		.Some(idx) => {
+			if idx + 1 >= path.Len() {
+				return ""
+			}
+			String.FromBytes(path.Bytes()[idx + 1..path.Len()])
+		}
+		.None => path
+	}
+}

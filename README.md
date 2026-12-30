@@ -1,0 +1,128 @@
+# oakbox (橡盒)
+
+**100% Pure-Lin (`[pure]`) deterministic verification sandbox library, CLI, and 19-tool MCP server** (`simbox` parity) — zero C FFI, zero external runtime dependencies, zero CDN links.
+
+`oakbox` gives AI coding agents and CI pipelines reproducible world snapshots, deterministic virtual clocks, loopback-only fault injection, semantic multi-format diffing (including pure-Lin binary SQLite3 + WAL), SHA-256-pinned invariant oracles, 1-minimal `ddmin` trace shrinking, monotone history bisection, multi-platform sandbox drivers, declarative `oakbox.toml` fabrics, and an outbound-polling verification mesh.
+
+## Architecture (Strict Acyclic Package DAG, Zero FFI)
+
+| Package | Responsibility |
+| --- | --- |
+| `oakbox.kernel` | 13-step routing policy + immutable Apple-hardware guardrails, append-only CRC32+SHA-256 `FileJournal` device leases with revision/generation fencing, constant-time digest-only `GrantStore`, safe archive preflight & canonical dual hashing (`BLAKE3` + `SHA-256`). |
+| `oakbox.world` | `OakError`, `.oaktrace` NDJSON codec, `VirtualClock` (with atomic `AdvanceIfExpected` CAS), `Redactor` + opaque/binary classifier, `<digest>.oakworld` `WorldStore`, `MultiWorld` atomic cuts, SplitMix64 SQLite WAL `CrashPlan`, `FaultEngine` (4,096 ring + cursor-gap), `CassetteRecorder` / `CassetteMatcher`, loopback HTTP/TCP `FaultProxy` / `TcpRelay` / `ReplayServer`, QMP JSON + `icount` RR `IcountLedger`. |
+| `oakbox.verify` | Pure-Lin SQLite3 + WAL reader & read-only query evaluator, XML & `bplist00` Apple Plist parser, unified semantic `DiffWorlds` / `DiffPngBytes`, SHA-256-pinned `.oakspec` oracle (10 invariant kinds), differential `RunEquiv`, 1-minimal `ddmin` `ShrinkTrace`, and monotone `BisectHistory`. |
+| `oakbox.drivers` | Unified `SandboxDriver` contract (`local`, `android`, `mac-native`, `harmony`, `qemu-vm`), host toolchain probing (`ProbeHostDrivers`), kernel-delegated `DriverRoute`, and `PlayMotion` sensor replay. |
+| `oakbox.fabric` | `oakbox.toml` v1 parser & `FabricInit`, `FabricNodes`/`Route`/`Plan`/`Up`/`Status`/`Down`, `WorkflowList`/`Run`, dual-hashed `ArtifactStore`, `EvaluateSweep` + zero-CDN `RenderSweepHtml`, tamper-evident `.oakstate` archives, and `simlock`/`maestro`/`agent-device` interop helpers. |
+| `oakbox.mesh` | Fail-closed `smart-http` `MeshBroker`, outbound-polling `MeshWorkerClient` (zero inbound ports), `0600` digest-only node store, one-time join codes, and RFC 9110 `ETag` / `304 Not Modified` frame sync. |
+| `oakbox.mcp_server` | Newline-delimited JSON-RPC 2.0 MCP stdio server (`lin-community/mcp`, 1 MiB max line) exposing all 19 tools with `content`, `structuredContent`, `isError`, and automatic `Redactor` output scrubbing. |
+
+## CLI Quickstart
+
+Build the standalone pure-Lin binary:
+
+```bash
+lin build --opt speed -o oakbox ./cmd/oakbox
+```
+
+Run the self-contained end-to-end demo and host readiness check:
+
+```bash
+./oakbox demo --json
+./oakbox doctor --json
+```
+
+Common workflows:
+
+```bash
+# 1. Seal an immutable content-addressed world snapshot & fork it
+./oakbox snap ./app-state --epoch-ms 1000 --json
+./oakbox fork <64-hex-digest> experiment-1 --json
+
+# 2. Diff two worlds semantically (SQLite3+WAL, JSON, TOML, YAML, Plist, PNG, HTTP)
+./oakbox diff ./baseline ./candidate --json
+
+# 3. Create & verify a SHA-256-pinned .oakspec invariant file
+./oakbox init-spec . --json
+./oakbox verify ./oakbox.oakspec ./candidate --baseline ./baseline --json
+
+# 4. Differential equivalence, 1-minimal ddmin shrinking, and monotone bisection
+./oakbox equiv --base-world ./base --work-dir ./work \
+  --baseline-program ./old-app --candidate-program ./new-app --json
+./oakbox shrink --base-world ./base --work-dir ./work \
+  --trace ./trace.json --program ./repro-runner --retries 2 --json
+./oakbox bisect ./history.json ./oakbox.oakspec --baseline ./base --json
+
+# 5. Declarative oakbox.toml fabric, .oakstate fixtures, and zero-CDN sweep HTML
+./oakbox fabric init . --name my-app --json
+./oakbox fabric plan verify --json
+./oakbox workflow run verify --json
+./oakbox sweep oakbox.toml --html-out sweep-report.html --json
+./oakbox state capture ./fixture ./fixture.oakstate --json
+./oakbox state inspect ./fixture.oakstate --json
+```
+
+Exit codes are consistent across all commands: `0` pass, `1` semantic/diff/invariant/bisect/lease failure, `2` invalid input or execution error. Passing `--json` emits compact canonical JSON to `stdout` and concise human summaries to `stderr`.
+
+## MCP Server Configuration (`oakbox mcp`)
+
+Add `oakbox` to your MCP client configuration (Claude Code, Cursor, Codex, Antigravity, etc.):
+
+```json
+{
+  "mcpServers": {
+    "oakbox": {
+      "command": "oakbox",
+      "args": ["mcp", "--home", ".oakbox"]
+    }
+  }
+}
+```
+
+### All 19 MCP Tools
+
+| Category | Tool Name | Purpose |
+| --- | --- | --- |
+| Discovery | `oakbox_discover` | Report version, 19 tools, host probes, virtual clock, and active proxy/replay state |
+| World & Fault | `world_snap` | Seal directory into `<digest>.oakworld` (`BLAKE3` + `SHA-256`) |
+| World & Fault | `world_fork` | Create isolated writable fork from an immutable snapshot |
+| World & Fault | `fault_arm` | Arm loopback-only HTTP/1.1 `FaultProxy` with SplitMix64 rules & cassette recording |
+| World & Fault | `clock_advance` | Advance/set/freeze virtual clock with atomic `expected_ms` CAS |
+| World & Fault | `fault_events` | Drain 4,096-event ring buffer with cursor-gap detection & optional cassette export |
+| World & Fault | `fault_replay` | Start loopback offline HTTP/1.1 cassette replay server |
+| World & Fault | `fault_stop` | Stop active fault proxy / replay server and optionally flush cassette |
+| Verification | `oakbox_diff` | Unified semantic diff across SQLite3+WAL, JSON, TOML, YAML, Plist, PNG, HTTP |
+| Verification | `oakbox_verify` | Evaluate SHA-256-pinned `.oakspec` (10 invariant kinds) |
+| Verification | `oakbox_equiv` | Differential baseline vs candidate equivalence run |
+| Verification | `oakbox_shrink` | 1-minimal Zeller `ddmin` trace shrinking with retry stability |
+| Verification | `oakbox_bisect` | Monotone pinned `history.json` bisection with boundary recheck |
+| Drivers | `driver_route` | Route `StepKind` across nodes enforcing Apple-hardware guardrails |
+| Drivers | `driver_devices` | Probe host toolchains with provenance, licensing, and limits notices |
+| Drivers | `driver_capture` | Capture driver snapshot under fenced `FileJournal` lease |
+| Drivers | `driver_restore` | Restore snapshot under offline-restore `FileJournal` lease |
+| Drivers | `driver_teardown` | Release driver lease with revision + generation fencing |
+| Drivers | `driver_reconcile` | Reconcile expired leases and cooldown windows |
+
+## Honest Driver Matrix & Operational Limits
+
+| Driver | Host Toolchain | Provenance | Capture / Restore / Fork | Notes & Limits |
+| --- | --- | --- | --- | --- |
+| `local` | Built-in Pure-Lin (`WorldStore`) | `local-host` | Full (native + `wasm32-wasi`) | Always available, zero external binaries required |
+| `android` | `adb`, `emulator` | `linux-emulated` / `physical-device` | Direct-argv wrapper (no shell) | Requires Android SDK on `PATH` and running emulator/device |
+| `mac-native` | `xcrun simctl`, `xcodebuild` | `apple-hardware` | Direct-argv wrapper (no shell) | **macOS Apple hardware only** (see licensing notice below) |
+| `harmony` | `hdc` | `harmony-device` | Direct-argv wrapper (no shell) | Requires HarmonyOS SDK `hdc` on `PATH` |
+| `qemu-vm` | `qemu-system-x86_64` / `aarch64` | `linux-kvm` / `linux-emulated` | QMP JSON + `icount` RR ledger | Deterministic RR requires TCG `icount` and single vCPU |
+
+### Apple Hardware & Licensing Reminder
+
+In accordance with Apple's macOS and Xcode Software License Agreements, macOS and iOS simulator/signing workloads may only run on genuine Apple-branded hardware. `oakbox.kernel` enforces an **immutable routing guardrail**: the 5 mandatory Apple-hardware steps — `sign`, `archive`, `release`, `kmp-link`, and `xcode-asset` — always require `Provenance.AppleHardware` and fail closed with `RouteDecision.ProvenanceRefused` on non-Apple nodes, regardless of user policy overrides.
+
+## Security & Hygiene Guarantees
+
+- **100% Pure-Lin (`[pure]`)**: zero `std.ffi`, zero `@Extern`, zero `@Link`, builds cleanly for `wasm32-wasi` and `x86_64-linux --no-libc`.
+- **Loopback SSRF Allowlist**: `FaultProxy`, `TcpRelay`, `ReplayServer`, and default `MeshBroker` restrict targets to `127.0.0.1`, `localhost`, and `::1`.
+- **Secret Redaction**: `Redactor` automatically scrubs `Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, `token`, `secret`, `password`, and related keys across cassettes, `.oakstate` archives, MCP tool outputs, and CLI `--json` outputs.
+- **Fail-Closed Verification**: `.oakspec` and `history.json` require SHA-256 pins; `FileJournal` uses CRC32+SHA-256 hash chains and never truncates corrupt logs; `GrantStore` and `MeshBroker` store only 32-byte SHA-256 token digests compared in constant time.
+
+## License
+
+Apache-2.0

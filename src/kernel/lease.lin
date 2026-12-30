@@ -1,0 +1,404 @@
+//! Append-only CRC32 + SHA-256 checksummed device lease `FileJournal` (`oakbox.kernel`).
+//!
+//! Bound to an immutable `deviceId` with revision + generation fencing, `0600` file
+//! hardening on POSIX (zero FFI), and fail-closed corruption detection that preserves
+//! raw journal bytes untouched on disk for forensic inspection.
+
+import std.fs
+import std.hash
+import std.strings
+
+const GENESIS_CHAIN_HASH: String = "0000000000000000000000000000000000000000000000000000000000000000"
+
+/// Current lease lifecycle state of a managed device.
+pub enum LeaseState {
+	Free
+	Active
+	OfflineRestore
+	Cooldown
+}
+
+def LeaseState {
+	/// Returns the canonical name of this lease state.
+	pub fun Name(self) -> String {
+		match self {
+			.Free => "free"
+			.Active => "active"
+			.OfflineRestore => "offline-restore"
+			.Cooldown => "cooldown"
+		}
+	}
+
+	/// Parses a canonical lease state name.
+	pub fun Parse(s: String) -> ?LeaseState {
+		match s.Trim().ToAsciiLower() {
+			"free" => .Some(.Free)
+			"active" => .Some(.Active)
+			"offline-restore" => .Some(.OfflineRestore)
+			"cooldown" => .Some(.Cooldown)
+			_ => .None
+		}
+	}
+}
+
+def LeaseState: Eq {
+	pub fun Eq(self, other: LeaseState) -> Bool {
+		self.Name() == other.Name()
+	}
+}
+
+def LeaseState: ToString {
+	pub fun ToString(self) -> String {
+		self.Name()
+	}
+}
+
+/// Device runtime preconditions checked before granting normal or offline-restore leases.
+pub struct DeviceRuntimeState {
+	pub running: Bool
+	pub frozen: Bool
+	pub allEffectsCleared: Bool
+}
+
+def DeviceRuntimeState {
+	/// Returns `true` when device is running and unfrozen (required by `Acquire`).
+	pub fun IsRunningAndUnfrozen(self) -> Bool {
+		self.running && !self.frozen
+	}
+
+	/// Returns `true` when device is stopped and all side effects are cleared
+	/// (required by `AcquireOfflineRestore`).
+	pub fun IsStoppedAndCleared(self) -> Bool {
+		!self.running && self.allEffectsCleared
+	}
+}
+
+/// Materialized lease snapshot for a bound device.
+pub struct LeaseRecord {
+	pub deviceId: String
+	pub state: LeaseState
+	pub holder: String
+	pub revision: I64
+	pub generation: I64
+	pub expiresAtMs: I64
+	pub cooldownUntilMs: I64
+}
+
+/// Single checksummed append-only entry stored in a `FileJournal`.
+pub struct JournalEntry {
+	pub seq: I64
+	pub deviceId: String
+	pub op: String
+	pub state: LeaseState
+	pub holder: String
+	pub revision: I64
+	pub generation: I64
+	pub tsMs: I64
+	pub expiresAtMs: I64
+	pub cooldownUntilMs: I64
+	pub prevSha256: String
+	pub crc32Hex: String
+	pub sha256Hex: String
+}
+
+fun ParentDirOfPath(path: String) -> String {
+	match path.LastIndexOf("/") {
+		.Some(idx) => {
+			if idx == 0 {
+				return "/"
+			}
+			String.FromBytes(path.Bytes()[0..idx])
+		}
+		.None => ""
+	}
+}
+
+/// Append-only CRC32 + SHA-256 checksummed lease journal bound to an immutable `deviceId`.
+pub struct FileJournal {
+	pub path: String
+	pub deviceId: String
+	record: LeaseRecord
+	entries: List[JournalEntry]
+	lastSha256: String
+}
+
+def FileJournal {
+	/// Opens or initializes a `FileJournal` at `path` bound to `deviceId`.
+	/// On corruption or device identity mismatch, fails closed WITHOUT mutating or truncating disk bytes.
+	pub fun Open(path: String, deviceId: String) -> FileJournal ! KernelError {
+		if path.Trim().Len() == 0 {
+			return .Err(KernelError.New(.InvalidPath, "journal path cannot be empty"))
+		}
+		if deviceId.Trim().Len() == 0 {
+			return .Err(KernelError.New(.InvalidInput, "deviceId cannot be empty"))
+		}
+		match fs.Lstat(path) {
+			.Ok(meta) => {
+				if meta.isSymlink {
+					return .Err(KernelError.New(.SymlinkRejected, "journal path cannot be a symlink"))
+				}
+				if meta.isDir {
+					return .Err(KernelError.New(.InvalidPath, "journal path is a directory"))
+				}
+			}
+			.Err(_) => {}
+		}
+		let entries: List[JournalEntry] = []
+		var lastHash = GENESIS_CHAIN_HASH
+		var rec = LeaseRecord{
+			deviceId: deviceId
+			state: .Free
+			holder: ""
+			revision: 0
+			generation: 0
+			expiresAtMs: 0
+			cooldownUntilMs: 0
+		}
+		if fs.Exists(path) {
+			let raw = match fs.ReadText(path) {
+				.Ok(s) => s
+				.Err(e) => return .Err(KernelError.New(.IoError, "failed to read journal: " + e.ToString()))
+			}
+			let lines = raw.Split("\n")
+			var seq: I64 = 0
+			for rawLine in lines {
+				let trimmed = rawLine.Trim()
+				if trimmed.Len() == 0 {
+					continue
+				}
+				seq += 1
+				let entry = try DecodeAndVerifyEntry(trimmed, deviceId, lastHash, seq)
+				if entry.revision < rec.revision || entry.generation < rec.generation {
+					return .Err(KernelError.New(.CorruptJournal, "non-monotonic revision/generation in journal"))
+				}
+				entries.Push(entry)
+				lastHash = entry.sha256Hex
+				rec = LeaseRecord{
+					deviceId: deviceId
+					state: entry.state
+					holder: entry.holder
+					revision: entry.revision
+					generation: entry.generation
+					expiresAtMs: entry.expiresAtMs
+					cooldownUntilMs: entry.cooldownUntilMs
+				}
+			}
+		} else {
+			let parent = ParentDirOfPath(path)
+			if parent.Len() > 0 {
+				match fs.EnsureDir(parent) {
+					.Ok(_) => {}
+					.Err(e) => return .Err(KernelError.New(.IoError, "create journal dir failed: " + e.ToString()))
+				}
+			}
+		}
+		.Ok(FileJournal{
+			path: path
+			deviceId: deviceId
+			record: rec
+			entries: entries
+			lastSha256: lastHash
+		})
+	}
+
+	/// Returns the current materialized `LeaseRecord`.
+	pub fun Current(self) -> LeaseRecord {
+		self.record
+	}
+
+	/// Returns the number of verified append-only entries in this journal.
+	pub fun EntryCount(self) -> I64 {
+		self.entries.Len()
+	}
+
+	/// Acquires an active lease. Requires device `RunningAndUnfrozen` and no active/cooldown conflict.
+	pub fun Acquire(
+		var self,
+		holder: String,
+		runtime: DeviceRuntimeState,
+		nowMs: I64,
+		ttlMs: I64,
+	) -> LeaseRecord ! KernelError {
+		if holder.Trim().Len() == 0 || ttlMs <= 0 {
+			return .Err(KernelError.New(.InvalidInput, "holder must be non-empty and ttlMs > 0"))
+		}
+		if !runtime.IsRunningAndUnfrozen() {
+			return .Err(KernelError.New(.InvalidState, "Acquire requires device RunningAndUnfrozen"))
+		}
+		if self.record.state == .Cooldown && nowMs < self.record.cooldownUntilMs {
+			return .Err(KernelError.New(.LeaseConflict, "device is in cooldown"))
+		}
+		if (self.record.state == .Active || self.record.state == .OfflineRestore) &&
+				nowMs < self.record.expiresAtMs {
+			return .Err(KernelError.New(.LeaseConflict, "lease currently held by " + self.record.holder))
+		}
+		let nextRev = self.record.revision + 1
+		let nextGen = self.record.generation + 1
+		try self.AppendEntry("acquire", .Active, holder, nextRev, nextGen, nowMs, nowMs + ttlMs, 0)
+		.Ok(self.record)
+	}
+
+	/// Acquires an offline-restore lease. Requires device stopped AND `AllEffectsCleared`.
+	pub fun AcquireOfflineRestore(
+		var self,
+		holder: String,
+		runtime: DeviceRuntimeState,
+		nowMs: I64,
+		ttlMs: I64,
+	) -> LeaseRecord ! KernelError {
+		if holder.Trim().Len() == 0 || ttlMs <= 0 {
+			return .Err(KernelError.New(.InvalidInput, "holder must be non-empty and ttlMs > 0"))
+		}
+		if !runtime.IsStoppedAndCleared() {
+			return .Err(KernelError.New(.InvalidState, "AcquireOfflineRestore requires stopped device with AllEffectsCleared"))
+		}
+		if self.record.state == .Cooldown && nowMs < self.record.cooldownUntilMs {
+			return .Err(KernelError.New(.LeaseConflict, "device is in cooldown"))
+		}
+		if (self.record.state == .Active || self.record.state == .OfflineRestore) &&
+				nowMs < self.record.expiresAtMs {
+			return .Err(KernelError.New(.LeaseConflict, "lease currently held by " + self.record.holder))
+		}
+		let nextRev = self.record.revision + 1
+		let nextGen = self.record.generation + 1
+		try self.AppendEntry("acquire-offline-restore", .OfflineRestore, holder, nextRev, nextGen, nowMs, nowMs + ttlMs, 0)
+		.Ok(self.record)
+	}
+
+	/// Releases the current lease, enforcing holder + revision + generation fencing.
+	pub fun Release(
+		var self,
+		holder: String,
+		expectedRevision: I64,
+		expectedGeneration: I64,
+		nowMs: I64,
+	) -> LeaseRecord ! KernelError {
+		if self.record.revision != expectedRevision || self.record.generation != expectedGeneration {
+			return .Err(KernelError.New(.FenceViolation, "stale revision or generation fence on Release"))
+		}
+		if self.record.state != .Active && self.record.state != .OfflineRestore {
+			return .Err(KernelError.New(.InvalidState, "no active lease to release"))
+		}
+		if self.record.holder != holder {
+			return .Err(KernelError.New(.FenceViolation, "release holder mismatch"))
+		}
+		let nextRev = self.record.revision + 1
+		try self.AppendEntry("release", .Free, "", nextRev, self.record.generation, nowMs, 0, 0)
+		.Ok(self.record)
+	}
+
+	/// Reserves a cooldown window on a free/released device with revision + generation fencing.
+	pub fun ReserveCooldown(
+		var self,
+		expectedRevision: I64,
+		expectedGeneration: I64,
+		nowMs: I64,
+		cooldownMs: I64,
+	) -> LeaseRecord ! KernelError {
+		if cooldownMs <= 0 {
+			return .Err(KernelError.New(.InvalidInput, "cooldownMs must be positive"))
+		}
+		if self.record.revision != expectedRevision || self.record.generation != expectedGeneration {
+			return .Err(KernelError.New(.FenceViolation, "stale revision or generation fence on ReserveCooldown"))
+		}
+		if self.record.state != .Free {
+			return .Err(KernelError.New(.LeaseConflict, "cannot reserve cooldown while device is not Free"))
+		}
+		let nextRev = self.record.revision + 1
+		try self.AppendEntry(
+			"reserve-cooldown",
+			.Cooldown,
+			"",
+			nextRev,
+			self.record.generation,
+			nowMs,
+			0,
+			nowMs + cooldownMs,
+		)
+		.Ok(self.record)
+	}
+
+	/// Reconciles expired active/offline leases or elapsed cooldowns into `Free`.
+	pub fun Reconcile(var self, nowMs: I64) -> LeaseRecord ! KernelError {
+		let expiredLease = (self.record.state == .Active || self.record.state == .OfflineRestore) &&
+			nowMs >= self.record.expiresAtMs
+		let expiredCooldown = self.record.state == .Cooldown && nowMs >= self.record.cooldownUntilMs
+		if !expiredLease && !expiredCooldown {
+			return .Ok(self.record)
+		}
+		let nextRev = self.record.revision + 1
+		try self.AppendEntry("reconcile", .Free, "", nextRev, self.record.generation, nowMs, 0, 0)
+		.Ok(self.record)
+	}
+
+	fun AppendEntry(
+		var self,
+		op: String,
+		state: LeaseState,
+		holder: String,
+		revision: I64,
+		generation: I64,
+		tsMs: I64,
+		expiresAtMs: I64,
+		cooldownUntilMs: I64,
+	) -> Unit ! KernelError {
+		let nextSeq = self.entries.Len() + 1
+		let payload = BuildPayloadJson(
+			nextSeq,
+			self.deviceId,
+			op,
+			state,
+			holder,
+			revision,
+			generation,
+			tsMs,
+			expiresAtMs,
+			cooldownUntilMs,
+			self.lastSha256,
+		)
+		let crcHex = U32ToHex8(hash.Crc32(payload.Bytes()))
+		let shaHex = hash.Sha256Hex(payload.Bytes())
+		let entry = JournalEntry{
+			seq: nextSeq
+			deviceId: self.deviceId
+			op: op
+			state: state
+			holder: holder
+			revision: revision
+			generation: generation
+			tsMs: tsMs
+			expiresAtMs: expiresAtMs
+			cooldownUntilMs: cooldownUntilMs
+			prevSha256: self.lastSha256
+			crc32Hex: crcHex
+			sha256Hex: shaHex
+		}
+		let line = EncodeJournalEntryLine(entry) + "\n"
+		var f = match fs.File.OpenWith(self.path, fs.OpenConfig{ append: true; create: true }) {
+			.Ok(fh) => fh
+			.Err(e) => return .Err(KernelError.New(.IoError, "open journal append failed: " + e.ToString()))
+		}
+		defer f.Close()
+		match f.WriteString(line) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(KernelError.New(.IoError, "write journal failed: " + e.ToString()))
+		}
+		match f.Sync() {
+			.Ok(_) => {}
+			.Err(e) => return .Err(KernelError.New(.IoError, "sync journal failed: " + e.ToString()))
+		}
+		RestrictMode0600(self.path)
+		self.entries.Push(entry)
+		self.lastSha256 = shaHex
+		self.record = LeaseRecord{
+			deviceId: self.deviceId
+			state: state
+			holder: holder
+			revision: revision
+			generation: generation
+			expiresAtMs: expiresAtMs
+			cooldownUntilMs: cooldownUntilMs
+		}
+		.Ok(.())
+	}
+}

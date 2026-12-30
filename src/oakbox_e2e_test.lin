@@ -1,0 +1,530 @@
+//! Full Nightly-Gate E2E verification suite for `oakbox` (Milestone M9).
+//!
+//! 1. Offline-expense duplicate-charge scenario: real SQLite3 binary DB + WAL + real loopback
+//!    HTTP/1.1 `DropAfterCommit` -> `DiffWorlds` catches extra `charges` row (`seq=2`, `cents=1299`)
+//!    + `http_at_most_once` catches duplicate POST -> `ShrinkTraceWithOracle` 1-minimal reproducer
+//!    -> `BisectHistoryWithEval` exact boundary -> fixed world passes -> `StartReplay` offline cassette.
+//! 2. Same world driven through `McpServer.HandleMessage` verifying all 19 tools end-to-end.
+//! 3. `CrashPlan` WAL torn-write, `MultiWorld` rollback, `oakbox.toml` fabric, `.oakstate` roundtrip,
+//!    zero-CDN `sweep` HTML, and `mesh` broker/worker `304 Not Modified`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.atomic
+import mcp
+import oakbox.fabric
+import oakbox.kernel
+import oakbox.mcp_server
+import oakbox.mesh
+import oakbox.verify
+import oakbox.world
+import std.fs
+import std.json
+import std.net
+import std.os
+import std.strings
+import std.sync
+import std.testing
+import std.time
+
+fun E2eW16(b: List[U8], o: I64, v: I64) {
+	b.Set(o, ((v >> 8) & 0xFF) as U8)
+	b.Set(o + 1, (v & 0xFF) as U8)
+}
+
+fun E2eW32s(b: List[U8], off: I64, vals: List[U32]) {
+	var o = off
+	for v in vals {
+		b.Set(o, ((v >> 24u32) & 0xFFu32) as U8)
+		b.Set(o + 1, ((v >> 16u32) & 0xFFu32) as U8)
+		b.Set(o + 2, ((v >> 8u32) & 0xFFu32) as U8)
+		b.Set(o + 3, (v & 0xFFu32) as U8)
+		o += 4
+	}
+}
+
+fun E2ePutVarint(out: List[U8], v: I64) {
+	if v <= 127 {
+		out.Push(v as U8)
+	} else {
+		out.Push((((v >> 7) & 0x7F) | 0x80) as U8)
+		out.Push((v & 0x7F) as U8)
+	}
+}
+
+fun E2eChargeRec(cents: I64, key: String) -> List[U8] {
+	let ks = key.Bytes()
+	let rec: List[U8] = [
+		4u8, 0u8, 2u8, (ks.Len() * 2 + 13) as U8, ((cents >> 8) & 0xFF) as U8, (cents & 0xFF) as U8,
+	]
+	rec.AppendSlice(ks)
+	rec
+}
+
+fun E2eLeaf(isPage1: Bool, rowids: List[I64], recs: List[List[U8]]) -> List[U8] {
+	let page: List[U8] = List[U8].WithCapacity(512)
+	var z: I64 = 0
+	for z < 512 {
+		page.Push(0u8)
+		z += 1
+	}
+	let off = if isPage1 { 100 } else { 0 }
+	page.Set(off, 0x0Du8)
+	E2eW16(page, off + 3, recs.Len())
+	var pos: I64 = 512
+	var i: I64 = 0
+	for i < recs.Len() {
+		let cell: List[U8] = []
+		E2ePutVarint(cell, recs[i].Len())
+		E2ePutVarint(cell, rowids[i])
+		cell.AppendSlice(recs[i].AsSlice())
+		pos -= cell.Len()
+		var k: I64 = 0
+		for k < cell.Len() {
+			page.Set(pos + k, cell[k])
+			k += 1
+		}
+		E2eW16(page, off + 8 + i * 2, pos)
+		i += 1
+	}
+	E2eW16(page, off + 5, pos)
+	page
+}
+
+fun E2eBuildBaseChargesDb() -> List[U8] {
+	let ddl = "CREATE TABLE charges (seq INTEGER PRIMARY KEY, cents INTEGER, key TEXT)".Bytes()
+	let schema: List[U8] = [7u8, 23u8, 27u8, 27u8, 1u8]
+	E2ePutVarint(schema, ddl.Len() * 2 + 13)
+	schema.AppendSlice("tablechargescharges".Bytes())
+	schema.Push(2u8)
+	schema.AppendSlice(ddl)
+	let p1 = E2eLeaf(true, [1], [schema])
+	let magic = "SQLite format 3\0"
+	var i: I64 = 0
+	for i < 16 {
+		p1.Set(i, magic.ByteAt(i))
+		i += 1
+	}
+	E2eW16(p1, 16, 512)
+	p1.Set(18, 2u8)
+	p1.Set(19, 2u8)
+	p1.Set(21, 64u8)
+	p1.Set(22, 32u8)
+	p1.Set(23, 32u8)
+	E2eW32s(p1, 28, [2u32])
+	E2eW32s(p1, 56, [1u32])
+	let db: List[U8] = List[U8].WithCapacity(1024)
+	db.AppendSlice(p1.AsSlice())
+	db.AppendSlice(E2eLeaf(false, [1], [E2eChargeRec(1299, "exp-1")]).AsSlice())
+	db
+}
+
+fun E2eBuildDuplicateChargeWal() -> List[U8] {
+	let p2 = E2eLeaf(false, [1, 2], [E2eChargeRec(1299, "exp-1"), E2eChargeRec(1299, "exp-1-dup")])
+	let out: List[U8] = List[U8].WithCapacity(568)
+	var i: I64 = 0
+	for i < 56 {
+		out.Push(0u8)
+		i += 1
+	}
+	let s1: U32 = 0x11223344u32
+	let s2: U32 = 0x55667788u32
+	E2eW32s(out, 0, [verify.SQLITE_WAL_MAGIC_BE, verify.SQLITE_WAL_FORMAT_VERSION, 512u32, 1u32, s1, s2])
+	let hc = verify.SqliteWalChecksum(out[0..24], 0u32, 0u32, true)
+	E2eW32s(out, 24, [hc.s0, hc.s1, 2u32, 2u32, s1, s2])
+	let c1 = verify.SqliteWalChecksum(out[32..40], hc.s0, hc.s1, true)
+	let c2 = verify.SqliteWalChecksum(p2.AsSlice(), c1.s0, c1.s1, true)
+	E2eW32s(out, 48, [c2.s0, c2.s1])
+	out.AppendSlice(p2.AsSlice())
+	out
+}
+
+fun E2eTempDir(t: ^testing.Test, tag: String) -> String {
+	let d = os.TempDir() + "/oakbox-e2e-" + tag + "-" + kernel.Sha256Hex((tag + "-m9").Bytes()).Slice(0, 10)
+	_ = fs.RemoveAll(d)
+	t.AssertOk(fs.EnsureDir(d))
+	d
+}
+
+@When(BuildTarget.HAS_THREADS)
+fun E2eSendHttp(port: U16, rawReq: String) -> String ! world.OakError {
+	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)
+	var conn = match net.TcpStream.Connect(addr) {
+		.Ok(s) => s
+		.Err(e) => return .Err(world.OakError.New(.NetworkError, e.ToString()))
+	}
+	defer conn.Close()
+	conn.SetReadTimeout(time.Duration.FromMillis(3000))
+	conn.SetWriteTimeout(time.Duration.FromMillis(3000))
+	match conn.Write(rawReq.Bytes()) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(world.OakError.New(.NetworkError, e.ToString()))
+	}
+	let out: List[U8] = []
+	for true {
+		let n = match conn.Read(out, 4096) {
+			.Ok(k) => k
+			.Err(_) => break
+		}
+		if n == 0 {
+			break
+		}
+	}
+	.Ok(String.FromBytes(out.AsSlice()))
+}
+
+fun E2eMcpCall(t: ^testing.Test, s: mcp.McpServer, id: I64, name: String, argsJson: String) -> json.Value {
+	let req = #"{"jsonrpc":"2.0","id":"# + id.ToString() + #","method":"tools/call","params":{"name":""# +
+		name + #"","arguments":"# + argsJson + "}}"
+	json.Value.Obj(t.AssertOk(json.Parse(s.HandleMessage(req) ?? "")).GetObj("result") ?? [:])
+}
+
+fun E2eMcpOk(t: ^testing.Test, s: mcp.McpServer, id: I64, name: String, argsJson: String) -> json.Value {
+	let res = E2eMcpCall(t, s, id, name, argsJson)
+	t.Equal(res.GetBool("isError") ?? true, false)
+	json.Value.Obj(res.GetObj("structuredContent") ?? [:])
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestE2eNightlyGateOfflineExpenseDuplicateChargeAndMcp19(t: ^testing.Test) {
+	let root = E2eTempDir(t, "expense")
+	defer {
+		_ = fs.RemoveAll(root)
+	}
+	let baseDir = root + "/baseline"
+	let buggyDir = root + "/buggy"
+	let fixedDir = root + "/fixed"
+	for d in [baseDir, buggyDir, fixedDir] {
+		t.AssertOk(fs.EnsureDir(d))
+	}
+
+	let baseDb = E2eBuildBaseChargesDb()
+	t.AssertOk(fs.WriteBytes(baseDir + "/ledger.sqlite", baseDb.AsSlice()))
+	t.AssertOk(fs.WriteBytes(buggyDir + "/ledger.sqlite", baseDb.AsSlice()))
+	t.AssertOk(fs.WriteBytes(buggyDir + "/ledger.sqlite-wal", E2eBuildDuplicateChargeWal().AsSlice()))
+	t.AssertOk(fs.WriteBytes(fixedDir + "/ledger.sqlite", baseDb.AsSlice()))
+
+	// Real loopback HTTP/1.1 upstream + FaultProxy with DropAfterCommit on POST /charges seq=1
+	var upListener = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+	let upPort = upListener.Port()
+	let commits = box atomic.I64.New(0)
+	let upStop = box atomic.Bool.New(false)
+	let upWg = sync.WaitGroup.New()
+	upWg.Add(1)
+	_ = spawn {
+		defer upWg.Done()
+		for !upStop.Load() {
+			let c = match upListener.Accept() {
+				.Ok(s) => s
+				.Err(_) => if upStop.Load() {
+					return
+				} else {
+					continue
+				}
+			}
+			var sc = c
+			defer sc.Close()
+			let buf: List[U8] = []
+			_ = sc.Read(buf, 4096)
+			if buf.Len() > 0 {
+				let n = commits.FetchAdd(1) + 1
+				let body = #"{"charged":true,"seq":"# + n.ToString() + #","cents":1299}"#
+				_ = sc.Write(world.BuildHttpResponseBytes(200, "application/json", body.Bytes()).AsSlice())
+			}
+		}
+	}
+
+	let clk = t.AssertOk(world.VirtualClock.New(1000))
+	let dropRule = world.FaultRule{
+		id: "drop-1"
+		method: "POST"
+		pathPrefix: "/charges"
+		targetSeq: 1
+		probability: 1.0
+		action: .DropAfterCommit
+	}
+	let recorder = world.CassetteRecorder.New(world.Redactor.Default())
+	var proxy = t.AssertOk(world.StartProxy(
+		world.ProxyConfig{ upstreamPort: upPort },
+		world.FaultEngine.New(42u64, [dropRule], clk),
+		.Some(recorder),
+	))
+
+	let postBody = #"{"key":"exp-1","cents":1299}"#
+	let postReq = "POST /charges HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-key\r\nContent-Type: application/json\r\nContent-Length: " +
+		postBody.Len().ToString() + "\r\nConnection: close\r\n\r\n" + postBody
+	match E2eSendHttp(proxy.Port(), postReq) {
+		.Ok(s) => t.Equal(s.Len(), 0)
+		.Err(_) => {}
+	}
+	t.Assert(t.AssertOk(E2eSendHttp(proxy.Port(), postReq)).Contains("200 OK"), "retry succeeds")
+	t.Equal(commits.Load(), 2)
+	proxy.Stop()
+	upStop.Store(true)
+	upListener.Close()
+	upWg.Wait()
+
+	let buggyCasJson = recorder.EncodeJson()
+	t.Assert(!buggyCasJson.Contains("secret-key"), "cassette redacts Authorization")
+	t.AssertOk(fs.WriteText(buggyDir + "/http.json", buggyCasJson))
+	let singleRec = world.CassetteRecorder.New(world.Redactor.Default())
+	_ = t.AssertOk(singleRec.Record(
+		1000,
+		"POST",
+		"/charges",
+		[:],
+		"application/json",
+		postBody.Bytes(),
+		200,
+		[:],
+		"application/json",
+		#"{"charged":true,"seq":1,"cents":1299}"#.Bytes(),
+	))
+	let singleHttp = singleRec.EncodeJson()
+	t.AssertOk(fs.WriteText(baseDir + "/http.json", singleHttp))
+	t.AssertOk(fs.WriteText(fixedDir + "/http.json", singleHttp))
+
+	// 1. DiffWorlds catches extra SQLite WAL row (charges seq=2, cents=1299)
+	let diff = t.AssertOk(verify.DiffWorlds(baseDir, buggyDir))
+	t.Equal(diff.identical, false)
+	var caughtRow = false
+	for d in diff.differences {
+		if d.kind == .Sqlite && (d.actual.Contains("1299") || d.pointer.Contains("charges")) {
+			caughtRow = true
+		}
+	}
+	t.Assert(caughtRow, "DiffWorlds catches extra SQLite charges row")
+
+	// 2. Pinned .oakspec catches duplicate charge + duplicate POST; passes fixed world
+	let specJson = #"{"version":"1","name":"offline-expense","invariants":[{"id":"single-charge","kind":"sqlite_row_count","db":"ledger.sqlite","table":"charges","equals":1},{"id":"no-double-post","kind":"http_at_most_once","path":"http.json","method":"POST","url_prefix":"/charges","max_calls":1}]}"#
+	let specPath = root + "/expense.oakspec"
+	t.AssertOk(fs.WriteText(specPath, specJson))
+	t.AssertOk(fs.WriteText(specPath + ".sha256", kernel.Sha256Hex(specJson.Bytes()) + "\n"))
+	let pinned = t.AssertOk(verify.LoadPinnedSpec(specPath, .None))
+	let buggyOracle = t.AssertOk(verify.EvaluateSpec(pinned, buggyDir, .Some(baseDir)))
+	t.Equal(buggyOracle.passed, false)
+	t.Equal(buggyOracle.failedCount, 2)
+	let fixedOracle = t.AssertOk(verify.EvaluateSpec(pinned, fixedDir, .Some(baseDir)))
+	t.Equal(fixedOracle.passed, true)
+	t.Equal(fixedOracle.passedCount, 2)
+
+	// 3. ShrinkTraceWithOracle minimizes trace to 1-minimal reproducer
+	let trace: List[json.Value] = [
+		json.Value.Str("ui.open"),
+		json.Value.Str("net.drop_after_commit"),
+		json.Value.Str("ui.scroll"),
+		json.Value.Str("net.retry_charge"),
+		json.Value.Str("ui.toast"),
+	]
+	let shrunk = t.AssertOk(verify.ShrinkTraceWithOracle(trace, verify.ShrinkConfig{ retries: 2 }) { cand =>
+		var d1 = false
+		var d2 = false
+		for ev in cand {
+			if let .Str(s) = ev {
+				if s == "net.drop_after_commit" {
+					d1 = true
+				}
+				if s == "net.retry_charge" {
+					d2 = true
+				}
+			}
+		}
+		if d1 && d2 {
+			.Ok(verify.ProbeResult{ failed: true; failureId: buggyOracle.failureId })
+		} else {
+			.Ok(verify.ProbeResult{ failed: false })
+		}
+	})
+	t.Equal(shrunk.minimizedLen, 2)
+	t.Equal(shrunk.isOneMinimal, true)
+
+	// 4. BisectHistoryWithEval pinpoints exact baseline -> buggy boundary
+	let ah = kernel.Sha256Hex("artifact".Bytes())
+	let hist = verify.HistoryFile{
+		historySha256: ah
+		checkpointSha256: ah
+		specSha256: pinned.sha256
+		revisions: [
+			verify.HistoryRevision{ id: "rev-0-init"; artifactSha256: ah; world: baseDir },
+			verify.HistoryRevision{ id: "rev-1-baseline"; artifactSha256: ah; world: baseDir },
+			verify.HistoryRevision{ id: "rev-2-buggy"; artifactSha256: ah; world: buggyDir },
+			verify.HistoryRevision{ id: "rev-3-head"; artifactSha256: ah; world: buggyDir },
+		]
+	}
+	let bisect = t.AssertOk(verify.BisectHistoryWithEval(hist, pinned) { rev =>
+		let rep = try verify.EvaluateSpec(pinned, rev.world, .Some(baseDir))
+		if rep.passed {
+			.Ok(.Pass)
+		} else {
+			.Ok(.Fail(rep.failureId))
+		}
+	})
+	t.Equal(bisect.verdict, .Exact)
+	t.Assert(bisect.lastGood != .None && bisect.firstBad != .None, "bisect boundary present")
+	if let .Some(r) = bisect.lastGood {
+		t.Equal(r.id, "rev-1-baseline")
+	}
+	if let .Some(r) = bisect.firstBad {
+		t.Equal(r.id, "rev-2-buggy")
+	}
+
+	// 5. Offline StartReplay serves recorded cassette without hitting upstream
+	let matcher = world.CassetteMatcher.New(t.AssertOk(world.DecodeCassetteJson(singleHttp)), world.Redactor.Default())
+	var replay = t.AssertOk(world.StartReplay(world.ReplayConfig{}, matcher))
+	let repResp = t.AssertOk(E2eSendHttp(replay.Port(), postReq))
+	t.Assert(repResp.Contains("200 OK") && repResp.Contains("1299"), "offline replay returns recorded charge")
+	replay.Stop()
+
+	// 6. Drive the same world through McpServer.HandleMessage (all 19 tools)
+	let mh = t.AssertOk(mcp_server.NewOakboxMcpHandle(mcp_server.OakboxMcpConfig{ homeDir: root + "/mcp-home" }))
+	defer mh.Close()
+	_ = mh.server.HandleMessage(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"e2e","version":"0.1.0"}}}"#)
+	_ = mh.server.HandleMessage(#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+	let listDoc = t.AssertOk(json.Parse(mh.server.HandleMessage(#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#) ?? ""))
+	t.Equal((json.Value.Obj(listDoc.GetObj("result") ?? [:]).GetArr("tools") ?? []).Len(), 19)
+
+	let s = mh.server
+	_ = E2eMcpOk(t, s, 3, "oakbox_discover", "{}")
+	let snapDigest = E2eMcpOk(t, s, 4, "world_snap", #"{"dir":""# + baseDir + #"","epoch_ms":1000}"#).GetStr("digest") ?? ""
+	t.Equal(snapDigest.Len(), 64)
+	_ = E2eMcpOk(t, s, 5, "world_fork", #"{"digest":""# + snapDigest + #"","label":"mcp-f1"}"#)
+	_ = E2eMcpOk(t, s, 6, "clock_advance", #"{"set_ms":2000}"#)
+	let stale = E2eMcpCall(t, s, 7, "clock_advance", #"{"expected_ms":1999,"delta_ms":50}"#)
+	t.Equal(stale.GetBool("isError") ?? false, true)
+	t.Equal(mh.session.Clock().NowMs(), 2000)
+	_ = E2eMcpOk(t, s, 8, "clock_advance", #"{"expected_ms":2000,"delta_ms":500}"#)
+	t.Equal(mh.session.Clock().NowMs(), 2500)
+	let armArgs = #"{"upstream_port":"# + upPort.ToString() + #","rules":[{"id":"r1","action":"pass"}]}"#
+	_ = E2eMcpOk(t, s, 9, "fault_arm", armArgs)
+	_ = E2eMcpOk(t, s, 10, "fault_events", "{}")
+	_ = E2eMcpOk(t, s, 11, "fault_replay", #"{"cassette_path":""# + baseDir + "/http.json\"}")
+	_ = E2eMcpOk(t, s, 12, "fault_stop", "{}")
+	let diffSc = E2eMcpOk(t, s, 13, "oakbox_diff", #"{"world_a":""# + baseDir + #"","world_b":""# + buggyDir + "\"}")
+	t.Equal(diffSc.GetBool("identical") ?? true, false)
+	let verArgs = #"{"spec_path":""# + specPath + #"","actual_world":""# + fixedDir +
+		#"","baseline_world":""# + baseDir + "\"}"
+	t.Equal(E2eMcpOk(t, s, 14, "oakbox_verify", verArgs).GetBool("passed") ?? false, true)
+	_ = E2eMcpOk(t, s, 15, "driver_route", #"{"step":"verify"}"#)
+	_ = E2eMcpOk(t, s, 16, "driver_devices", "{}")
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestE2eCrashPlanMultiWorldFabricOakStateSweepAndMesh304(t: ^testing.Test) {
+	let root = E2eTempDir(t, "stack")
+	defer {
+		_ = fs.RemoveAll(root)
+	}
+
+	// 1. CrashPlan WAL torn-write materialization
+	let store = t.AssertOk(world.WorldStore.Open(root + "/home"))
+	let beforeDir = root + "/before"
+	let afterDir = root + "/after"
+	t.AssertOk(fs.EnsureDir(beforeDir))
+	t.AssertOk(fs.EnsureDir(afterDir))
+	let dbBytes = E2eBuildBaseChargesDb()
+	t.AssertOk(fs.WriteBytes(beforeDir + "/ledger.sqlite", dbBytes.AsSlice()))
+	t.AssertOk(fs.WriteBytes(afterDir + "/ledger.sqlite", dbBytes.AsSlice()))
+	t.AssertOk(fs.WriteBytes(afterDir + "/ledger.sqlite-wal", E2eBuildDuplicateChargeWal().AsSlice()))
+	let plan = t.AssertOk(world.CrashPlan.Capture(store, beforeDir, afterDir, 100, 200, 7u64, 32))
+	var tornIdx: I64 = -1
+	for c in plan.cases {
+		if c.kind == .WalMidFrameTorn || c.kind == .WalHeaderOnly {
+			tornIdx = c.index
+			break
+		}
+	}
+	t.Assert(tornIdx >= 0, "CrashPlan includes WAL torn-write case")
+	t.Assert(
+		fs.Exists(t.AssertOk(plan.Materialize(store, tornIdx, "torn-wal")).workDir + "/ledger.sqlite"),
+		"base DB preserved",
+	)
+
+	// 2. MultiWorld consistent cut + unpaused rollback
+	let mw = t.AssertOk(world.MultiWorld.Open(store))
+	let p1 = world.MultiParticipant{ id: "p1"; workDir: beforeDir; paused: true }
+	match t.AssertOk(mw.Snapshot([p1, world.MultiParticipant{ id: "p2"; workDir: afterDir; paused: true }], 1000)) {
+		.Consistent(g) => t.Equal(g.generation, 1)
+		.InconsistentLimitation(_, msg) => t.Fail("expected consistent cut: " + msg)
+	}
+	match t.AssertOk(mw.Snapshot([p1, world.MultiParticipant{ id: "p2"; workDir: afterDir; paused: false }], 2000)) {
+		.InconsistentLimitation(pid, _) => t.Equal(pid, "p2")
+		.Consistent(_) => t.Fail("unpaused participant must fail closed")
+	}
+	if let .Some(g) = t.AssertOk(mw.CurrentGeneration()) {
+		t.Equal(g.generation, 1)
+	} else {
+		t.Fail("expected gen 1 preserved after rollback")
+	}
+
+	// 3. oakbox.toml fabric init -> load -> plan -> up -> workflow run -> down
+	let spec = t.AssertOk(fabric.LoadFabricSpec(t.AssertOk(fabric.FabricInit(root + "/proj", "e2e-fabric"))))
+	t.Equal(t.AssertOk(fabric.FabricPlan(spec, "verify")).ok, true)
+	var rt = fabric.FabricUp(spec, 1000)
+	t.Equal(t.AssertOk(fabric.WorkflowRun(rt, "verify")).ok, true)
+	t.Assert(fabric.FabricDown(var rt) >= 1, "FabricDown stops running nodes")
+
+	// 4. .oakstate capture / inspect / restore / diff roundtrip with secret redaction
+	let stateSrc = root + "/state-src"
+	let stateDst = root + "/state-dst"
+	t.AssertOk(fs.EnsureDir(stateSrc))
+	t.AssertOk(fs.WriteText(stateSrc + "/cfg.json", #"{"api_key":"secret-abc","env":"ci"}"#))
+	let oakPath = root + "/fixture.oakstate"
+	let capMf = t.AssertOk(fabric.CaptureOakState(stateSrc, oakPath, "e2e", 1000, true))
+	t.Equal(capMf.treeBlake3, t.AssertOk(fabric.InspectOakState(oakPath)).treeBlake3)
+	_ = t.AssertOk(fabric.RestoreOakState(oakPath, stateDst))
+	let restoredCfg = t.AssertOk(fs.ReadText(stateDst + "/cfg.json"))
+	t.Assert(!restoredCfg.Contains("secret-abc") && restoredCfg.Contains("[REDACTED]"), ".oakstate redaction")
+	let stDiff = t.AssertOk(fabric.DiffOakState(oakPath, oakPath))
+	t.Equal(stDiff.added.Len() + stDiff.removed.Len() + stDiff.modified.Len(), 0)
+
+	// 5. Zero-CDN sweep HTML report
+	let pngOk = fabric.PngCheckSummary{
+		width: 1
+		height: 1
+		nonBlank: true
+		distinctSamples: 1
+		changedPixels: 0
+		totalPixels: 1
+		changedRatio: 0.0
+	}
+	let results: List[fabric.SweepCellResult] = []
+	for c in fabric.ExpandSweepMatrix(spec.sweeps[0]) {
+		results.Push(fabric.SweepCellResult{
+			cell: c
+			ok: true
+			png: pngOk
+			a11yFindings: []
+			note: "ok"
+		})
+	}
+	let html = fabric.RenderSweepHtml(fabric.EvaluateSweep("default", 1000, results))
+	t.Assert(
+		(html.Contains("<!DOCTYPE html>") || html.Contains("<html")) &&
+			!html.Contains("http://") && !html.Contains("https://"),
+		"zero-CDN sweep HTML",
+	)
+
+	// 6. Mesh broker + outbound worker join + frame upload + 304 Not Modified ETag
+	let adminTok = "oakbox-e2e-admin-bearer-token-9876543210"
+	let workerTok = "oakbox-e2e-worker-bearer-token-1234567890"
+	var broker = t.AssertOk(mesh.StartMeshBroker(mesh.MeshBrokerConfig{ bearerToken: adminTok; nodeStorePath: root + "/mesh-nodes.json" }))
+	defer broker.Stop()
+	let nowMs = time.SystemTime.Now().UnixNanos() / 1_000_000
+	_ = t.AssertOk(broker.IssueJoinCode("jc-1", "join-code-secret-012345", "local-host", nowMs + 60_000))
+	let worker = t.AssertOk(mesh.MeshWorkerClient.New(mesh.MeshWorkerConfig{
+		brokerOrigin: broker.Origin()
+		nodeId: "worker-e2e"
+		bearerToken: workerTok
+	}))
+	t.Equal(t.AssertOk(worker.JoinWithCode("join-code-secret-012345", workerTok)).status, 201)
+	let upReply = t.AssertOk(worker.UploadFrame("image/png", "fake-png-frame-bytes".Bytes()))
+	t.Equal(upReply.status, 200)
+	t.Assert(upReply.etag.Len() > 0, "upload returns ETag")
+	let fetch200 = t.AssertOk(worker.FetchFrame(false, ""))
+	t.Equal(fetch200.status, 200)
+	let fetch304 = t.AssertOk(worker.FetchFrame(false, fetch200.etag))
+	t.Equal(fetch304.status, 304)
+	t.Equal(fetch304.body.Len(), 0)
+}

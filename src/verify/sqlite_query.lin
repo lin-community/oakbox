@@ -1,0 +1,438 @@
+//! Read-only SQLite3 SQL query evaluator (`oakbox.verify`).
+//!
+//! Executes parsed `SELECT` statements (`COUNT(*)`, `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`,
+//! column projections, `WHERE`, `ORDER BY`, `LIMIT`/`OFFSET`) against an in-memory `SqliteDatabase`.
+
+import core.sort
+import oakbox.world
+import std.strings
+
+/// Result table returned by `SqliteQueryEval`.
+pub struct SqliteQueryResult {
+	pub columns: List[String]
+	pub rows: List[List[SqliteValue]]
+}
+
+/// Evaluates a read-only SQL `SELECT` query against an in-memory `SqliteDatabase`.
+pub fun SqliteQueryEval(db: SqliteDatabase, sql: String) -> SqliteQueryResult ! world.OakError {
+	let q = try ParseSelectSql(sql)
+	let tbl = match db.GetTable(q.tableName) {
+		.Some(t) => t
+		.None => return .Err(world.OakError.New(.NotFound, "sql: table not found: " + q.tableName))
+	}
+
+	let filtered: List[SqliteRow] = []
+	for row in tbl.rows {
+		let keep = match q.whereOpt {
+			.None => true
+			.Some(we) => try EvalWhereExpr(we, tbl, row)
+		}
+		if keep {
+			filtered.Push(row)
+		}
+	}
+
+	var hasAgg = false
+	var hasNonAgg = false
+	for it in q.items {
+		match it.expr {
+			.Star => hasNonAgg = true
+			.Column(_) => hasNonAgg = true
+			_ => hasAgg = true
+		}
+	}
+	if hasAgg && hasNonAgg {
+		return .Err(world.OakError.New(
+			.Unsupported,
+			"sql: mixing aggregate and non-aggregate columns without GROUP BY is unsupported",
+		))
+	}
+	if hasAgg {
+		return EvalAggregateQuery(tbl, q.items, filtered)
+	}
+
+	var ordered = filtered
+	if q.orderKeys.Len() > 0 {
+		for ok in q.orderKeys {
+			_ = try ResolveColValue(tbl, SqliteRow{ rowid: 0; values: [] }, ok.col)
+		}
+		sort.SortBy[List[SqliteRow], SqliteRow](var ordered) { a, b =>
+			var ord: I64 = 0
+			for ok in q.orderKeys {
+				let va = LookupRowCol(tbl, a, ok.col)
+				let vb = LookupRowCol(tbl, b, ok.col)
+				let c = CompareSqliteValues(va, vb)
+				if c != 0 {
+					ord = if ok.desc { -c } else { c }
+					break
+				}
+			}
+			if ord < 0 {
+				.Less
+			} else if ord > 0 {
+				.Greater
+			} else {
+				.Equal
+			}
+		}
+	}
+
+	let outCols: List[String] = []
+	for it in q.items {
+		match it.expr {
+			.Star => {
+				for c in tbl.columns {
+					outCols.Push(c.name)
+				}
+			}
+			.Column(cName) => {
+				outCols.Push(if it.alias.Len() > 0 { it.alias } else { cName })
+			}
+			_ => {}
+		}
+	}
+	let outRows: List[List[SqliteValue]] = []
+	let seenDistinct: Map[String, Bool] = [:]
+	for row in ordered {
+		let proj: List[SqliteValue] = []
+		for it in q.items {
+			match it.expr {
+				.Star => {
+					var ci: I64 = 0
+					for ci < tbl.columns.Len() {
+						proj.Push(if ci < row.values.Len() {
+							row.values[ci]
+						} else {
+							SqliteValue.Null
+						})
+						ci += 1
+					}
+				}
+				.Column(cName) => {
+					proj.Push(try ResolveColValue(tbl, row, cName))
+				}
+				_ => {}
+			}
+		}
+		if q.distinct {
+			let sig = FormatRowSig(proj)
+			if seenDistinct.Get(sig) != .None {
+				continue
+			}
+			seenDistinct.Set(sig, true)
+		}
+		outRows.Push(proj)
+	}
+
+	let sliced: List[List[SqliteValue]] = []
+	var idx = q.offsetVal
+	let maxEnd = match q.limitOpt {
+		.Some(lim) => {
+			let e = q.offsetVal + lim
+			if e < outRows.Len() { e } else { outRows.Len() }
+		}
+		.None => outRows.Len()
+	}
+	for idx < maxEnd {
+		sliced.Push(outRows[idx])
+		idx += 1
+	}
+	.Ok(SqliteQueryResult{ columns: outCols; rows: sliced })
+}
+
+/// Evaluates a scalar `SELECT` query expected to return exactly 1 row and 1 column.
+pub fun SqliteQueryScalar(db: SqliteDatabase, sql: String) -> SqliteValue ! world.OakError {
+	let res = try SqliteQueryEval(db, sql)
+	if res.rows.Len() != 1 || res.rows[0].Len() != 1 {
+		return .Err(world.OakError.New(
+			.VerifyFailed,
+			"sql: scalar query expected 1x1 result, got " + res.rows.Len().ToString() + " rows",
+		))
+	}
+	.Ok(res.rows[0][0])
+}
+
+fun EvalAggregateQuery(
+	tbl: SqliteTable,
+	items: List[SelectItem],
+	rows: List[SqliteRow],
+) -> SqliteQueryResult ! world.OakError {
+	let cols: List[String] = []
+	let vals: List[SqliteValue] = []
+	for it in items {
+		match it.expr {
+			.CountStar => {
+				cols.Push(if it.alias.Len() > 0 {
+					it.alias
+				} else {
+					"COUNT(*)"
+				})
+				vals.Push(SqliteValue.Int(rows.Len()))
+			}
+			.CountCol(c) => {
+				cols.Push(if it.alias.Len() > 0 {
+					it.alias
+				} else {
+					"COUNT(" + c + ")"
+				})
+				var cnt: I64 = 0
+				for r in rows {
+					let v = try ResolveColValue(tbl, r, c)
+					if let .Null = v {
+					} else {
+						cnt += 1
+					}
+				}
+				vals.Push(SqliteValue.Int(cnt))
+			}
+			.SumCol(c) => {
+				cols.Push(if it.alias.Len() > 0 {
+					it.alias
+				} else {
+					"SUM(" + c + ")"
+				})
+				vals.Push(try EvalSum(tbl, rows, c))
+			}
+			.AvgCol(c) => {
+				cols.Push(if it.alias.Len() > 0 {
+					it.alias
+				} else {
+					"AVG(" + c + ")"
+				})
+				vals.Push(try EvalAvg(tbl, rows, c))
+			}
+			.MinCol(c) => {
+				cols.Push(if it.alias.Len() > 0 {
+					it.alias
+				} else {
+					"MIN(" + c + ")"
+				})
+				vals.Push(try EvalMinMax(tbl, rows, c, false))
+			}
+			.MaxCol(c) => {
+				cols.Push(if it.alias.Len() > 0 {
+					it.alias
+				} else {
+					"MAX(" + c + ")"
+				})
+				vals.Push(try EvalMinMax(tbl, rows, c, true))
+			}
+			_ => {}
+		}
+	}
+	.Ok(SqliteQueryResult{ columns: cols; rows: [vals] })
+}
+
+fun EvalSum(tbl: SqliteTable, rows: List[SqliteRow], col: String) -> SqliteValue ! world.OakError {
+	var hasVal = false
+	var isFloat = false
+	var intSum: I64 = 0
+	var floatSum: F64 = 0.0
+	for r in rows {
+		let v = try ResolveColValue(tbl, r, col)
+		match v {
+			.Null => {}
+			.Int(n) => {
+				hasVal = true
+				intSum += n
+				floatSum += n as F64
+			}
+			.Float(f) => {
+				hasVal = true
+				isFloat = true
+				floatSum += f
+			}
+			_ => return .Err(world.OakError.New(.InvalidInput, "sql: SUM requires numeric values in column " + col))
+		}
+	}
+	if !hasVal {
+		return .Ok(.Null)
+	}
+	if isFloat {
+		.Ok(.Float(floatSum))
+	} else {
+		.Ok(.Int(intSum))
+	}
+}
+
+fun EvalAvg(tbl: SqliteTable, rows: List[SqliteRow], col: String) -> SqliteValue ! world.OakError {
+	var cnt: I64 = 0
+	var sum: F64 = 0.0
+	for r in rows {
+		let v = try ResolveColValue(tbl, r, col)
+		match v {
+			.Null => {}
+			.Int(n) => {
+				cnt += 1
+				sum += n as F64
+			}
+			.Float(f) => {
+				cnt += 1
+				sum += f
+			}
+			_ => return .Err(world.OakError.New(.InvalidInput, "sql: AVG requires numeric values in column " + col))
+		}
+	}
+	if cnt == 0 {
+		return .Ok(.Null)
+	}
+	.Ok(.Float(sum / cnt as F64))
+}
+
+fun EvalMinMax(tbl: SqliteTable, rows: List[SqliteRow], col: String, wantMax: Bool) -> SqliteValue ! world.OakError {
+	var best: ?SqliteValue = .None
+	for r in rows {
+		let v = try ResolveColValue(tbl, r, col)
+		if let .Null = v {
+			continue
+		}
+		match best {
+			.None => best = .Some(v)
+			.Some(cur) => {
+				let c = CompareSqliteValues(v, cur)
+				if (wantMax && c > 0) || (!wantMax && c < 0) {
+					best = .Some(v)
+				}
+			}
+		}
+	}
+	match best {
+		.Some(v) => .Ok(v)
+		.None => .Ok(.Null)
+	}
+}
+
+fun ResolveColValue(tbl: SqliteTable, row: SqliteRow, colName: String) -> SqliteValue ! world.OakError {
+	let low = colName.ToAsciiLower()
+	if let .Some(ci) = tbl.ColumnIndex(colName) {
+		return .Ok(if ci < row.values.Len() {
+			row.values[ci]
+		} else {
+			SqliteValue.Null
+		})
+	}
+	if low == "rowid" || low == "_rowid_" || low == "oid" {
+		return .Ok(.Int(row.rowid))
+	}
+	.Err(world.OakError.New(.NotFound, "sql: column not found: " + colName))
+}
+
+fun LookupRowCol(tbl: SqliteTable, row: SqliteRow, colName: String) -> SqliteValue {
+	match ResolveColValue(tbl, row, colName) {
+		.Ok(v) => v
+		.Err(_) => .Null
+	}
+}
+
+fun EvalWhereExpr(expr: WhereExpr, tbl: SqliteTable, row: SqliteRow) -> Bool ! world.OakError {
+	match expr {
+		.And(parts) => {
+			for p in parts {
+				if !(try EvalWhereExpr(p, tbl, row)) {
+					return .Ok(false)
+				}
+			}
+			.Ok(true)
+		}
+		.Or(parts) => {
+			for p in parts {
+				if try EvalWhereExpr(p, tbl, row) {
+					return .Ok(true)
+				}
+			}
+			.Ok(false)
+		}
+		.Not(parts) => {
+			if parts.Len() == 0 {
+				return .Ok(true)
+			}
+			.Ok(!(try EvalWhereExpr(parts[0], tbl, row)))
+		}
+		.IsNull(col, wantNull) => {
+			let v = try ResolveColValue(tbl, row, col)
+			let isN = match v {
+				.Null => true
+				_ => false
+			}
+			.Ok(if wantNull { isN } else { !isN })
+		}
+		.Cmp(col, op, rhs) => {
+			let lhs = try ResolveColValue(tbl, row, col)
+			if let .Null = lhs {
+				return .Ok(false)
+			}
+			if let .Null = rhs {
+				return .Ok(false)
+			}
+			let c = CompareSqliteValues(lhs, rhs)
+			if op == "=" {
+				.Ok(c == 0)
+			} else if op == "!=" {
+				.Ok(c != 0)
+			} else if op == "<" {
+				.Ok(c < 0)
+			} else if op == "<=" {
+				.Ok(c <= 0)
+			} else if op == ">" {
+				.Ok(c > 0)
+			} else {
+				.Ok(c >= 0)
+			}
+		}
+		.Like(col, pat) => {
+			let lhs = try ResolveColValue(tbl, row, col)
+			match lhs {
+				.Text(s) => .Ok(SqlLikeMatch(s.ToAsciiLower(), pat.ToAsciiLower()))
+				_ => .Ok(false)
+			}
+		}
+		.InList(col, vals) => {
+			let lhs = try ResolveColValue(tbl, row, col)
+			if let .Null = lhs {
+				return .Ok(false)
+			}
+			for v in vals {
+				if CompareSqliteValues(lhs, v) == 0 {
+					return .Ok(true)
+				}
+			}
+			.Ok(false)
+		}
+	}
+}
+
+fun SqlLikeMatch(s: String, pat: String) -> Bool {
+	var si: I64 = 0
+	var pi: I64 = 0
+	var starPi: I64 = -1
+	var starSi: I64 = 0
+	for si < s.Len() {
+		if pi < pat.Len() && (pat.ByteAt(pi) == b'_' || pat.ByteAt(pi) == s.ByteAt(si)) {
+			si += 1
+			pi += 1
+		} else if pi < pat.Len() && pat.ByteAt(pi) == b'%' {
+			starPi = pi
+			starSi = si
+			pi += 1
+		} else if starPi >= 0 {
+			pi = starPi + 1
+			starSi += 1
+			si = starSi
+		} else {
+			return false
+		}
+	}
+	for pi < pat.Len() && pat.ByteAt(pi) == b'%' {
+		pi += 1
+	}
+	pi == pat.Len()
+}
+
+fun FormatRowSig(vals: List[SqliteValue]) -> String {
+	let sb = StringBuilder.WithCapacity(64)
+	for v in vals {
+		sb.Append(SqliteValueDisplay(v))
+		sb.Append("\x1F")
+	}
+	sb.Build()
+}

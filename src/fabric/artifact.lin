@@ -1,0 +1,194 @@
+//! Content-addressed artifact store (`SHA-256` + `BLAKE3`) for `oakbox.fabric`.
+
+import oakbox.kernel
+import oakbox.world
+import std.fs
+import std.json
+import std.strings
+
+/// Metadata record for a content-addressed artifact stored in `ArtifactStore`.
+pub struct ArtifactMeta {
+	pub name: String
+	pub mediaType: String
+	pub size: I64
+	pub sha256: String
+	pub blake3: String
+	pub createdAtMs: I64
+}
+
+/// Result of verifying an artifact's integrity against both SHA-256 and BLAKE3.
+pub struct ArtifactVerifyResult {
+	pub blake3: String
+	pub ok: Bool
+	pub reason: String
+}
+
+/// Content-addressed artifact store rooted at `rootDir`.
+pub struct ArtifactStore {
+	pub rootDir: String
+}
+
+def ArtifactStore {
+	/// Opens or initializes an `ArtifactStore` under `rootDir`.
+	pub fun Open(rootDir: String) -> ArtifactStore ! world.OakError {
+		let clean = rootDir.Trim()
+		if clean.Len() == 0 {
+			return .Err(world.OakError.New(.InvalidPath, "ArtifactStore rootDir cannot be empty"))
+		}
+		match fs.EnsureDir(clean + "/blobs") {
+			.Ok(_) => {}
+			.Err(e) => return .Err(world.OakError.New(.IoError, "artifact blobs dir failed: " + e.ToString()))
+		}
+		match fs.EnsureDir(clean + "/meta") {
+			.Ok(_) => {}
+			.Err(e) => return .Err(world.OakError.New(.IoError, "artifact meta dir failed: " + e.ToString()))
+		}
+		.Ok(ArtifactStore{ rootDir: clean })
+	}
+
+	/// Computes dual digests (`SHA-256` and `BLAKE3`) for `data`.
+	pub fun Hash(self, data: Slice[U8]) -> kernel.DualDigest {
+		kernel.HashDual(data)
+	}
+
+	/// Stores `data` under its BLAKE3 content address along with dual-digest metadata.
+	pub fun Store(
+		self,
+		name: String,
+		mediaType: String,
+		data: Slice[U8],
+		createdAtMs: I64,
+	) -> ArtifactMeta ! world.OakError {
+		if name.Trim().Len() == 0 {
+			return .Err(world.OakError.New(.InvalidInput, "artifact name cannot be empty"))
+		}
+		let digest = kernel.HashDual(data)
+		let blobPath = self.BlobPath(digest.blake3)
+		let metaPath = self.MetaPath(digest.blake3)
+		if !fs.Exists(blobPath) {
+			match fs.WriteBytes(blobPath, data) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(world.OakError.New(.IoError, "write artifact blob failed: " + e.ToString()))
+			}
+		}
+		let meta = ArtifactMeta{
+			name: name.Trim()
+			mediaType: if mediaType.Trim().Len() > 0 {
+				mediaType.Trim()
+			} else {
+				"application/octet-stream"
+			}
+			size: data.Len()
+			sha256: digest.sha256
+			blake3: digest.blake3
+			createdAtMs: createdAtMs
+		}
+		let encoded = EncodeArtifactMeta(meta)
+		match fs.WriteText(metaPath, encoded) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(world.OakError.New(.IoError, "write artifact meta failed: " + e.ToString()))
+		}
+		.Ok(meta)
+	}
+
+	/// Lists all stored artifacts ordered by BLAKE3 digest.
+	pub fun List(self) -> List[ArtifactMeta] ! world.OakError {
+		let entries = match fs.ListEntries(self.rootDir + "/meta") {
+			.Ok(list) => list
+			.Err(e) => return .Err(world.OakError.New(.IoError, "list artifact meta failed: " + e.ToString()))
+		}
+		let out: List[ArtifactMeta] = []
+		for e in entries {
+			if !e.EndsWith(".json") {
+				continue
+			}
+			let raw = match fs.ReadText(self.rootDir + "/meta/" + e) {
+				.Ok(s) => s
+				.Err(_) => continue
+			}
+			match DecodeArtifactMeta(raw) {
+				.Ok(m) => out.Push(m)
+				.Err(_) => {}
+			}
+		}
+		.Ok(out)
+	}
+
+	/// Verifies the stored blob for `blake3Hex` matches recorded size, SHA-256, and BLAKE3.
+	pub fun Verify(self, blake3Hex: String) -> ArtifactVerifyResult ! world.OakError {
+		if !kernel.IsValidHex64(blake3Hex) {
+			return .Err(world.OakError.New(.InvalidInput, "invalid blake3 hex digest"))
+		}
+		let metaPath = self.MetaPath(blake3Hex)
+		if !fs.Exists(metaPath) {
+			return .Ok(ArtifactVerifyResult{ blake3: blake3Hex; ok: false; reason: "metadata missing" })
+		}
+		let metaRaw = match fs.ReadText(metaPath) {
+			.Ok(s) => s
+			.Err(e) => return .Err(world.OakError.New(.IoError, "read artifact meta failed: " + e.ToString()))
+		}
+		let meta = try DecodeArtifactMeta(metaRaw)
+		let blobPath = self.BlobPath(blake3Hex)
+		if !fs.Exists(blobPath) {
+			return .Ok(ArtifactVerifyResult{ blake3: blake3Hex; ok: false; reason: "blob missing" })
+		}
+		let data = match fs.ReadBytes(blobPath) {
+			.Ok(b) => b
+			.Err(e) => return .Err(world.OakError.New(.IoError, "read artifact blob failed: " + e.ToString()))
+		}
+		if data.Len() != meta.size {
+			return .Ok(ArtifactVerifyResult{ blake3: blake3Hex; ok: false; reason: "size mismatch" })
+		}
+		let got = kernel.HashDual(data.AsSlice())
+		if got.blake3 != meta.blake3 {
+			return .Ok(ArtifactVerifyResult{ blake3: blake3Hex; ok: false; reason: "blake3 mismatch" })
+		}
+		if got.sha256 != meta.sha256 {
+			return .Ok(ArtifactVerifyResult{ blake3: blake3Hex; ok: false; reason: "sha256 mismatch" })
+		}
+		.Ok(ArtifactVerifyResult{ blake3: blake3Hex; ok: true; reason: "verified" })
+	}
+
+	fun BlobPath(self, hex: String) -> String {
+		self.rootDir + "/blobs/" + hex
+	}
+
+	fun MetaPath(self, hex: String) -> String {
+		self.rootDir + "/meta/" + hex + ".json"
+	}
+}
+
+fun EncodeArtifactMeta(m: ArtifactMeta) -> String {
+	let obj: Map[String, json.Value] = [:]
+	obj.Set("name", json.Value.Str(m.name))
+	obj.Set("media_type", json.Value.Str(m.mediaType))
+	obj.Set("size", json.Value.Int(m.size))
+	obj.Set("sha256", json.Value.Str(m.sha256))
+	obj.Set("blake3", json.Value.Str(m.blake3))
+	obj.Set("created_at_ms", json.Value.Int(m.createdAtMs))
+	kernel.CanonicalJsonString(json.Value.Obj(obj))
+}
+
+fun DecodeArtifactMeta(raw: String) -> ArtifactMeta ! world.OakError {
+	let v = match json.Parse(raw) {
+		.Ok(val) => val
+		.Err(e) => return .Err(world.OakError.New(.JsonError, "artifact meta JSON error: " + e.ToString()))
+	}
+	let name = v.GetStr("name") ?? ""
+	let mediaType = v.GetStr("media_type") ?? "application/octet-stream"
+	let size = v.GetInt("size") ?? -1
+	let sha = v.GetStr("sha256") ?? ""
+	let b3 = v.GetStr("blake3") ?? ""
+	let ts = v.GetInt("created_at_ms") ?? 0
+	if size < 0 || !kernel.IsValidHex64(sha) || !kernel.IsValidHex64(b3) {
+		return .Err(world.OakError.New(.VerifyFailed, "artifact meta invalid fields"))
+	}
+	.Ok(ArtifactMeta{
+		name: name
+		mediaType: mediaType
+		size: size
+		sha256: sha
+		blake3: b3
+		createdAtMs: ts
+	})
+}

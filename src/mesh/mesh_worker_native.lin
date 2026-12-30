@@ -1,0 +1,164 @@
+//! Native outbound HTTP/1.1 client for `MeshWorkerClient` (zero inbound ports).
+
+@file:When(BuildTarget.HAS_THREADS)
+
+import oakbox.world
+import std.net
+import std.strings
+import std.time
+
+fun PlatWorkerRequest(
+	host: String,
+	port: U16,
+	method: String,
+	path: String,
+	bearer: String,
+	ifNoneMatch: String,
+	contentType: String,
+	body: Slice[U8],
+	timeoutMs: I64,
+) -> WorkerHttpReply ! world.OakError {
+	let ip = match net.IpAddr.Parse(host) {
+		.Some(a) => a
+		.None => {
+			if host == "localhost" {
+				match net.IpAddr.Parse("127.0.0.1") {
+					.Some(l) => l
+					.None => return .Err(world.OakError.New(.NetworkError, "failed to parse loopback IP"))
+				}
+			} else {
+				return .Err(world.OakError.New(.NetworkError, "non-IP host requires resolver: " + host))
+			}
+		}
+	}
+	let timeout = time.Duration.FromMillis(if timeoutMs > 0 { timeoutMs } else { 5000 })
+	var conn = match net.TcpStream.ConnectWith(
+		net.SocketAddr.New(ip, port),
+		net.ConnectConfig{ timeout: timeout; noDelay: true; keepAlive: false },
+	) {
+		.Ok(s) => s
+		.Err(e) => return .Err(world.OakError.New(.NetworkError, "worker connect failed: " + e.ToString()))
+	}
+	defer conn.Close()
+	conn.SetReadTimeout(timeout)
+	conn.SetWriteTimeout(timeout)
+
+	let hostHdr = if host == "::1" {
+		"[::1]:" + port.ToString()
+	} else {
+		host + ":" + port.ToString()
+	}
+	let sb = StringBuilder.WithCapacity(256)
+	sb.Append(method + " " + path + " HTTP/1.1\r\n")
+	sb.Append("Host: " + hostHdr + "\r\n")
+	if bearer.Trim().Len() > 0 {
+		sb.Append("Authorization: Bearer " + bearer.Trim() + "\r\n")
+	}
+	if ifNoneMatch.Trim().Len() > 0 {
+		sb.Append("If-None-Match: " + ifNoneMatch.Trim() + "\r\n")
+	}
+	if contentType.Trim().Len() > 0 {
+		sb.Append("Content-Type: " + contentType.Trim() + "\r\n")
+	}
+	sb.Append("Content-Length: " + body.Len().ToString() + "\r\n")
+	sb.Append("Connection: close\r\n\r\n")
+	let head = sb.Build()
+	try WriteAllWorker(var conn, head.Bytes())
+	if body.Len() > 0 {
+		try WriteAllWorker(var conn, body)
+	}
+	let raw = try ReadAllWorker(var conn)
+	ParseWorkerResponse(raw, method == "HEAD")
+}
+
+fun WriteAllWorker(var conn: net.TcpStream, data: Slice[U8]) -> Unit ! world.OakError {
+	var off: I64 = 0
+	for off < data.Len() {
+		match conn.Write(data[off..data.Len()]) {
+			.Ok(n) => {
+				if n <= 0 {
+					return .Err(world.OakError.New(.NetworkError, "worker zero tcp write"))
+				}
+				off += n
+			}
+			.Err(e) => return .Err(world.OakError.New(.NetworkError, "worker write failed: " + e.ToString()))
+		}
+	}
+	.Ok(.())
+}
+
+fun ReadAllWorker(var conn: net.TcpStream) -> List[U8] ! world.OakError {
+	let buf: List[U8] = List[U8].WithCapacity(1024)
+	for buf.Len() < 16_777_216 {
+		match conn.Read(buf, 8192) {
+			.Ok(n) => {
+				if n <= 0 {
+					break
+				}
+			}
+			.Err(_) => break
+		}
+	}
+	.Ok(buf)
+}
+
+fun ParseWorkerResponse(raw: List[U8], headOnly: Bool) -> WorkerHttpReply ! world.OakError {
+	let text = String.FromBytes(raw.AsSlice())
+	let sep = match text.IndexOf("\r\n\r\n") {
+		.Some(i) => i
+		.None => return .Err(world.OakError.New(.NetworkError, "incomplete HTTP response"))
+	}
+	let headPart = String.FromBytes(raw.AsSlice()[0..sep])
+	let lines = headPart.Split("\r\n")
+	if lines.Len() == 0 {
+		return .Err(world.OakError.New(.NetworkError, "empty HTTP status line"))
+	}
+	let statusParts = lines[0].Split(" ")
+	if statusParts.Len() < 2 {
+		return .Err(world.OakError.New(.NetworkError, "malformed HTTP status line: " + lines[0]))
+	}
+	let status = ParseIntSimple(statusParts[1])
+	var etag = ""
+	var ct = ""
+	var i: I64 = 1
+	for i < lines.Len() {
+		let line = lines[i]
+		match line.IndexOf(":") {
+			.Some(c) => {
+				let k = String.FromBytes(line.Bytes()[0..c]).Trim().ToAsciiLower()
+				let v = String.FromBytes(line.Bytes()[c + 1..line.Len()]).Trim()
+				if k == "etag" {
+					etag = v
+				} else if k == "content-type" {
+					ct = v
+				}
+			}
+			.None => {}
+		}
+		i += 1
+	}
+	let body: List[U8] = []
+	if !headOnly && sep + 4 < raw.Len() {
+		body.AppendSlice(raw.AsSlice()[sep + 4..raw.Len()])
+	}
+	.Ok(WorkerHttpReply{
+		status: status
+		etag: etag
+		contentType: ct
+		body: body
+	})
+}
+
+fun ParseIntSimple(s: String) -> I64 {
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b < b'0' || b > b'9' {
+			break
+		}
+		acc = acc * 10 + (b - b'0') as I64
+		i += 1
+	}
+	acc
+}

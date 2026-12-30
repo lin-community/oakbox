@@ -1,0 +1,964 @@
+# oakbox 0.1.0 — AI Reference (llms.txt)
+
+> 100% Pure-Lin deterministic verification sandbox library for the Lin Programming Language (7 subpackages discovered, zero C FFI, Apache-2.0). Generated from source by `lin doc --format llms`.
+
+## Overview
+
+- Package: `oakbox` (`https://github.com/lin-community/oakbox`)
+- Website: `https://lin-community.github.io/oakbox/`
+- Subpackages: `oakbox.kernel`, `oakbox.world`, `oakbox.verify`, `oakbox.drivers`, `oakbox.fabric`, `oakbox.mesh`, `oakbox.mcp_server`
+- MCP server: `oakbox mcp` (19 deterministic sandbox tools over newline-delimited JSON-RPC 2.0 stdio)
+- Verification loop: `world_snap` -> `fault_arm (drop_after_commit)` -> `oakbox_diff` -> `oakbox_shrink` -> `oakbox_bisect` -> `oakbox_verify`
+
+# Lin Programming Language — LLM Reference (lin 0.22.0-rc.2)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `oakbox`
+`oakbox` (橡盒): 100% Pure-Lin deterministic verification sandbox library (`simbox` parity).
+- `pub import oakbox.kernel { ArchiveBudget }`
+- `pub import oakbox.kernel { ArchiveEntryPreflight }`
+- `pub import oakbox.kernel { Blake3Hex }`
+- `pub import oakbox.kernel { CanonicalJsonString }`
+- `pub import oakbox.kernel { DEFAULT_MAX_ARCHIVE_ENTRIES }`
+- `pub import oakbox.kernel { DEFAULT_MAX_ARCHIVE_FILE_BYTES }`
+- `pub import oakbox.kernel { DEFAULT_MAX_ARCHIVE_PATH_LEN }`
+- `pub import oakbox.kernel { DEFAULT_MAX_ARCHIVE_TOTAL_BYTES }`
+- `pub import oakbox.kernel { DeviceRuntimeState }`
+- `pub import oakbox.kernel { Digest32ToHex }`
+- `pub import oakbox.kernel { DualDigest }`
+- `pub import oakbox.kernel { FileJournal }`
+- `pub import oakbox.kernel { GrantRecord }`
+- `pub import oakbox.kernel { GrantScope }`
+- `pub import oakbox.kernel { GrantStore }`
+- `pub import oakbox.kernel { GrantVerification }`
+- `pub import oakbox.kernel { HashCanonicalJson }`
+- `pub import oakbox.kernel { HashCanonicalJsonString }`
+- `pub import oakbox.kernel { HashDual }`
+- `pub import oakbox.kernel { HashGrantToken }`
+- `pub import oakbox.kernel { IsValidArchiveSegment }`
+- `pub import oakbox.kernel { IsValidHex64 }`
+- `pub import oakbox.kernel { JournalEntry }`
+- `pub import oakbox.kernel { KernelError }`
+- `pub import oakbox.kernel { KernelErrorKind }`
+- `pub import oakbox.kernel { LeaseRecord }`
+- `pub import oakbox.kernel { LeaseState }`
+- `pub import oakbox.kernel { NodeDescriptor }`
+- `pub import oakbox.kernel { PreflightArchiveEntries }`
+- `pub import oakbox.kernel { Provenance }`
+- `pub import oakbox.kernel { RouteDecision }`
+- `pub import oakbox.kernel { RouteStep }`
+- `pub import oakbox.kernel { RoutingPolicy }`
+- `pub import oakbox.kernel { Sha256Hex }`
+- `pub import oakbox.kernel { StepKind }`
+- `pub import oakbox.kernel { ValidateArchivePath }`
+- `pub import oakbox.world { BuildHttpResponseBytes }`
+- `pub import oakbox.world { BuildQmpCapabilitiesCmd }`
+- `pub import oakbox.world { BuildQmpQueryStatusCmd }`
+- `pub import oakbox.world { BuildQmpRegisterSampleCmd }`
+- `pub import oakbox.world { BuildQmpStandbyCmd }`
+- `pub import oakbox.world { BuildQmpWakeCmd }`
+- `pub import oakbox.world { CassetteExchange }`
+- `pub import oakbox.world { CassetteMatcher }`
+- `pub import oakbox.world { CassetteRecorder }`
+- `pub import oakbox.world { CheckNoSymlinkChain }`
+- `pub import oakbox.world { ClassifyPayload }`
+- `pub import oakbox.world { ComputeWorldDigest }`
+- `pub import oakbox.world { CorruptJsonBytes }`
+- `pub import oakbox.world { CrashCase }`
+- `pub import oakbox.world { CrashCaseKind }`
+- `pub import oakbox.world { CrashFileOp }`
+- `pub import oakbox.world { CrashPlan }`
+- `pub import oakbox.world { Cut }`
+- `pub import oakbox.world { DEFAULT_MAX_WORLD_ENTRIES }`
+- `pub import oakbox.world { DEFAULT_MAX_WORLD_FILE_BYTES }`
+- `pub import oakbox.world { DEFAULT_MAX_WORLD_PATH_LEN }`
+- `pub import oakbox.world { DEFAULT_MAX_WORLD_TOTAL_BYTES }`
+- `pub import oakbox.world { DecodeCassetteJson }`
+- `pub import oakbox.world { DecodeTrace }`
+- `pub import oakbox.world { DecodeTraceEvent }`
+- `pub import oakbox.world { DigestRegisterSample }`
+- `pub import oakbox.world { EncodeCassetteJson }`
+- `pub import oakbox.world { EncodeTrace }`
+- `pub import oakbox.world { EncodeTraceEvent }`
+- `pub import oakbox.world { EncodeTraceRedacted }`
+- `pub import oakbox.world { EventRingSlice }`
+- `pub import oakbox.world { FAULT_RING_CAPACITY }`
+- `pub import oakbox.world { FaultAction }`
+- `pub import oakbox.world { FaultDecision }`
+- `pub import oakbox.world { FaultEngine }`
+- `pub import oakbox.world { FaultProxy }`
+- `pub import oakbox.world { FaultRule }`
+- `pub import oakbox.world { HttpReasonPhrase }`
+- `pub import oakbox.world { IcountLedger }`
+- `pub import oakbox.world { IcountStep }`
+- `pub import oakbox.world { MAX_CASSETTE_BYTES }`
+- `pub import oakbox.world { MAX_CASSETTE_EXCHANGES }`
+- `pub import oakbox.world { MAX_CRASH_CASES }`
+- `pub import oakbox.world { MAX_MULTI_PARTICIPANTS }`
+- `pub import oakbox.world { MIN_MULTI_PARTICIPANTS }`
+- `pub import oakbox.world { MultiGeneration }`
+- `pub import oakbox.world { MultiParticipant }`
+- `pub import oakbox.world { MultiWorld }`
+- `pub import oakbox.world { OakError }`
+- `pub import oakbox.world { OakErrorKind }`
+- `pub import oakbox.world { ParseQmpResponse }`
+- `pub import oakbox.world { ParticipantSnap }`
+- `pub import oakbox.world { PayloadClass }`
+- `pub import oakbox.world { ProxyConfig }`
+- `pub import oakbox.world { QmpResponse }`
+- `pub import oakbox.world { RawHttpRequest }`
+- `pub import oakbox.world { RawHttpResponse }`
+- `pub import oakbox.world { Redactor }`
+- `pub import oakbox.world { ReplayConfig }`
+- `pub import oakbox.world { ReplayPlan }`
+- `pub import oakbox.world { ReplayServer }`
+- `pub import oakbox.world { RrOutcome }`
+- `pub import oakbox.world { SQLITE_WAL_FRAME_HEADER_BYTES }`
+- `pub import oakbox.world { SQLITE_WAL_HEADER_BYTES }`
+- `pub import oakbox.world { SplitMix64 }`
+- `pub import oakbox.world { StartProxy }`
+- `pub import oakbox.world { StartReplay }`
+- `pub import oakbox.world { StartTcp }`
+- `pub import oakbox.world { StripQueryString }`
+- `pub import oakbox.world { TcpRelay }`
+- `pub import oakbox.world { TcpRelayConfig }`
+- `pub import oakbox.world { TraceEvent }`
+- `pub import oakbox.world { TruncateBodyBytes }`
+- `pub import oakbox.world { VERSION }`
+- `pub import oakbox.world { ValidateLabel }`
+- `pub import oakbox.world { ValidateLoopbackHost }`
+- `pub import oakbox.world { ValidateLoopbackTarget }`
+- `pub import oakbox.world { ValidateRelPath }`
+- `pub import oakbox.world { VirtualClock }`
+- `pub import oakbox.world { WorldFileEntry }`
+- `pub import oakbox.world { WorldFork }`
+- `pub import oakbox.world { WorldLimits }`
+- `pub import oakbox.world { WorldSnapshot }`
+- `pub import oakbox.world { WorldStore }`
+- `pub import oakbox.verify { BisectHistory }`
+- `pub import oakbox.verify { BisectHistoryWithEval }`
+- `pub import oakbox.verify { BisectProbe }`
+- `pub import oakbox.verify { BisectResult }`
+- `pub import oakbox.verify { BisectVerdict }`
+- `pub import oakbox.verify { BuildRowKey }`
+- `pub import oakbox.verify { CommandReceipt }`
+- `pub import oakbox.verify { CommandSpec }`
+- `pub import oakbox.verify { CompareSqliteValues }`
+- `pub import oakbox.verify { ComputeDiffFailureId }`
+- `pub import oakbox.verify { CopyWorldIsolated }`
+- `pub import oakbox.verify { DEFAULT_SPEC_FILENAME }`
+- `pub import oakbox.verify { DiffJsonValues }`
+- `pub import oakbox.verify { DiffKind }`
+- `pub import oakbox.verify { DiffOptions }`
+- `pub import oakbox.verify { DiffPngBytes }`
+- `pub import oakbox.verify { DiffSqlite }`
+- `pub import oakbox.verify { DiffWorldDirs }`
+- `pub import oakbox.verify { DiffWorlds }`
+- `pub import oakbox.verify { EquivConfig }`
+- `pub import oakbox.verify { EquivResult }`
+- `pub import oakbox.verify { EquivVerdict }`
+- `pub import oakbox.verify { EvaluateSpec }`
+- `pub import oakbox.verify { ExtractHexPin }`
+- `pub import oakbox.verify { FirstDifference }`
+- `pub import oakbox.verify { HistoryFile }`
+- `pub import oakbox.verify { HistoryRevision }`
+- `pub import oakbox.verify { InitSpec }`
+- `pub import oakbox.verify { InvariantKind }`
+- `pub import oakbox.verify { InvariantResult }`
+- `pub import oakbox.verify { InvariantSpec }`
+- `pub import oakbox.verify { IsBinaryPlist }`
+- `pub import oakbox.verify { IsSqliteMagic }`
+- `pub import oakbox.verify { LoadPinnedHistory }`
+- `pub import oakbox.verify { LoadPinnedSpec }`
+- `pub import oakbox.verify { OakSpec }`
+- `pub import oakbox.verify { OracleReport }`
+- `pub import oakbox.verify { ParseBinaryPlist }`
+- `pub import oakbox.verify { ParseHistoryJson }`
+- `pub import oakbox.verify { ParseOakSpecText }`
+- `pub import oakbox.verify { ParsePlist }`
+- `pub import oakbox.verify { ParseSqliteWal }`
+- `pub import oakbox.verify { ParseXmlPlist }`
+- `pub import oakbox.verify { PinnedSpec }`
+- `pub import oakbox.verify { PngDiffResult }`
+- `pub import oakbox.verify { ProbeResult }`
+- `pub import oakbox.verify { ReadSqliteBytes }`
+- `pub import oakbox.verify { ReadSqliteFile }`
+- `pub import oakbox.verify { ReadSqliteVarint }`
+- `pub import oakbox.verify { ResolveJsonPointer }`
+- `pub import oakbox.verify { RevisionEval }`
+- `pub import oakbox.verify { RunEquiv }`
+- `pub import oakbox.verify { SHRINK_DEFAULT_MAX_DURATION_MS }`
+- `pub import oakbox.verify { SHRINK_MAX_PROBES }`
+- `pub import oakbox.verify { SHRINK_MAX_RETRIES }`
+- `pub import oakbox.verify { ShrinkConfig }`
+- `pub import oakbox.verify { ShrinkResult }`
+- `pub import oakbox.verify { ShrinkTrace }`
+- `pub import oakbox.verify { ShrinkTraceWithOracle }`
+- `pub import oakbox.verify { SQLITE_WAL_FORMAT_VERSION }`
+- `pub import oakbox.verify { SQLITE_WAL_MAGIC_BE }`
+- `pub import oakbox.verify { SQLITE_WAL_MAGIC_LE }`
+- `pub import oakbox.verify { SqliteColumn }`
+- `pub import oakbox.verify { SqliteDatabase }`
+- `pub import oakbox.verify { SqliteDiffEntry }`
+- `pub import oakbox.verify { SqliteDiffResult }`
+- `pub import oakbox.verify { SqliteQueryEval }`
+- `pub import oakbox.verify { SqliteQueryResult }`
+- `pub import oakbox.verify { SqliteQueryScalar }`
+- `pub import oakbox.verify { SqliteRow }`
+- `pub import oakbox.verify { SqliteTable }`
+- `pub import oakbox.verify { SqliteValue }`
+- `pub import oakbox.verify { SqliteValueDisplay }`
+- `pub import oakbox.verify { SqliteValueToJson }`
+- `pub import oakbox.verify { SqliteValuesEqual }`
+- `pub import oakbox.verify { SqliteVarint }`
+- `pub import oakbox.verify { SqliteWalChecksum }`
+- `pub import oakbox.verify { SqliteWalOverlay }`
+- `pub import oakbox.verify { TomlToJson }`
+- `pub import oakbox.verify { WalChecksum }`
+- `pub import oakbox.verify { WorldDiffResult }`
+- `pub import oakbox.drivers { BuildAdbAppTarExportArgv }`
+- `pub import oakbox.drivers { BuildAdbDevicesArgv }`
+- `pub import oakbox.drivers { BuildAdbEmuKillArgv }`
+- `pub import oakbox.drivers { BuildAdbForceStopArgv }`
+- `pub import oakbox.drivers { BuildAdbPullArgv }`
+- `pub import oakbox.drivers { BuildAdbPushArgv }`
+- `pub import oakbox.drivers { BuildAdbSnapshotArgv }`
+- `pub import oakbox.drivers { BuildHdcFileRecvArgv }`
+- `pub import oakbox.drivers { BuildHdcFileSendArgv }`
+- `pub import oakbox.drivers { BuildHdcForceStopArgv }`
+- `pub import oakbox.drivers { BuildHdcListTargetsArgv }`
+- `pub import oakbox.drivers { BuildPresetMotionJson }`
+- `pub import oakbox.drivers { BuildQemuLaunchArgv }`
+- `pub import oakbox.drivers { BuildSimctlGetAppContainerArgv }`
+- `pub import oakbox.drivers { BuildSimctlListArgv }`
+- `pub import oakbox.drivers { BuildSimctlShutdownArgv }`
+- `pub import oakbox.drivers { BuildSimctlTerminateArgv }`
+- `pub import oakbox.drivers { DriverCapabilities }`
+- `pub import oakbox.drivers { DriverKind }`
+- `pub import oakbox.drivers { DriverLeaseHandle }`
+- `pub import oakbox.drivers { DriverProbe }`
+- `pub import oakbox.drivers { DriverProbeResult }`
+- `pub import oakbox.drivers { DriverRoute }`
+- `pub import oakbox.drivers { DriverRouteDecision }`
+- `pub import oakbox.drivers { DriverSnapshotRef }`
+- `pub import oakbox.drivers { HostCommandOutput }`
+- `pub import oakbox.drivers { HostOsName }`
+- `pub import oakbox.drivers { LocalCapture }`
+- `pub import oakbox.drivers { LocalFork }`
+- `pub import oakbox.drivers { LocalRestore }`
+- `pub import oakbox.drivers { MobileCapture }`
+- `pub import oakbox.drivers { MobileRestore }`
+- `pub import oakbox.drivers { MobileTargetInfo }`
+- `pub import oakbox.drivers { MotionFrame }`
+- `pub import oakbox.drivers { MotionProfile }`
+- `pub import oakbox.drivers { MotionRecording }`
+- `pub import oakbox.drivers { MotionStepResult }`
+- `pub import oakbox.drivers { NewAndroidDriver }`
+- `pub import oakbox.drivers { NewHarmonyDriver }`
+- `pub import oakbox.drivers { NewLocalDriver }`
+- `pub import oakbox.drivers { NewMacNativeDriver }`
+- `pub import oakbox.drivers { ParseAdbDevicesOutput }`
+- `pub import oakbox.drivers { ParseHdcTargetsOutput }`
+- `pub import oakbox.drivers { ParseMotionRecording }`
+- `pub import oakbox.drivers { PlayMotion }`
+- `pub import oakbox.drivers { ProbeBinaryOnPath }`
+- `pub import oakbox.drivers { ProbeHostDrivers }`
+- `pub import oakbox.drivers { ProbesToNodes }`
+- `pub import oakbox.drivers { QemuBinaryForArch }`
+- `pub import oakbox.drivers { QemuVmDriver }`
+- `pub import oakbox.drivers { RunHostCommand }`
+- `pub import oakbox.drivers { SandboxDriver }`
+- `pub import oakbox.drivers { ValidateSafeArgv }`
+- `pub import oakbox.drivers { ValidateSafeToken }`
+- `pub import oakbox.drivers { Vec3 }`
+- `pub import oakbox.drivers { VmAccelMode }`
+- `pub import oakbox.drivers { VmCapture }`
+- `pub import oakbox.drivers { VmLaunchConfig }`
+- `pub import oakbox.drivers { VmRestore }`
+- `pub import oakbox.fabric { A11yFinding }`
+- `pub import oakbox.fabric { ArtifactMeta }`
+- `pub import oakbox.fabric { ArtifactStore }`
+- `pub import oakbox.fabric { ArtifactVerifyResult }`
+- `pub import oakbox.fabric { AuditAccessibilityJson }`
+- `pub import oakbox.fabric { BuildAgentDeviceArgv }`
+- `pub import oakbox.fabric { CaptureOakState }`
+- `pub import oakbox.fabric { CheckPngNonBlank }`
+- `pub import oakbox.fabric { ComparePngBuffers }`
+- `pub import oakbox.fabric { DiffOakState }`
+- `pub import oakbox.fabric { EvaluateSweep }`
+- `pub import oakbox.fabric { ExpandSweepMatrix }`
+- `pub import oakbox.fabric { FABRIC_SCHEMA_VERSION }`
+- `pub import oakbox.fabric { FabricDeviceSpec }`
+- `pub import oakbox.fabric { FabricDown }`
+- `pub import oakbox.fabric { FabricInit }`
+- `pub import oakbox.fabric { FabricNodeSpec }`
+- `pub import oakbox.fabric { FabricNodeStatus }`
+- `pub import oakbox.fabric { FabricNodes }`
+- `pub import oakbox.fabric { FabricPlan }`
+- `pub import oakbox.fabric { FabricPlanResult }`
+- `pub import oakbox.fabric { FabricPlanStep }`
+- `pub import oakbox.fabric { FabricPolicy }`
+- `pub import oakbox.fabric { FabricProject }`
+- `pub import oakbox.fabric { FabricRoute }`
+- `pub import oakbox.fabric { FabricRuntime }`
+- `pub import oakbox.fabric { FabricSpec }`
+- `pub import oakbox.fabric { FabricStatus }`
+- `pub import oakbox.fabric { FabricSweepSpec }`
+- `pub import oakbox.fabric { FabricUp }`
+- `pub import oakbox.fabric { FabricWorkflowSpec }`
+- `pub import oakbox.fabric { FabricWorkflowStep }`
+- `pub import oakbox.fabric { InspectOakState }`
+- `pub import oakbox.fabric { LoadFabricSpec }`
+- `pub import oakbox.fabric { MaestroFlow }`
+- `pub import oakbox.fabric { MaestroRunResult }`
+- `pub import oakbox.fabric { MaestroStep }`
+- `pub import oakbox.fabric { OakStateDiff }`
+- `pub import oakbox.fabric { OakStateFileEntry }`
+- `pub import oakbox.fabric { OakStateManifest }`
+- `pub import oakbox.fabric { ParseFabricSpec }`
+- `pub import oakbox.fabric { PngCheckSummary }`
+- `pub import oakbox.fabric { RenderFabricInitToml }`
+- `pub import oakbox.fabric { RenderSweepHtml }`
+- `pub import oakbox.fabric { RestoreOakState }`
+- `pub import oakbox.fabric { RunMaestroSubset }`
+- `pub import oakbox.fabric { SimlockEntry }`
+- `pub import oakbox.fabric { SimlockManager }`
+- `pub import oakbox.fabric { SweepCell }`
+- `pub import oakbox.fabric { SweepCellResult }`
+- `pub import oakbox.fabric { SweepReport }`
+- `pub import oakbox.fabric { ValidateMaestroYaml }`
+- `pub import oakbox.fabric { WorkflowList }`
+- `pub import oakbox.fabric { WorkflowRun }`
+- `pub import oakbox.fabric { WorkflowRunResult }`
+- `pub import oakbox.fabric { WorkflowStepOutcome }`
+- `pub import oakbox.mesh { ComputeFrameEtag }`
+- `pub import oakbox.mesh { DEFAULT_JOB_LEASE_TTL_MS }`
+- `pub import oakbox.mesh { DEFAULT_MAX_JOB_QUEUE }`
+- `pub import oakbox.mesh { DecodeJobRequest }`
+- `pub import oakbox.mesh { DecodeJobResult }`
+- `pub import oakbox.mesh { EncodeJobRecord }`
+- `pub import oakbox.mesh { EncodeJobRequest }`
+- `pub import oakbox.mesh { EncodeJobResult }`
+- `pub import oakbox.mesh { EtagMatchesIfNoneMatch }`
+- `pub import oakbox.mesh { MIN_BROKER_TOKEN_LEN }`
+- `pub import oakbox.mesh { MeshBroker }`
+- `pub import oakbox.mesh { MeshBrokerConfig }`
+- `pub import oakbox.mesh { MeshBrokerState }`
+- `pub import oakbox.mesh { MeshFrameSnapshot }`
+- `pub import oakbox.mesh { MeshJobRecord }`
+- `pub import oakbox.mesh { MeshJobRequest }`
+- `pub import oakbox.mesh { MeshJobResult }`
+- `pub import oakbox.mesh { MeshJobState }`
+- `pub import oakbox.mesh { MeshJoinCodeRecord }`
+- `pub import oakbox.mesh { MeshNodeRecord }`
+- `pub import oakbox.mesh { MeshWorkerClient }`
+- `pub import oakbox.mesh { MeshWorkerConfig }`
+- `pub import oakbox.mesh { StartMeshBroker }`
+- `pub import oakbox.mesh { ValidateBrokerOrigin }`
+- `pub import oakbox.mesh { ValidateBrokerToken }`
+- `pub import oakbox.mesh { WorkerHttpReply }`
+- `pub import oakbox.mcp_server { MCP_MAX_LINE_BYTES }`
+- `pub import oakbox.mcp_server { MCP_TOOL_NAMES }`
+- `pub import oakbox.mcp_server { NewOakboxMcpHandle }`
+- `pub import oakbox.mcp_server { NewOakboxMcpServer }`
+- `pub import oakbox.mcp_server { OakboxMcpConfig }`
+- `pub import oakbox.mcp_server { OakboxMcpHandle }`
+- `pub import oakbox.mcp_server { OakboxMcpSession }`
+- `pub import oakbox.mcp_server { ServeOakboxMcpStdio }`
+
+## Module `oakbox.kernel` [Requires: `HAS_PROCESS`]
+Digest-only capability grants with constant-time digest verification, exact scope matching,
+- `pub struct GrantScope { pub role: String pub project: String pub target: String }` — Exact authorization scope bound to a capability grant.
+- `pub fun GrantScope.Eq(self, other: GrantScope) -> Bool`
+- `pub struct GrantRecord { pub grantId: String pub tokenDigest: Array[U8,32] pub scope: GrantScope pub issuedAtMs: I64 pub expiresAtMs: I64 }` — Stored grant metadata containing ONLY the 32-byte SHA-256 digest of the capability token.
+- `pub enum GrantVerification { Allowed(GrantRecord) InvalidToken ScopeMismatch NotYetValid Expired Revoked }` — Result of verifying a presented capability token against `GrantStore`.
+- `pub fun HashGrantToken(rawToken: String) -> Array[U8,32]` — Computes the 32-byte SHA-256 digest of a plaintext capability token.
+- `pub struct GrantStore { /* private fields */ }` — Digest-only capability grant registry. Plaintext tokens are never persisted or retained.
+- `pub fun GrantStore.New() -> GrantStore` — Creates an empty `GrantStore`.
+- `pub fun GrantStore.Issue(var self, grantId: String, rawToken: String, scope: GrantScope, issuedAtMs: I64, expiresAtMs: I64) -> Result[GrantRecord,KernelError]` — Registers a capability grant by hashing `rawToken` into a 32-byte digest.
+- `pub fun GrantStore.Revoke(var self, grantId: String)` — Revokes `grantId` so future verifications return `GrantVerification.Revoked`.
+- `pub fun GrantStore.IsRevoked(self, grantId: String) -> Bool` — Returns `true` if `grantId` has been revoked.
+- `pub fun GrantStore.Len(self) -> I64` — Returns the number of registered grant records.
+- `pub fun GrantStore.Verify(self, rawToken: String, requiredScope: GrantScope, nowMs: I64) -> GrantVerification` — Verifies `rawToken` using constant-time 32-byte digest comparison, checking revocation,
+- `pub enum LeaseState { Free Active OfflineRestore Cooldown }` — Current lease lifecycle state of a managed device.
+- `pub fun LeaseState.Name(self) -> String` — Returns the canonical name of this lease state.
+- `pub fun LeaseState.Parse(s: String) -> Option[LeaseState]` — Parses a canonical lease state name.
+- `pub fun LeaseState.Eq(self, other: LeaseState) -> Bool`
+- `pub fun LeaseState.ToString(self) -> String`
+- `pub struct DeviceRuntimeState { pub running: Bool pub frozen: Bool pub allEffectsCleared: Bool }` — Device runtime preconditions checked before granting normal or offline-restore leases.
+- `pub fun DeviceRuntimeState.IsRunningAndUnfrozen(self) -> Bool` — Returns `true` when device is running and unfrozen (required by `Acquire`).
+- `pub fun DeviceRuntimeState.IsStoppedAndCleared(self) -> Bool` — Returns `true` when device is stopped and all side effects are cleared
+- `pub struct LeaseRecord { pub deviceId: String pub state: LeaseState pub holder: String pub revision: I64 pub generation: I64 pub expiresAtMs: I64 pub cooldownUntilMs: I64 }` — Materialized lease snapshot for a bound device.
+- `pub struct JournalEntry { pub seq: I64 pub deviceId: String pub op: String pub state: LeaseState pub holder: String pub revision: I64 pub generation: I64 pub tsMs: I64 pub expiresAtMs: I64 pub cooldownUntilMs: I64 pub prevSha256: String pub crc32Hex: String pub sha256Hex: String }` — Single checksummed append-only entry stored in a `FileJournal`.
+- `pub struct FileJournal { pub path: String pub deviceId: String /* private fields */ }` — Append-only CRC32 + SHA-256 checksummed lease journal bound to an immutable `deviceId`.
+- `pub fun FileJournal.Open(path: String, deviceId: String) -> Result[FileJournal,KernelError]` — Opens or initializes a `FileJournal` at `path` bound to `deviceId`.
+- `pub fun FileJournal.Current(self) -> LeaseRecord` — Returns the current materialized `LeaseRecord`.
+- `pub fun FileJournal.EntryCount(self) -> I64` — Returns the number of verified append-only entries in this journal.
+- `pub fun FileJournal.Acquire(var self, holder: String, runtime: DeviceRuntimeState, nowMs: I64, ttlMs: I64) -> Result[LeaseRecord,KernelError]` — Acquires an active lease. Requires device `RunningAndUnfrozen` and no active/cooldown conflict.
+- `pub fun FileJournal.AcquireOfflineRestore(var self, holder: String, runtime: DeviceRuntimeState, nowMs: I64, ttlMs: I64) -> Result[LeaseRecord,KernelError]` — Acquires an offline-restore lease. Requires device stopped AND `AllEffectsCleared`.
+- `pub fun FileJournal.Release(var self, holder: String, expectedRevision: I64, expectedGeneration: I64, nowMs: I64) -> Result[LeaseRecord,KernelError]` — Releases the current lease, enforcing holder + revision + generation fencing.
+- `pub fun FileJournal.ReserveCooldown(var self, expectedRevision: I64, expectedGeneration: I64, nowMs: I64, cooldownMs: I64) -> Result[LeaseRecord,KernelError]` — Reserves a cooldown window on a free/released device with revision + generation fencing.
+- `pub fun FileJournal.Reconcile(var self, nowMs: I64) -> Result[LeaseRecord,KernelError]` — Reconciles expired active/offline leases or elapsed cooldowns into `Free`.
+- `pub const DEFAULT_MAX_ARCHIVE_PATH_LEN: I64` — Default maximum path length permitted in archive/manifest preflight.
+- `pub const DEFAULT_MAX_ARCHIVE_FILE_BYTES: I64` — Default maximum single-file byte budget (1 GiB).
+- `pub const DEFAULT_MAX_ARCHIVE_TOTAL_BYTES: I64` — Default maximum cumulative archive byte budget (4 GiB).
+- `pub const DEFAULT_MAX_ARCHIVE_ENTRIES: I64` — Default maximum archive entries (250,000).
+- `pub struct DualDigest { pub sha256: String pub blake3: String }` — Dual cryptographic digest pairing SHA-256 and BLAKE3 (64-char lowercase hex each).
+- `pub fun DualDigest.Eq(self, other: DualDigest) -> Bool`
+- `pub fun Digest32ToHex(digest: Array[U8,32]) -> String` — Formats a 32-byte digest array into a 64-character lowercase hex string.
+- `pub fun Sha256Hex(data: Slice[U8]) -> String` — Computes lowercase hex SHA-256 of `data`.
+- `pub fun Blake3Hex(data: Slice[U8]) -> String` — Computes lowercase hex BLAKE3 of `data`.
+- `pub fun HashDual(data: Slice[U8]) -> DualDigest` — Computes both SHA-256 and BLAKE3 digests of `data`.
+- `pub fun IsValidHex64(hex: String) -> Bool` — Validates a 64-character lowercase hex digest string.
+- `pub fun IsValidArchiveSegment(seg: String) -> Bool` — Validates a single path segment against `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`
+- `pub fun ValidateArchivePath(path: String, maxPathLen: I64) -> Result[String,KernelError]` — Validates a safe archive relative path fail-closed:
+- `pub struct ArchiveEntryPreflight { pub path: String pub size: I64 pub isSymlink: Bool pub isHardlink: Bool }` — Metadata entry submitted to archive preflight validation.
+- `pub struct ArchiveBudget { pub maxEntries: I64 pub maxFileBytes: I64 pub maxTotalBytes: I64 pub maxPathLen: I64 }` — Resource budget for archive preflight validation.
+- `pub fun PreflightArchiveEntries(entries: List[ArchiveEntryPreflight], budget: ArchiveBudget) -> Result[I64,KernelError]` — Preflights archive entries fail-closed: validates every path, rejects symlinks,
+- `pub fun CanonicalJsonString(val: json.Value) -> String` — Encodes `val` as recursively sorted, compact UTF-8 canonical JSON.
+- `pub fun HashCanonicalJson(val: json.Value) -> DualDigest` — Computes SHA-256 and BLAKE3 digests over the recursively sorted compact UTF-8 JSON of `val`.
+- `pub fun HashCanonicalJsonString(rawJson: String) -> Result[DualDigest,KernelError]` — Parses `rawJson`, canonicalizes it with recursive key sorting, and returns dual digests.
+- `pub fun SortStrings(var items: List[String])` — Utility: sorts a `List[String]` lexicographically in place.
+- `pub enum KernelErrorKind { InvalidInput InvalidPath SymlinkRejected HardlinkRejected LimitExceeded CorruptJournal DeviceMismatch FenceViolation LeaseConflict InvalidState IoError JsonError }` — Structured error categories returned by `oakbox.kernel`.
+- `pub fun KernelErrorKind.Name(self) -> String` — Returns the canonical string name of this error kind.
+- `pub fun KernelErrorKind.Eq(self, other: KernelErrorKind) -> Bool`
+- `pub fun KernelErrorKind.ToString(self) -> String`
+- `pub struct KernelError { pub kind: KernelErrorKind pub message: String }` — Structured error returned by fallible `oakbox.kernel` operations.
+- `pub fun KernelError.New(kind: KernelErrorKind, message: String) -> KernelError` — Constructs a new `KernelError`.
+- `pub fun KernelError.ToString(self) -> String`
+- `pub enum StepKind { Preflight DevRun Build Test XcTest KmpLink XcodeAsset Sign Archive Release Verify Sweep Boot }` — All 13 execution step kinds supported by the `oakbox` routing kernel.
+- `pub fun StepKind.Name(self) -> String` — Returns the canonical kebab-case identifier of this step kind.
+- `pub fun StepKind.Parse(s: String) -> Option[StepKind]` — Parses a canonical kebab-case step kind name.
+- `pub fun StepKind.IsMandatoryAppleHardware(self) -> Bool` — Returns `true` for the 5 immutable mandatory Apple-hardware steps:
+- `pub fun StepKind.All() -> List[StepKind]` — Returns all 13 `StepKind` variants in canonical order.
+- `pub fun StepKind.Eq(self, other: StepKind) -> Bool`
+- `pub fun StepKind.ToString(self) -> String`
+- `pub enum Provenance { LinuxEmulated LinuxKvm AppleHardware PhysicalDevice HarmonyDevice LocalHost }` — Execution host provenance class.
+- `pub fun Provenance.Name(self) -> String` — Returns the canonical name of this provenance.
+- `pub fun Provenance.Parse(s: String) -> Option[Provenance]` — Parses a canonical provenance name.
+- `pub fun Provenance.All() -> List[Provenance]` — Returns all 6 `Provenance` variants.
+- `pub fun Provenance.Eq(self, other: Provenance) -> Bool`
+- `pub fun Provenance.ToString(self) -> String`
+- `pub struct NodeDescriptor { pub id: String pub provenance: Provenance pub available: Bool pub priority: I64 pub labels: Map[String,String] }` — Candidate execution node advertised to the routing kernel.
+- `pub struct RoutingPolicy { pub deniedSteps: List[StepKind] pub stepOverrides: Map[String,List[Provenance]] pub preferenceOrder: List[Provenance] }` — Preference-ordered routing policy with immutable mandatory Apple-hardware guardrails.
+- `pub fun RoutingPolicy.Default() -> RoutingPolicy` — Returns the default routing policy with Apple-hardware guardrails enforced.
+- `pub enum RouteDecision { Selected(NodeDescriptor) Denied(String) Unavailable(String) ProvenanceRefused(String) }` — Typed routing outcome returned by `RouteStep`.
+- `pub fun RouteStep(policy: RoutingPolicy, step: StepKind, nodes: List[NodeDescriptor]) -> RouteDecision` — Evaluates `policy` for `step` against `nodes` in preference order, returning
+
+## Module `oakbox.world` [Requires: `HAS_THREADS`]
+Redacted HTTP cassette recorder (1,024-exchange / 16 MiB budget) and deterministic
+- `pub const MAX_CASSETTE_EXCHANGES: I64` — Maximum number of HTTP exchanges retained in a single cassette (`1,024`).
+- `pub const MAX_CASSETTE_BYTES: I64` — Maximum cumulative byte budget for a single cassette (`16 MiB`).
+- `pub struct CassetteExchange { pub seq: I64 pub virtualTimeMs: I64 pub method: String pub path: String pub requestHeaders: Map[String,String] pub requestBody: String pub requestBodyHash: String pub requestOpaque: Bool pub responseStatus: I64 pub responseContentType: String pub responseHeaders: Map[String,String] pub responseBody: String pub responseOpaque: Bool }` — Single redacted HTTP request/response exchange recorded in a cassette.
+- `pub struct CassetteRecorder { /* private fields */ }` — Thread-safe redacted HTTP cassette recorder capped at 1,024 exchanges / 16 MiB.
+- `pub fun CassetteRecorder.New(redactor: Redactor) -> CassetteRecorder` — Creates a `CassetteRecorder` with default limits (`1,024` exchanges, `16 MiB`).
+- `pub fun CassetteRecorder.WithLimits(redactor: Redactor, maxExchanges: I64, maxBytes: I64) -> CassetteRecorder` — Creates a `CassetteRecorder` with explicit exchange and byte caps.
+- `pub fun CassetteRecorder.Record(self, virtualTimeMs: I64, method: String, target: String, reqHeaders: Map[String,String], reqContentType: String, reqBody: Slice[U8], respStatus: I64, respHeaders: Map[String,String], respContentType: String, respBody: Slice[U8]) -> Result[CassetteExchange,OakError]` — Records a single HTTP exchange after scrubbing sensitive headers, query params, and bodies.
+- `pub fun CassetteRecorder.Exchanges(self) -> List[CassetteExchange]` — Returns an immutable snapshot of all recorded exchanges.
+- `pub fun CassetteRecorder.TotalBytes(self) -> I64` — Returns the recorded byte footprint.
+- `pub fun CassetteRecorder.EncodeJson(self) -> String` — Serializes all recorded exchanges to canonical JSON.
+- `pub fun EncodeCassetteJson(exchanges: List[CassetteExchange]) -> String` — Serializes a list of `CassetteExchange`s into canonical JSON.
+- `pub fun DecodeCassetteJson(raw: String) -> Result[List[CassetteExchange],OakError]` — Decodes a canonical JSON cassette into `List[CassetteExchange]`.
+- `pub struct CassetteMatcher { /* private fields */ }` — Deterministic sequential offline cassette matcher.
+- `pub fun CassetteMatcher.New(exchanges: List[CassetteExchange], redactor: Redactor) -> CassetteMatcher` — Creates a deterministic `CassetteMatcher` over `exchanges`.
+- `pub fun CassetteMatcher.Cursor(self) -> I64` — Returns the current 0-based cursor index.
+- `pub fun CassetteMatcher.MatchNext(self, method: String, target: String, contentType: String, body: Slice[U8]) -> Result[CassetteExchange,OakError]` — Matches the next recorded exchange deterministically by `(method, redactedPath, redactedBodyHash)`.
+- `pub struct VirtualClock { /* private fields */ }` — Thread-safe deterministic virtual millisecond clock independent of wall time.
+- `pub fun VirtualClock.New(startMs: I64) -> Result[VirtualClock,OakError]` — Creates a new `VirtualClock` starting at `startMs` (`>= 0`), unfrozen.
+- `pub fun VirtualClock.Zero() -> VirtualClock` — Creates a `VirtualClock` starting at epoch `0` ms, unfrozen.
+- `pub fun VirtualClock.NowMs(self) -> I64` — Returns the current virtual timestamp in milliseconds.
+- `pub fun VirtualClock.IsFrozen(self) -> Bool` — Returns `true` if the clock is currently frozen.
+- `pub fun VirtualClock.Freeze(self)` — Freezes the clock so `Tick` and `AdvanceIfExpected` cannot advance virtual time.
+- `pub fun VirtualClock.Unfreeze(self)` — Unfreezes the clock, allowing subsequent `Tick` and `AdvanceIfExpected` calls.
+- `pub fun VirtualClock.SetMs(self, epochMs: I64) -> Result[I64,OakError]` — Explicitly sets virtual time to `epochMs` (`>= 0`), even while frozen (for replay/restore).
+- `pub fun VirtualClock.Tick(self, deltaMs: I64) -> Result[I64,OakError]` — Advances virtual time by `deltaMs` (`>= 0`). Rejects negative deltas and frozen clocks.
+- `pub fun VirtualClock.AdvanceMs(self, deltaMs: I64) -> Result[I64,OakError]` — Alias for `Tick(deltaMs)` advancing monotonically when unfrozen.
+- `pub fun VirtualClock.AdvanceIfExpected(self, expectedMs: I64, deltaMs: I64) -> Result[I64,OakError]` — Atomically advances the clock by `deltaMs` ONLY IF the current virtual time equals
+- `pub const MAX_CRASH_CASES: I64` — Maximum number of crash cases generated in a single `CrashPlan`.
+- `pub const SQLITE_WAL_HEADER_BYTES: I64` — SQLite3 WAL file header length in bytes.
+- `pub const SQLITE_WAL_FRAME_HEADER_BYTES: I64` — SQLite3 WAL per-frame header length in bytes.
+- `pub enum CrashCaseKind { Before WalHeaderOnly WalFrameBoundary WalMidFrameTorn PendingRename Upgrade After }` — Kind of synthesized crash-consistency state.
+- `pub fun CrashCaseKind.Name(self) -> String` — Returns the canonical name of this crash case kind.
+- `pub fun CrashCaseKind.Eq(self, other: CrashCaseKind) -> Bool`
+- `pub struct CrashFileOp { pub path: String pub sourceBlake3: String pub sourceSha256: String pub truncateBytes: I64 }` — File operation applied on top of the `before` snapshot to materialize a crash case.
+- `pub struct CrashCase { pub index: I64 pub kind: CrashCaseKind pub description: String pub targetPath: String pub useAfterBase: Bool pub ops: List[CrashFileOp] }` — Single deterministic crash state inside a `CrashPlan`.
+- `pub struct CrashPlan { pub seed: U64 pub beforeDigest: String pub afterDigest: String pub cases: List[CrashCase] }` — Seeded collection of crash-consistency test cases between `before` and `after` worlds.
+- `pub fun CrashPlan.Between(store: WorldStore, before: WorldSnapshot, after: WorldSnapshot, seed: U64, maxCases: I64) -> Result[CrashPlan,OakError]` — Builds a deterministic SplitMix64-seeded `CrashPlan` between `before` and `after`
+- `pub fun CrashPlan.Capture(store: WorldStore, beforeDir: String, afterDir: String, beforeEpochMs: I64, afterEpochMs: I64, seed: U64, maxCases: I64) -> Result[CrashPlan,OakError]` — Convenience helper: snapshots `beforeDir` and `afterDir` into `store` and builds a `CrashPlan`.
+- `pub fun CrashPlan.Materialize(self, store: WorldStore, index: I64, label: String) -> Result[WorldFork,OakError]` — Materializes crash case `index` into an isolated writable fork `<home>/forks/<label>`.
+- `pub struct ProxyConfig { pub listenHost: String pub listenPort: U16 pub upstreamHost: String pub upstreamPort: U16 pub ioTimeoutMs: I64 pub maxRequestBytes: I64 pub maxResponseBytes: I64 }` — Configuration for the loopback HTTP/1.1 `FaultProxy`.
+- `pub struct TcpRelayConfig { pub listenHost: String pub listenPort: U16 pub upstreamHost: String pub upstreamPort: U16 pub ioTimeoutMs: I64 }` — Configuration for the loopback opaque TCP relay (`StartTcp`).
+- `pub struct ReplayConfig { pub listenHost: String pub listenPort: U16 pub ioTimeoutMs: I64 pub maxRequestBytes: I64 }` — Configuration for the loopback offline cassette replay server (`StartReplay`).
+- `pub struct FaultProxy { /* private fields */ }` — Live loopback HTTP/1.1 fault-injecting reverse proxy.
+- `pub fun FaultProxy.Start(cfg: ProxyConfig, engine: FaultEngine) -> Result[FaultProxy,OakError]` — Starts a loopback HTTP/1.1 `FaultProxy` with `cfg` and `engine`.
+- `pub fun FaultProxy.Port(self) -> U16` — Returns the bound local TCP port.
+- `pub fun FaultProxy.Addr(self) -> String` — Returns the bound loopback address (`host:port`).
+- `pub fun FaultProxy.Stop(var self)` — Stops accepting connections and drains active handlers cleanly.
+- `pub struct TcpRelay { /* private fields */ }` — Live loopback opaque TCP relay (`StartTcp`).
+- `pub fun TcpRelay.Port(self) -> U16` — Returns the bound local TCP port.
+- `pub fun TcpRelay.Stop(var self)` — Stops the TCP relay cleanly.
+- `pub struct ReplayServer { /* private fields */ }` — Live loopback offline cassette replay HTTP/1.1 server (`StartReplay`).
+- `pub fun ReplayServer.Port(self) -> U16` — Returns the bound local TCP port.
+- `pub fun ReplayServer.Stop(var self)` — Stops the replay server cleanly.
+- `pub fun StartProxy(cfg: ProxyConfig, engine: FaultEngine, recorder: Option[CassetteRecorder]) -> Result[FaultProxy,OakError]` — Starts a loopback HTTP/1.1 `FaultProxy` with optional redacted `CassetteRecorder`.
+- `pub fun StartTcp(cfg: TcpRelayConfig, engine: FaultEngine) -> Result[TcpRelay,OakError]` — Starts a loopback opaque bidirectional TCP relay gated by `engine`.
+- `pub fun StartReplay(cfg: ReplayConfig, matcher: CassetteMatcher) -> Result[ReplayServer,OakError]` — Starts a loopback offline HTTP/1.1 cassette replay server backed by `matcher`.
+- `pub const FAULT_RING_CAPACITY: I64` — Ring buffer capacity for `FaultEngine` trace events (`4,096`).
+- `pub enum FaultAction { Pass DropAfterCommit DelayMs(I64) InjectStatus(I64, String) TruncateBody(I64) ResetTcp CorruptJson Offline Reconnect DropProbability(F64) }` — All deterministic fault injection modes supported by `FaultEngine` and `FaultProxy`.
+- `pub fun FaultAction.EventKind(self) -> String` — Returns the canonical `.oaktrace` event kind string for this action.
+- `pub fun FaultAction.Describe(self) -> String` — Returns a human-readable description of this action.
+- `pub fun FaultAction.ToString(self) -> String`
+- `pub struct FaultRule { pub id: String pub method: String pub pathPrefix: String pub targetSeq: I64 pub probability: F64 pub action: FaultAction }` — Declarative fault rule matching HTTP method, path prefix, sequence number, and probability.
+- `pub struct SplitMix64 { pub state: U64 }` — Deterministic 64-bit SplitMix64 PRNG.
+- `pub fun SplitMix64.New(seed: U64) -> SplitMix64` — Creates a new SplitMix64 generator initialized with `seed`.
+- `pub fun SplitMix64.NextU64(var self) -> U64` — Generates the next deterministic 64-bit unsigned integer.
+- `pub fun SplitMix64.NextFloat01(var self) -> F64` — Generates a uniform deterministic float in `[0.0, 1.0)`.
+- `pub struct EventRingSlice { pub events: List[TraceEvent] pub nextCursor: I64 pub droppedCount: I64 pub gapDetected: Bool }` — Result of reading events from the 4,096-event ring buffer starting at a cursor.
+- `pub struct FaultDecision { pub seq: I64 pub action: FaultAction pub matchedRuleId: String pub event: TraceEvent }` — Outcome of evaluating a request against `FaultEngine`.
+- `pub struct FaultEngine { /* private fields */ }` — Seeded, thread-safe deterministic fault engine with 4,096-event ring buffer & cursor-gap detection.
+- `pub fun FaultEngine.New(seed: U64, rules: List[FaultRule], clock: VirtualClock) -> FaultEngine` — Creates a new `FaultEngine` with `seed`, ordered `rules`, and `clock`.
+- `pub fun FaultEngine.Clock(self) -> VirtualClock` — Returns the `VirtualClock` attached to this engine.
+- `pub fun FaultEngine.SetOffline(self, offline: Bool)` — Explicitly toggles network offline mode (`true` = `Offline`, `false` = `Reconnect`).
+- `pub fun FaultEngine.IsOffline(self) -> Bool` — Returns `true` if the engine is currently in simulated `Offline` state.
+- `pub fun FaultEngine.Evaluate(self, method: String, path: String) -> FaultDecision` — Evaluates an HTTP request (`method`, `path`) deterministically and records a `TraceEvent`.
+- `pub fun FaultEngine.RecordEvent(self, kind: String, target: String, ruleId: String, detail: String, metadata: Map[String,String]) -> TraceEvent` — Appends an auxiliary `TraceEvent` to the 4,096-event ring buffer.
+- `pub fun FaultEngine.EventsSince(self, cursor: I64) -> EventRingSlice` — Reads events emitted after `cursor` (`0` = from oldest available), reporting cursor-gap
+- `pub fun FaultEngine.Events(self) -> List[TraceEvent]` — Returns all currently retained events in chronological order (up to 4,096).
+- `pub fun StripQueryString(target: String) -> String` — Strips the `?query` suffix from an HTTP request target.
+- `pub fun ValidateLoopbackHost(host: String) -> Result[String,OakError]` — Strictly validates loopback host allowlist: ONLY `127.0.0.1`, `localhost`, `::1`, `[::1]`.
+- `pub fun ValidateLoopbackTarget(host: String, port: U16) -> Result[String,OakError]` — Strictly validates loopback host + non-zero port against SSRF.
+- `pub struct RawHttpRequest { pub method: String pub target: String pub version: String pub headers: List[smart_http.HeaderEntry] pub body: List[U8] }` — Parsed HTTP/1.1 request message.
+- `pub struct RawHttpResponse { pub version: String pub status: I64 pub reason: String pub headers: List[smart_http.HeaderEntry] pub body: List[U8] }` — Parsed HTTP/1.1 response message.
+- `pub fun CorruptJsonBytes(body: Slice[U8]) -> List[U8]` — Corrupts JSON payload bytes deterministically so strict JSON parsers reject them.
+- `pub fun TruncateBodyBytes(body: Slice[U8], maxBytes: I64) -> List[U8]` — Truncates `body` to at most `maxBytes` bytes.
+- `pub fun HttpReasonPhrase(status: I64) -> String` — Standard HTTP/1.1 reason phrase for common status codes.
+- `pub fun BuildHttpResponseBytes(status: I64, contentType: String, body: Slice[U8]) -> List[U8]` — Builds wire bytes for a synthetic HTTP/1.1 response with `Connection: close`.
+- `pub const MIN_MULTI_PARTICIPANTS: I64` — Minimum participants required in a `MultiWorld` cut.
+- `pub const MAX_MULTI_PARTICIPANTS: I64` — Maximum participants allowed in a `MultiWorld` cut.
+- `pub struct MultiParticipant { pub id: String pub workDir: String pub paused: Bool }` — Single local participant participating in a coordinated `MultiWorld` cut.
+- `pub struct ParticipantSnap { pub participantId: String pub worldDigest: String pub totalFiles: I64 pub totalBytes: I64 }` — Sealed snapshot entry for one participant inside a published multi-world generation.
+- `pub struct MultiGeneration { pub generation: I64 pub epochMs: I64 pub cutDigest: String pub participants: List[ParticipantSnap] }` — Published atomic generation across all participants in a `MultiWorld`.
+- `pub enum Cut { Consistent(MultiGeneration) InconsistentLimitation(String, String) }` — Outcome of a coordinated `MultiWorld.Snapshot` cut.
+- `pub struct MultiWorld { pub store: WorldStore pub multiDir: String }` — Coordinates atomic multi-participant snapshots over a shared `WorldStore`.
+- `pub fun MultiWorld.Open(store: WorldStore) -> Result[MultiWorld,OakError]` — Opens or initializes a `MultiWorld` coordinator backed by `store`.
+- `pub fun MultiWorld.CurrentGeneration(self) -> Result[Option[MultiGeneration],OakError]` — Loads the currently published `MultiGeneration`, or `.None` if none published yet.
+- `pub fun MultiWorld.Snapshot(self, participants: List[MultiParticipant], epochMs: I64) -> Result[Cut,OakError]` — Captures an atomic cut across `2..=32` local participants at `epochMs`.
+- `pub struct QmpResponse { pub ok: Bool pub returnJson: String pub errorClass: String pub errorDesc: String }` — Parsed QMP JSON response frame (`return` or `error` object).
+- `pub fun BuildQmpCapabilitiesCmd() -> String` — Builds the QMP capability negotiation command (`qmp_capabilities`).
+- `pub fun BuildQmpStandbyCmd() -> String` — Builds the QMP standby (`stop`) command to pause guest vCPUs cleanly.
+- `pub fun BuildQmpWakeCmd() -> String` — Builds the QMP wake (`cont`) command to resume guest vCPUs cleanly.
+- `pub fun BuildQmpRegisterSampleCmd() -> String` — Builds the QMP register sample command (`human-monitor-command` -> `info registers`)
+- `pub fun BuildQmpQueryStatusCmd() -> String` — Builds a QMP `query-status` command to inspect VM running/paused state.
+- `pub fun ParseQmpResponse(line: String) -> Result[QmpResponse,OakError]` — Parses a single QMP JSON line into a structured `QmpResponse`.
+- `pub struct IcountStep { pub step: I64 pub icount: I64 pub pcHex: String pub registerDigest: String pub label: String }` — Deterministic register-sample fingerprint at a single guest `icount` step.
+- `pub fun IcountStep.Eq(self, other: IcountStep) -> Bool`
+- `pub struct ReplayPlan { pub divergentStep: I64 pub divergentIcount: I64 pub rewindToStep: I64 pub rewindToIcount: I64 pub reason: String }` — Actionable deterministic replay plan emitted on `RrOutcome.Diverged`.
+- `pub enum RrOutcome { Matched(I64) Diverged(I64, I64, ReplayPlan) }` — Result of comparing a replayed `IcountLedger` against a recorded golden `IcountLedger`.
+- `pub fun DigestRegisterSample(sampleText: String) -> String` — Hashes raw register sample text into a deterministic 64-char BLAKE3 hex fingerprint.
+- `pub struct IcountLedger { pub runId: String pub seed: U64 pub steps: List[IcountStep] }` — Append-only deterministic QEMU `icount` record/replay ledger.
+- `pub fun IcountLedger.New(runId: String, seed: U64) -> IcountLedger` — Creates an empty `IcountLedger` for `runId` and `seed`.
+- `pub fun IcountLedger.RecordStep(var self, icount: I64, pcHex: String, registerSample: String, label: String) -> Result[IcountStep,OakError]` — Appends a monotonically increasing `icount` register sample checkpoint.
+- `pub fun IcountLedger.CompareWith(self, replay: IcountLedger) -> RrOutcome` — Compares `self` (recorded golden ledger) against `replay` step-by-step.
+- `pub fun IcountLedger.EncodeNdjson(self) -> String` — Encodes this `IcountLedger` into deterministic NDJSON lines.
+- `pub fun IcountLedger.DecodeNdjson(runId: String, seed: U64, raw: String) -> Result[IcountLedger,OakError]` — Decodes NDJSON ledger lines back into an `IcountLedger`.
+- `pub enum PayloadClass { Json FormUrlEncoded Text OpaqueBinary }` — Classification of an HTTP request/response payload for cassette recording & redaction.
+- `pub fun PayloadClass.Name(self) -> String` — Returns canonical string name of this payload class.
+- `pub fun PayloadClass.IsOpaque(self) -> Bool` — Returns `true` if the payload is classified as opaque/binary.
+- `pub fun PayloadClass.Eq(self, other: PayloadClass) -> Bool`
+- `pub fun ClassifyPayload(contentType: String, body: Slice[U8]) -> PayloadClass` — Classifies an HTTP payload using `Content-Type` and byte inspection.
+- `pub struct Redactor { pub headerKeys: List[String] pub secretKeys: List[String] pub mask: String }` — Sensitive-value redactor covering HTTP headers, JSON fields, form/URL parameters, and logs.
+- `pub fun Redactor.Default() -> Redactor` — Creates the default `Redactor` scrubbing `Authorization`, `Cookie`, `Set-Cookie`,
+- `pub fun Redactor.WithExtraKeys(extraKeys: List[String]) -> Redactor` — Creates a `Redactor` extending defaults with extra case-insensitive keys.
+- `pub fun Redactor.IsSensitiveKey(self, name: String) -> Bool` — Returns `true` if `name` matches any sensitive header or credential key.
+- `pub fun Redactor.RedactHeader(self, name: String, value: String) -> String` — Redacts a single header value when its header `name` is sensitive.
+- `pub fun Redactor.RedactHeaders(self, headers: Map[String,String]) -> Map[String,String]` — Redacts all sensitive headers in `headers`.
+- `pub fun Redactor.RedactJsonValue(self, val: json.Value) -> json.Value` — Recursively redacts sensitive object fields inside `val`.
+- `pub fun Redactor.RedactJson(self, raw: String) -> Result[String,OakError]` — Parses JSON text, redacts all sensitive fields, and returns compact sorted canonical JSON.
+- `pub fun Redactor.RedactUrlQuery(self, target: String) -> String` — Redacts credential query parameters in a URL or path (`?token=abc&ok=1` -> `?token=[REDACTED]&ok=1`).
+- `pub fun Redactor.RedactFormBody(self, form: String) -> String` — Redacts sensitive keys in an `application/x-www-form-urlencoded` string (`a=1&password=x`).
+- `pub fun Redactor.RedactText(self, text: String) -> String` — Redacts sensitive key/value patterns (`Key: value`, `key=value`, `"key": "value"`) in free-form text.
+- `pub fun Redactor.RedactPayload(self, contentType: String, body: Slice[U8]) -> AnonPos(String,PayloadClass)` — Redacts an HTTP body according to its classified `PayloadClass`.
+- `pub fun EncodeTraceRedacted(events: List[TraceEvent], redactor: Redactor) -> String` — Encodes `TraceEvent`s into `.oaktrace` NDJSON after scrubbing sensitive details and metadata.
+- `pub const DEFAULT_MAX_WORLD_ENTRIES: I64` — Default maximum files per world snapshot (`250,000`).
+- `pub const DEFAULT_MAX_WORLD_FILE_BYTES: I64` — Default maximum single-file byte limit (`1 GiB`).
+- `pub const DEFAULT_MAX_WORLD_TOTAL_BYTES: I64` — Default maximum cumulative snapshot byte limit (`4 GiB`).
+- `pub const DEFAULT_MAX_WORLD_PATH_LEN: I64` — Default maximum relative path length.
+- `pub struct WorldLimits { pub maxEntries: I64 pub maxFileBytes: I64 pub maxTotalBytes: I64 pub maxPathLen: I64 }` — Resource caps enforced fail-closed by `WorldStore`.
+- `pub fun WorldLimits.Default() -> WorldLimits` — Returns default `simbox`-parity limits (1 GiB/file, 4 GiB total, 250k entries).
+- `pub struct WorldFileEntry { pub path: String pub mode: I64 pub size: I64 pub sha256: String pub blake3: String }` — File entry recorded in a sealed `<digest>.oakworld` manifest.
+- `pub struct WorldSnapshot { pub digest: String pub epochMs: I64 pub totalFiles: I64 pub totalBytes: I64 pub files: List[WorldFileEntry] }` — Immutable sealed `<digest>.oakworld` snapshot manifest.
+- `pub struct WorldFork { pub label: String pub parentDigest: String pub workDir: String pub manifest: WorldSnapshot }` — Writable isolated fork created by `WorldStore.Fork`.
+- `pub struct WorldStore { pub homeDir: String pub limits: WorldLimits }` — Content-addressed world snapshot & fork store rooted under `OAKBOX_HOME`.
+- `pub fun WorldStore.Open(homeDir: String) -> Result[WorldStore,OakError]` — Opens or initializes a `WorldStore` under `homeDir` (`OAKBOX_HOME`) with default limits.
+- `pub fun WorldStore.OpenWithLimits(homeDir: String, limits: WorldLimits) -> Result[WorldStore,OakError]` — Opens or initializes a `WorldStore` under `homeDir` with custom `WorldLimits`.
+- `pub fun WorldStore.Snap(self, dir: String, epochMs: I64) -> Result[WorldSnapshot,OakError]` — Captures `dir` into a sealed `<digest>.oakworld` manifest + content-addressed CAS blobs.
+- `pub fun WorldStore.Load(self, digest: String) -> Result[WorldSnapshot,OakError]` — Loads and cryptographically verifies a sealed `<digest>.oakworld` manifest.
+- `pub fun WorldStore.Fork(self, digest: String, label: String) -> Result[WorldFork,OakError]` — Creates a writable isolated copy of sealed snapshot `digest` under `<home>/forks/<label>`.
+- `pub fun WorldStore.Restore(self, digest: String, targetDir: String) -> Result[WorldSnapshot,OakError]` — Cleanly restores sealed snapshot `digest` into `targetDir`, verifying every file's
+- `pub fun WorldStore.RecoverStaging(self) -> Result[I64,OakError]` — Performs lock-checked cleanup of abandoned staging artifacts under `<home>/staging/`.
+- `pub fun WorldStore.List(self) -> Result[List[String],OakError]` — Lists all sealed `.oakworld` snapshot digests in lexicographical order.
+- `pub fun WorldStore.ReadBlob(self, blake3Hex: String) -> Result[List[U8],OakError]` — Reads and verifies a content-addressed blob by its BLAKE3 hex digest.
+- `pub fun WorldStore.ReadBlobVerified(self, blake3Hex: String, sha256Hex: String) -> Result[List[U8],OakError]` — Reads and verifies a content-addressed blob against both BLAKE3 and SHA-256 digests.
+- `pub fun ValidateLabel(label: String) -> Result[Unit,OakError]` — Validates a fork label or safe identifier (`[A-Za-z0-9._-]`, 1..=64, no `..`).
+- `pub fun ValidateRelPath(relPath: String, maxLen: I64) -> Result[String,OakError]` — Validates a sandbox-relative file path fail-closed (no empty, NUL/control, absolute, drive, `..`, `.`).
+- `pub fun CheckNoSymlinkChain(rootDir: String, relPath: String) -> Result[Unit,OakError]` — Verifies via `Lstat` that `rootDir` and every existing component along `relPath` is not a symlink.
+- `pub fun ComputeWorldDigest(epochMs: I64, files: List[WorldFileEntry]) -> String` — Computes the deterministic BLAKE3 digest of a sealed `.oakworld` manifest.
+- `pub const VERSION: String` — Current `oakbox` library semantic version.
+- `pub enum OakErrorKind { InvalidInput InvalidPath SymlinkRejected LimitExceeded NotFound AlreadyExists IoError JsonError NetworkError SsrfBlocked FaultError VerifyFailed StaleClock ClockFrozen OpaqueRefused Unsupported Internal }` — Structured error categories returned across `oakbox.world`.
+- `pub fun OakErrorKind.Name(self) -> String` — Returns the canonical name of this error kind.
+- `pub fun OakErrorKind.Eq(self, other: OakErrorKind) -> Bool`
+- `pub fun OakErrorKind.ToString(self) -> String`
+- `pub struct OakError { pub kind: OakErrorKind pub message: String }` — Structured error returned by all fallible `oakbox.world` operations.
+- `pub fun OakError.New(kind: OakErrorKind, message: String) -> OakError` — Creates a new `OakError`.
+- `pub fun OakError.FromKernel(err: kernel.KernelError) -> OakError` — Maps a `kernel.KernelError` into an `OakError`.
+- `pub fun OakError.ToString(self) -> String`
+- `pub struct TraceEvent { pub seq: I64 pub tsMs: I64 pub kind: String pub target: String pub detail: String pub ruleId: String pub metadata: Map[String,String] }` — Deterministic event record serialized in `.oaktrace` NDJSON files.
+- `pub fun TraceEvent.EncodeLine(self) -> String` — Encodes this trace event into a canonical single-line JSON object.
+- `pub fun EncodeTraceEvent(ev: TraceEvent) -> String` — Encodes a `TraceEvent` into a deterministic single-line JSON object.
+- `pub fun DecodeTraceEvent(line: String) -> Result[TraceEvent,OakError]` — Decodes a single `.oaktrace` JSON line into a `TraceEvent`.
+- `pub fun EncodeTrace(events: List[TraceEvent]) -> String` — Encodes a list of `TraceEvent`s into `.oaktrace` NDJSON (LF-terminated lines).
+- `pub fun DecodeTrace(content: String) -> Result[List[TraceEvent],OakError]` — Decodes `.oaktrace` NDJSON text into `List[TraceEvent]`, skipping blank lines.
+- `pub fun SortStrings(var items: List[String])` — Sorts a `List[String]` lexicographically in place.
+
+## Module `oakbox.verify` [Requires: `HAS_PROCESS`]
+Monotone history bisection over a pinned `history.json` (`oakbox.verify`).
+- `pub struct HistoryRevision { pub id: String pub artifactSha256: String pub world: String pub metadata: Map[String,String] }` — Single ordered revision entry inside a pinned `history.json`.
+- `pub struct HistoryFile { pub historySha256: String pub checkpointSha256: String pub specSha256: String pub revisions: List[HistoryRevision] }` — Pinned bisection history manifest (`history.json`).
+- `pub enum RevisionEval { Pass Fail(String) Inconclusive(String) }` — Result of evaluating a single revision during bisection.
+- `pub struct BisectProbe { pub index: I64 pub revisionId: String pub status: String pub detail: String }` — Record of a single revision probe performed during bisection.
+- `pub enum BisectVerdict { Exact Range Inconclusive }` — Typed outcome of `BisectHistory`.
+- `pub fun BisectVerdict.Name(self) -> String` — Returns the canonical name of this bisection verdict.
+- `pub fun BisectVerdict.Eq(self, other: BisectVerdict) -> Bool`
+- `pub struct BisectResult { pub verdict: BisectVerdict pub lastGoodIndex: I64 pub firstBadIndex: I64 pub lastGood: Option[HistoryRevision] pub firstBad: Option[HistoryRevision] pub suspectRevisions: List[HistoryRevision] pub failureId: String pub reason: String pub probes: List[BisectProbe] }` — Full report returned by `BisectHistory`.
+- `pub fun LoadPinnedHistory(historyPath: String, explicitSha256: Option[String]) -> Result[HistoryFile,world.OakError]` — Loads and validates a pinned `history.json` file (enforcing SHA-256 pin if provided or
+- `pub fun ParseHistoryJson(rawText: String, historySha256: String) -> Result[HistoryFile,world.OakError]` — Parses a `history.json` text payload and verifies required pinned SHA-256 fields.
+- `pub fun BisectHistory(history: HistoryFile, spec: PinnedSpec, baselineWorldDir: Option[String]) -> Result[BisectResult,world.OakError]` — Runs monotone bisection over `history` against a pinned `spec` using each revision's
+- `pub fun BisectHistoryWithEval(history: HistoryFile, spec: PinnedSpec, evalFn: Func(HistoryRevision)->Result[RevisionEval,world.OakError]) -> Result[BisectResult,world.OakError]` — Runs monotone bisection over `history` against a pinned `spec` with a custom revision evaluator.
+- `pub enum DiffKind { Filesystem Sqlite Json Toml Yaml Plist Png HttpTranscript }` — Semantic category of a difference discovered between two worlds.
+- `pub fun DiffKind.Name(self) -> String` — Returns the canonical lowercase identifier for this diff kind.
+- `pub fun DiffKind.Eq(self, other: DiffKind) -> Bool`
+- `pub struct FirstDifference { pub kind: DiffKind pub path: String pub pointer: String pub summary: String pub expected: String pub actual: String }` — First (or individual) semantic difference between expected (`world_a`) and actual (`world_b`).
+- `pub struct DiffOptions { pub pngMaxDiffRatio: F64 pub ignorePaths: List[String] pub maxDifferences: I64 }` — Options controlling semantic world diffing.
+- `pub struct WorldDiffResult { pub identical: Bool pub firstDifference: Option[FirstDifference] pub differences: List[FirstDifference] pub failureId: String }` — Full result returned by `DiffWorlds` / `DiffWorldDirs`.
+- `pub fun DiffWorlds(worldA: String, worldB: String) -> Result[WorldDiffResult,world.OakError]` — Path-ordered semantic diff between two world directories (`worldA` = expected, `worldB` = actual).
+- `pub fun DiffWorldDirs(dirA: String, dirB: String, opts: DiffOptions) -> Result[WorldDiffResult,world.OakError]` — Path-ordered semantic diff between two world directories with configurable `DiffOptions`.
+- `pub fun ComputeDiffFailureId(first: FirstDifference, diffCount: I64) -> String` — Computes a deterministic SHA-256 semantic witness `failure_id` for a `FirstDifference`.
+- `pub struct PngDiffResult { pub identical: Bool pub dimensionMismatch: Bool pub expectedWidth: I64 pub expectedHeight: I64 pub actualWidth: I64 pub actualHeight: I64 pub totalPixels: I64 pub changedPixels: I64 pub diffRatio: F64 pub firstX: I64 pub firstY: I64 pub summary: String }` — Result of comparing two PNG images pixel-by-pixel.
+- `pub fun DiffJsonValues(expected: json.Value, actual: json.Value, kind: DiffKind, path: String) -> List[FirstDifference]` — Compares two decoded `std.json.Value` trees and returns RFC 6901 JSON Pointer diffs.
+- `pub fun DiffPngBytes(expectedBytes: List[U8], actualBytes: List[U8], maxDiffRatio: F64) -> Result[PngDiffResult,world.OakError]` — Decodes and diffs two PNG images via `lin-community/image`.
+- `pub fun ResolveJsonPointer(root: json.Value, pointer: String) -> Option[json.Value]` — Resolves an RFC 6901 JSON Pointer (`""`, `"/a/b"`, `"/arr/0"`) against `root`.
+- `pub fun TomlToJson(v: toml.Value) -> json.Value` — Converts a `toml.Value` into a canonical `std.json.Value`.
+- `pub struct CommandSpec { pub program: String pub args: List[String] pub cwd: Option[String] pub env: Map[String,String] }` — Direct-argv command specification (zero shell expansion).
+- `pub struct CommandReceipt { pub role: String pub program: String pub args: List[String] pub worldDir: String pub seed: I64 pub exitCode: I64 pub stdoutSha256: String pub stderrSha256: String pub stdout: String pub stderr: String pub durationMs: I64 }` — Cryptographic receipt captured from a single process invocation.
+- `pub enum EquivVerdict { Equivalent Diff InvalidBaseline SpecFailed }` — Typed verdict returned by `RunEquiv`.
+- `pub fun EquivVerdict.Name(self) -> String` — Returns the canonical name of this equivalence verdict.
+- `pub fun EquivVerdict.Eq(self, other: EquivVerdict) -> Bool`
+- `pub struct EquivConfig { pub baseWorldDir: String pub workRootDir: String pub seed: I64 pub baselineCmd: CommandSpec pub candidateCmd: CommandSpec pub specPath: Option[String] pub specSha256: Option[String] pub diffOptions: DiffOptions }` — Configuration for `RunEquiv`.
+- `pub struct EquivResult { pub verdict: EquivVerdict pub baselineReceipt: CommandReceipt pub candidateReceipt: Option[CommandReceipt] pub diff: Option[WorldDiffResult] pub specReport: Option[OracleReport] pub failureId: String pub summary: String }` — Full outcome returned by `RunEquiv`.
+- `pub fun RunEquiv(cfg: EquivConfig) -> Result[EquivResult,world.OakError]` — Runs a differential equivalence verification between `baselineCmd` and `candidateCmd`
+- `pub fun CopyWorldIsolated(srcDir: String, dstDir: String) -> Result[Unit,world.OakError]` — Safely creates an isolated writable copy of `srcDir` into `dstDir` (cleaning any prior
+- `pub struct InvariantResult { pub id: String pub kind: InvariantKind pub passed: Bool pub message: String pub failureId: String }` — Evaluation outcome of a single invariant.
+- `pub struct OracleReport { pub specSha256: String pub passed: Bool pub totalCount: I64 pub passedCount: I64 pub failedCount: I64 pub results: List[InvariantResult] pub failureId: String }` — Aggregate verification report returned by `EvaluateSpec`.
+- `pub fun EvaluateSpec(pinned: PinnedSpec, actualWorldDir: String, baselineWorldDir: Option[String]) -> Result[OracleReport,world.OakError]` — Evaluates all invariants in `pinned` against `actualWorldDir` (and optional `baselineWorldDir`).
+- `pub fun ParsePlist(data: Slice[U8]) -> Result[json.Value,world.OakError]` — Parses either a Binary Plist (`bplist00`) or an XML Plist into a canonical `std.json.Value`.
+- `pub fun IsBinaryPlist(data: Slice[U8]) -> Bool` — Returns `true` if `data` starts with the 8-byte `"bplist00"` magic header.
+- `pub fun ParseXmlPlist(rawText: String) -> Result[json.Value,world.OakError]` — Parses an XML Apple Property List (`<plist>...</plist>`) using `lin-community/xml`.
+- `pub fun ParseBinaryPlist(data: Slice[U8]) -> Result[json.Value,world.OakError]` — Parses an Apple Binary Plist (`bplist00`) into a canonical `std.json.Value` tree.
+- `pub const SHRINK_MAX_RETRIES: I64` — Maximum retries permitted per candidate trace (`10`).
+- `pub const SHRINK_MAX_PROBES: I64` — Hard cap on total probes (`10,000`).
+- `pub const SHRINK_DEFAULT_MAX_DURATION_MS: I64` — Default maximum wall-clock duration (`5 minutes` = `300,000 ms`).
+- `pub struct ProbeResult { pub failed: Bool pub failureId: String pub exitCode: I64 pub detail: String }` — Result of a single trace probe evaluation.
+- `pub struct ShrinkConfig { pub baseWorldDir: String pub workRootDir: String pub tracePath: String pub command: CommandSpec pub seed: I64 pub retries: I64 pub maxProbes: I64 pub maxDurationMs: I64 pub specPath: Option[String] pub specSha256: Option[String] }` — Configuration for `ShrinkTrace` / `ShrinkTraceWithOracle`.
+- `pub struct ShrinkResult { pub targetFailureId: String pub originalLen: I64 pub minimizedLen: I64 pub minimizedTrace: List[json.Value] pub minimizedJson: String pub probesExecuted: I64 pub isOneMinimal: Bool pub budgetExhausted: Bool pub elapsedMs: I64 }` — Outcome returned by `ShrinkTrace` / `ShrinkTraceWithOracle`.
+- `pub fun ShrinkTrace(cfg: ShrinkConfig) -> Result[ShrinkResult,world.OakError]` — Shrinks a JSON trace array file using the configured subprocess command (`OAKBOX_TRACE` + stdin).
+- `pub fun ShrinkTraceWithOracle(traceItems: List[json.Value], cfg: ShrinkConfig, probeFn: Func(List[json.Value])->Result[ProbeResult,world.OakError]) -> Result[ShrinkResult,world.OakError]` — Runs Zeller's `ddmin` algorithm with a caller-supplied deterministic oracle probe function.
+- `pub const DEFAULT_SPEC_FILENAME: String` — Default starter specification filename created by `InitSpec`.
+- `pub enum InvariantKind { SqliteRowCount SqliteQueryAssert SqliteRowsPreserved JsonFieldEquals PrefsPreserved HttpAtMostOnce WorldConverged FileExists FileAbsent PngMaxDiffRatio }` — Supported invariant types (7 Simbox invariants + 3 file/image invariants).
+- `pub fun InvariantKind.Name(self) -> String` — Returns the canonical snake_case invariant identifier.
+- `pub fun InvariantKind.Parse(s: String) -> Result[InvariantKind,world.OakError]` — Parses a snake_case invariant kind string fail-closed.
+- `pub fun InvariantKind.Eq(self, other: InvariantKind) -> Bool`
+- `pub struct InvariantSpec { pub id: String pub kind: InvariantKind pub path: String pub db: String pub table: String pub query: String pub whereClause: String pub pointer: String pub expectedJson: Option[json.Value] pub hasMin: Bool pub minVal: I64 pub hasMax: Bool pub maxVal: I64 pub hasEqualsInt: Bool pub equalsInt: I64 pub keys: List[String] pub method: String pub urlPrefix: String pub idempotencyHeader: String pub maxCalls: I64 pub expectedSha256: String pub maxDiffRatio: F64 pub baselinePath: String pub ignorePaths: List[String] }` — Single parsed invariant rule from an `.oakspec` file.
+- `pub struct OakSpec { pub version: String pub name: String pub description: String pub invariants: List[InvariantSpec] }` — Parsed `.oakspec` document.
+- `pub struct PinnedSpec { pub specPath: String pub sha256: String pub spec: OakSpec }` — Verified, SHA-256-pinned `.oakspec` loaded from disk or bytes.
+- `pub fun LoadPinnedSpec(specPath: String, explicitSha256: Option[String]) -> Result[PinnedSpec,world.OakError]` — Loads an `.oakspec` file and enforces its mandatory SHA-256 pin fail-closed.
+- `pub fun ParseOakSpecText(rawText: String) -> Result[OakSpec,world.OakError]` — Parses an `.oakspec` text document (JSON or TOML) without filesystem I/O.
+- `pub fun InitSpec(dir: String) -> Result[PinnedSpec,world.OakError]` — Generates a starter `oakbox.oakspec` and pinned `oakbox.oakspec.sha256` in `dir`.
+- `pub fun ExtractHexPin(raw: String) -> String` — Extracts the leading 64-character lowercase hex digest from a `.sha256` sidecar file
+- `pub struct SqliteVarint { pub value: I64 pub nextOff: I64 }` — Result of decoding a SQLite3 varint (`value` and `nextOff`).
+- `pub fun SqliteValueToJson(v: SqliteValue) -> json.Value` — Converts a `SqliteValue` to a canonical `std.json.Value`.
+- `pub fun SqliteValueDisplay(v: SqliteValue) -> String` — Formats a `SqliteValue` deterministically for diff summaries and keys.
+- `pub fun SqliteValuesEqual(a: SqliteValue, b: SqliteValue) -> Bool` — Returns `true` when two `SqliteValue`s are strictly equal.
+- `pub fun CompareSqliteValues(a: SqliteValue, b: SqliteValue) -> I64` — Compares two `SqliteValue`s per SQLite3 storage-class ordering.
+- `pub fun ReadSqliteVarint(data: Slice[U8], off: I64) -> Result[SqliteVarint,world.OakError]` — Decodes a SQLite3 big-endian 1..9 byte varint starting at `off`, returning `SqliteVarint`.
+- `pub fun DiffSqlite(expected: SqliteDatabase, actual: SqliteDatabase) -> SqliteDiffResult` — Computes a deterministic schema and PK/rowid semantic diff between two SQLite3 databases.
+- `pub fun BuildRowKey(tbl: SqliteTable, row: SqliteRow) -> String` — Builds a canonical key string for a table row (PK columns if present, else `rowid=<n>`).
+- `pub struct SqliteQueryResult { pub columns: List[String] pub rows: List[List[SqliteValue]] }` — Result table returned by `SqliteQueryEval`.
+- `pub fun SqliteQueryEval(db: SqliteDatabase, sql: String) -> Result[SqliteQueryResult,world.OakError]` — Evaluates a read-only SQL `SELECT` query against an in-memory `SqliteDatabase`.
+- `pub fun SqliteQueryScalar(db: SqliteDatabase, sql: String) -> Result[SqliteValue,world.OakError]` — Evaluates a scalar `SELECT` query expected to return exactly 1 row and 1 column.
+- `pub enum SqliteValue { Null Int(I64) Float(F64) Text(String) Blob(List[U8]) }` — Dynamically typed value decoded from a SQLite3 record column.
+- `pub fun SqliteValue.ToJson(self) -> json.Value` — Converts a `SqliteValue` to a canonical `std.json.Value`.
+- `pub fun SqliteValue.Display(self) -> String` — Formats a deterministic human-readable representation for diff reporting.
+- `pub fun SqliteValue.Compare(self, other: SqliteValue) -> I64` — Compares two `SqliteValue`s using SQLite storage-class ordering (`NULL < Num < Text < Blob`).
+- `pub fun SqliteValue.Eq(self, other: SqliteValue) -> Bool`
+- `pub struct SqliteColumn { pub name: String pub colType: String pub isPrimaryKey: Bool pub isIntegerPk: Bool }` — Column definition parsed from `sqlite_schema` `CREATE TABLE` DDL.
+- `pub struct SqliteRow { pub rowid: I64 pub values: List[SqliteValue] }` — Single decoded row from a SQLite3 table B-tree.
+- `pub struct SqliteTable { pub name: String pub rootPage: I64 pub sql: String pub columns: List[SqliteColumn] pub primaryKeyCols: List[I64] pub rowidAliasCol: I64 pub rows: List[SqliteRow] }` — Decoded SQLite3 table schema and all materialized rows.
+- `pub fun SqliteTable.ColumnIndex(self, colName: String) -> Option[I64]` — Looks up a column index by case-insensitive column name.
+- `pub struct SqliteDatabase { pub pageSize: I64 pub reservedSpace: I64 pub textEncoding: I64 pub dbSizePages: I64 pub walTxCount: I64 pub tables: List[SqliteTable] }` — Fully parsed read-only snapshot of a SQLite3 database (with committed `-wal` overlaid).
+- `pub fun SqliteDatabase.GetTable(self, name: String) -> Option[SqliteTable]` — Finds a table by case-insensitive name.
+- `pub struct SqliteDiffEntry { pub table: String pub key: String pub column: String pub expected: String pub actual: String }` — Single semantic difference between two SQLite3 databases.
+- `pub struct SqliteDiffResult { pub identical: Bool pub differences: List[SqliteDiffEntry] }` — Result of comparing two SQLite3 databases (`DiffSqlite`).
+- `pub fun IsSqliteMagic(data: Slice[U8]) -> Bool` — Checks if a byte buffer begins with the 16-byte `"SQLite format 3\0"` header.
+- `pub fun ReadSqliteFile(dbPath: String) -> Result[SqliteDatabase,world.OakError]` — Reads a SQLite3 database from disk and automatically overlays `<dbPath>-wal` if present.
+- `pub fun ReadSqliteBytes(dbBytes: Slice[U8], walBytes: Option[Slice[U8]]) -> Result[SqliteDatabase,world.OakError]` — Reads a SQLite3 database from raw bytes with an optional `-wal` byte stream overlaid.
+- `pub const SQLITE_WAL_MAGIC_LE: U32` — SQLite WAL magic for little-endian 32-bit checksum words (`0x377f0682`).
+- `pub const SQLITE_WAL_MAGIC_BE: U32` — SQLite WAL magic for big-endian 32-bit checksum words (`0x377f0683`).
+- `pub const SQLITE_WAL_FORMAT_VERSION: U32` — Standard SQLite WAL file format version (`3007000`).
+- `pub struct SqliteWalOverlay { pub pageSize: I64 pub checkpointSeq: U32 pub salt1: U32 pub salt2: U32 pub bigEndianChecksums: Bool pub committedDbSizePages: I64 pub committedTxCount: I64 pub committedFrameCount: I64 pub pages: Map[I64,List[U8]] }` — Parsed committed overlay extracted from a SQLite3 `-wal` file.
+- `pub fun SqliteWalOverlay.Empty(pageSize: I64) -> SqliteWalOverlay` — Returns an empty WAL overlay (no committed frames).
+- `pub fun SqliteWalOverlay.GetPage(self, pageNo: I64) -> Option[List[U8]]` — Looks up a committed page override by 1-based SQLite page number.
+- `pub struct WalChecksum { pub s0: U32 pub s1: U32 }` — Two-word cumulative SQLite3 WAL checksum `(s0, s1)`.
+- `pub fun SqliteWalChecksum(data: Slice[U8], initS0: U32, initS1: U32, bigEndianWords: Bool) -> WalChecksum` — Computes SQLite3's cumulative 64-bit WAL checksum `(s0, s1)` over an 8-byte-aligned byte slice.
+- `pub fun ParseSqliteWal(walBytes: Slice[U8]) -> Result[SqliteWalOverlay,world.OakError]` — Parses a SQLite3 `-wal` byte stream and returns only checksum-verified committed pages.
+
+## Module `oakbox.drivers` [Requires: `HAS_PROCESS`]
+Unified `SandboxDriver` contract, host toolchain probing (`DriverProbe`),
+- `pub enum DriverKind { Local Android MacNative Harmony QemuVm }` — Supported sandbox driver backends.
+- `pub fun DriverKind.Name(self) -> String` — Returns the canonical kebab-case identifier of this driver kind.
+- `pub fun DriverKind.Parse(s: String) -> Option[DriverKind]` — Parses a canonical driver name.
+- `pub fun DriverKind.DefaultProvenance(self) -> kernel.Provenance` — Returns the default `kernel.Provenance` associated with this driver kind.
+- `pub fun DriverKind.All() -> List[DriverKind]` — Returns all supported driver kinds in canonical order.
+- `pub fun DriverKind.Eq(self, other: DriverKind) -> Bool`
+- `pub fun DriverKind.ToString(self) -> String`
+- `pub struct DriverCapabilities { pub supportsSnapshot: Bool pub supportsRestore: Bool pub supportsFork: Bool pub supportsMotion: Bool pub supportsQmp: Bool pub supportsOfflineRestore: Bool }` — Capabilities declared by a probed or instantiated sandbox driver.
+- `pub struct DriverProbeResult { pub tool: String pub driverKind: DriverKind pub available: Bool pub resolvedPath: String pub provenance: kernel.Provenance pub versionHint: String pub licensingNotice: String pub limitsNotice: String pub hostOs: String }` — Host probe record for a single external tool or driver backend.
+- `pub struct DriverSnapshotRef { pub driver: DriverKind pub deviceId: String pub snapshotId: String pub worldDigest: String pub epochMs: I64 pub bytes: I64 pub metadata: Map[String,String] }` — Reference to a captured driver snapshot bound to a device and world digest.
+- `pub struct DriverLeaseHandle { pub deviceId: String pub holder: String pub revision: I64 pub generation: I64 pub state: kernel.LeaseState }` — Lease token binding a driver session to an `oakbox.kernel.FileJournal`.
+- `pub struct DriverRouteDecision { pub step: kernel.StepKind pub decision: kernel.RouteDecision pub selectedDriver: Option[DriverKind] }` — Result of routing a `kernel.StepKind` across probed/registered nodes.
+- `pub struct SandboxDriver { pub kind: DriverKind pub deviceId: String pub provenance: kernel.Provenance pub available: Bool pub capabilities: DriverCapabilities pub licensingNotice: String pub limitsNotice: String pub workspaceDir: String pub store: Option[world.WorldStore] pub activeTarget: String }` — Unified `SandboxDriver` contract for `local`, `android`, `mac-native`, `harmony`, and `qemu-vm`.
+- `pub fun SandboxDriver.AcquireLease(self, var journal: kernel.FileJournal, holder: String, runtime: kernel.DeviceRuntimeState, nowMs: I64, ttlMs: I64) -> Result[DriverLeaseHandle,world.OakError]` — Acquires a running lease in `journal` for this driver's immutable `deviceId`.
+- `pub fun SandboxDriver.Capture(self, var journal: kernel.FileJournal, lease: DriverLeaseHandle, sourceDir: String, epochMs: I64) -> Result[DriverSnapshotRef,world.OakError]` — Captures a snapshot under an active fenced `FileJournal` lease.
+- `pub fun SandboxDriver.Restore(self, var journal: kernel.FileJournal, holder: String, runtime: kernel.DeviceRuntimeState, snap: DriverSnapshotRef, targetDir: String, nowMs: I64, ttlMs: I64) -> Result[DriverLeaseHandle,world.OakError]` — Restores a snapshot under a fenced `FileJournal` offline-restore lease (stopped + cleared).
+- `pub fun SandboxDriver.Teardown(self, var journal: kernel.FileJournal, lease: DriverLeaseHandle, nowMs: I64) -> Result[kernel.LeaseRecord,world.OakError]` — Tears down the leased session and releases the lease with revision + generation fencing.
+- `pub fun SandboxDriver.Reconcile(self, var journal: kernel.FileJournal, nowMs: I64) -> Result[kernel.LeaseRecord,world.OakError]` — Reconciles expired active/offline leases or elapsed cooldowns in `journal`.
+- `pub fun ProbeHostDrivers() -> List[DriverProbeResult]` — Probes host availability for `adb`, `emulator`, `xcrun simctl`, `xcodebuild`, `hdc`,
+- `pub fun DriverProbe() -> List[DriverProbeResult]` — Alias for `ProbeHostDrivers` matching `simbox` naming.
+- `pub fun DriverRoute(policy: kernel.RoutingPolicy, step: kernel.StepKind, nodes: List[kernel.NodeDescriptor]) -> DriverRouteDecision` — Routes `step` against `nodes` using `oakbox.kernel.RouteStep`, enforcing immutable
+- `pub fun ProbesToNodes(probes: List[DriverProbeResult]) -> List[kernel.NodeDescriptor]` — Converts probed driver records into `kernel.NodeDescriptor` candidates for routing.
+- `pub struct HostCommandOutput { pub status: I64 pub stdout: String pub stderr: String }` — Captured output from a direct-argv host command invocation (never via a shell).
+- `pub fun ValidateSafeArgv(program: String, args: List[String]) -> Result[Unit,world.OakError]` — Validates a direct program path/name and argument list against NUL/control bytes
+- `pub fun ValidateSafeToken(value: String, label: String) -> Result[Unit,world.OakError]` — Validates that an identifier/serial/bundle/snapshot token contains only safe characters.
+- `pub fun HostOsName() -> String` — Returns the detected host OS name (`macos`, `linux`, `windows`, `wasi`, or `other`).
+- `pub fun ProbeBinaryOnPath(binary: String) -> Option[String]` — Probes whether `binary` exists on `PATH` (or absolute path) and returns its resolved path.
+- `pub fun RunHostCommand(program: String, args: List[String], cwd: String) -> Result[HostCommandOutput,world.OakError]` — Executes `program` with explicit `args` directly without invoking any shell.
+- `pub fun NewLocalDriver(deviceId: String, homeDir: String) -> Result[SandboxDriver,world.OakError]` — Creates an always-ready deterministic local `SandboxDriver` backed by `WorldStore`.
+- `pub fun LocalCapture(driver: SandboxDriver, sourceDir: String, epochMs: I64) -> Result[DriverSnapshotRef,world.OakError]` — Captures `sourceDir` into the local driver's `WorldStore` at `epochMs`.
+- `pub fun LocalRestore(driver: SandboxDriver, snap: DriverSnapshotRef, targetDir: String) -> Result[Unit,world.OakError]` — Restores a previously captured `DriverSnapshotRef` into `targetDir`.
+- `pub fun LocalFork(driver: SandboxDriver, worldDigest: String, label: String) -> Result[world.WorldFork,world.OakError]` — Forks an existing snapshot digest into an isolated writable workspace under `WorldStore`.
+- `pub struct MobileTargetInfo { pub id: String pub state: String pub driver: DriverKind }` — Parsed device target entry from `adb devices`, `xcrun simctl list`, or `hdc list targets`.
+- `pub fun NewAndroidDriver(deviceId: String, serial: String, workspaceDir: String) -> SandboxDriver` — Builds an `android` driver descriptor.
+- `pub fun NewMacNativeDriver(deviceId: String, udid: String, workspaceDir: String) -> SandboxDriver` — Builds a `mac-native` (`xcrun simctl`) driver descriptor. Strictly requires genuine macOS.
+- `pub fun NewHarmonyDriver(deviceId: String, connectKey: String, workspaceDir: String) -> SandboxDriver` — Builds a `harmony` (`hdc`) driver descriptor.
+- `pub fun BuildAdbDevicesArgv() -> List[String]` — Safe argv for `adb devices`.
+- `pub fun BuildAdbForceStopArgv(serial: String, packageName: String) -> Result[List[String],world.OakError]` — Safe argv for `adb -s <serial> shell am force-stop <pkg>`.
+- `pub fun BuildAdbPullArgv(serial: String, remotePath: String, localPath: String) -> Result[List[String],world.OakError]` — Safe argv for `adb -s <serial> pull <remotePath> <localPath>`.
+- `pub fun BuildAdbPushArgv(serial: String, localPath: String, remotePath: String) -> Result[List[String],world.OakError]` — Safe argv for `adb -s <serial> push <localPath> <remotePath>`.
+- `pub fun BuildAdbSnapshotArgv(serial: String, op: String, snapshotName: String) -> Result[List[String],world.OakError]` — Safe argv for Quick Boot `adb -s <serial> emu avd snapshot save|load|del <name>`.
+- `pub fun BuildAdbEmuKillArgv(serial: String) -> Result[List[String],world.OakError]` — Safe argv for `adb -s <serial> emu kill`.
+- `pub fun BuildAdbAppTarExportArgv(serial: String, packageName: String) -> Result[List[String],world.OakError]` — Safe argv for `adb -s <serial> shell run-as <pkg> tar -cf - .` (app data export).
+- `pub fun ParseAdbDevicesOutput(stdout: String) -> List[MobileTargetInfo]` — Parses `adb devices` stdout into structured `MobileTargetInfo` entries.
+- `pub fun BuildSimctlListArgv() -> List[String]` — Safe argv for `xcrun simctl list devices --json`.
+- `pub fun BuildSimctlTerminateArgv(udid: String, bundleId: String) -> Result[List[String],world.OakError]` — Safe argv for `xcrun simctl terminate <udid> <bundleId>`.
+- `pub fun BuildSimctlGetAppContainerArgv(udid: String, bundleId: String) -> Result[List[String],world.OakError]` — Safe argv for `xcrun simctl get_app_container <udid> <bundleId> data`.
+- `pub fun BuildSimctlShutdownArgv(udid: String) -> Result[List[String],world.OakError]` — Safe argv for `xcrun simctl shutdown <udid>`.
+- `pub fun BuildHdcListTargetsArgv() -> List[String]` — Safe argv for `hdc list targets`.
+- `pub fun BuildHdcForceStopArgv(target: String, bundleName: String) -> Result[List[String],world.OakError]` — Safe argv for `hdc -t <target> shell aa force-stop <bundleName>`.
+- `pub fun BuildHdcFileRecvArgv(target: String, remotePath: String, localPath: String) -> Result[List[String],world.OakError]` — Safe argv for `hdc -t <target> file recv <remotePath> <localPath>`.
+- `pub fun BuildHdcFileSendArgv(target: String, localPath: String, remotePath: String) -> Result[List[String],world.OakError]` — Safe argv for `hdc -t <target> file send <localPath> <remotePath>`.
+- `pub fun ParseHdcTargetsOutput(stdout: String) -> List[MobileTargetInfo]` — Parses `hdc list targets` stdout into structured `MobileTargetInfo` entries.
+- `pub fun MobileCapture(driver: SandboxDriver, _sourceDir: String, epochMs: I64) -> Result[DriverSnapshotRef,world.OakError]` — Live capture dispatch for mobile drivers (uses safe direct-argv commands; fails closed if unavailable).
+- `pub fun MobileRestore(driver: SandboxDriver, snap: DriverSnapshotRef, _targetDir: String) -> Result[Unit,world.OakError]` — Live restore dispatch for mobile drivers (uses safe direct-argv commands; fails closed if unavailable).
+- `pub enum VmAccelMode { TcgIcount Kvm Hvf }` — Hardware acceleration mode selected for a QEMU VM launch.
+- `pub fun VmAccelMode.Name(self) -> String` — Returns the canonical accelerator name.
+- `pub fun VmAccelMode.Eq(self, other: VmAccelMode) -> Bool`
+- `pub struct VmLaunchConfig { pub arch: String pub accel: VmAccelMode pub memoryMb: I64 pub cpus: I64 pub qmpPort: U16 pub diskImage: String pub icountShift: I64 pub rrLogPath: String pub recordMode: Bool pub replayMode: Bool }` — Launch specification for a QEMU/KVM/HVF/QMP virtual machine sandbox.
+- `pub fun QemuBinaryForArch(arch: String) -> Result[String,world.OakError]` — Selects the QEMU binary name for `arch` (`x86_64` or `aarch64`).
+- `pub fun BuildQemuLaunchArgv(cfg: VmLaunchConfig) -> Result[List[String],world.OakError]` — Builds a validated safe direct-argv list for launching QEMU with QMP loopback control.
+- `pub struct QemuVmDriver { pub driver: SandboxDriver pub config: VmLaunchConfig pub ledger: world.IcountLedger }` — High-level QEMU/QMP driver state wrapping `world.IcountLedger`.
+- `pub fun QemuVmDriver.New(deviceId: String, workspaceDir: String, cfg: VmLaunchConfig, seed: U64) -> QemuVmDriver` — Creates a new `QemuVmDriver` wrapping a `world.IcountLedger` for deterministic RR.
+- `pub fun QemuVmDriver.StandbyCommand(self) -> String` — Builds the QMP standby (`stop`) JSON command line.
+- `pub fun QemuVmDriver.WakeCommand(self) -> String` — Builds the QMP wake (`cont`) JSON command line.
+- `pub fun QemuVmDriver.RegisterSampleCommand(self) -> String` — Builds the QMP register-sample JSON command line.
+- `pub fun QemuVmDriver.CapabilitiesCommand(self) -> String` — Builds the QMP capability negotiation command line.
+- `pub fun QemuVmDriver.HandleQmpLine(self, line: String) -> Result[world.QmpResponse,world.OakError]` — Parses a QMP JSON response frame using `oakbox.world.ParseQmpResponse`.
+- `pub fun QemuVmDriver.RecordCheckpoint(var self, icount: I64, pcHex: String, registerSample: String, label: String) -> Result[world.IcountStep,world.OakError]` — Records a register-sample checkpoint into the underlying `IcountLedger`.
+- `pub fun QemuVmDriver.VerifyReplay(self, replay: world.IcountLedger) -> world.RrOutcome` — Verifies a replayed `IcountLedger` against `self.ledger`.
+- `pub fun VmCapture(driver: SandboxDriver, _sourceDir: String, epochMs: I64) -> Result[DriverSnapshotRef,world.OakError]` — Captures a QEMU VM snapshot reference via the configured `worldDigest` / QMP target.
+- `pub fun VmRestore(driver: SandboxDriver, snap: DriverSnapshotRef, _targetDir: String) -> Result[Unit,world.OakError]` — Restores a QEMU VM snapshot reference.
+- `pub enum MotionProfile { Stillness Tilt Walk Custom }` — Preset/classified sensor motion profile.
+- `pub fun MotionProfile.Name(self) -> String` — Returns the canonical profile name.
+- `pub fun MotionProfile.Parse(s: String) -> MotionProfile` — Parses a canonical profile name.
+- `pub fun MotionProfile.Eq(self, other: MotionProfile) -> Bool`
+- `pub struct Vec3 { pub x: F64 pub y: F64 pub z: F64 }` — 3-axis vector sample (accelerometer m/s^2 or gyroscope rad/s).
+- `pub struct MotionFrame { pub step: I64 pub tsMs: I64 pub accel: Vec3 pub gyro: Vec3 }` — Single deterministic sensor frame inside a motion recording.
+- `pub struct MotionRecording { pub name: String pub profile: MotionProfile pub sampleRateHz: I64 pub frames: List[MotionFrame] }` — Parsed motion recording JSON document.
+- `pub struct MotionStepResult { pub target: String pub profile: MotionProfile pub step: I64 pub totalSteps: I64 pub frame: MotionFrame pub accelMagnitude: F64 pub argv: List[String] }` — Result returned by `PlayMotion(recordingJson, step, target)`.
+- `pub fun ParseMotionRecording(recordingJson: String) -> Result[MotionRecording,world.OakError]` — Parses a JSON motion recording (`{ "name": ..., "profile": ..., "sample_rate_hz": ..., "frames": [...] }`).
+- `pub fun PlayMotion(recordingJson: String, step: I64, target: String) -> Result[MotionStepResult,world.OakError]` — Evaluates `step` of `recordingJson` for `target` and constructs safe direct-argv
+- `pub fun BuildPresetMotionJson(profile: MotionProfile, frameCount: I64) -> Result[String,world.OakError]` — Generates a deterministic synthetic JSON recording for `profile` (`stillness`, `tilt`, or `walk`).
+
+## Module `oakbox.fabric`
+Content-addressed artifact store (`SHA-256` + `BLAKE3`) for `oakbox.fabric`.
+- `pub struct ArtifactMeta { pub name: String pub mediaType: String pub size: I64 pub sha256: String pub blake3: String pub createdAtMs: I64 }` — Metadata record for a content-addressed artifact stored in `ArtifactStore`.
+- `pub struct ArtifactVerifyResult { pub blake3: String pub ok: Bool pub reason: String }` — Result of verifying an artifact's integrity against both SHA-256 and BLAKE3.
+- `pub struct ArtifactStore { pub rootDir: String }` — Content-addressed artifact store rooted at `rootDir`.
+- `pub fun ArtifactStore.Open(rootDir: String) -> Result[ArtifactStore,world.OakError]` — Opens or initializes an `ArtifactStore` under `rootDir`.
+- `pub fun ArtifactStore.Hash(self, data: Slice[U8]) -> kernel.DualDigest` — Computes dual digests (`SHA-256` and `BLAKE3`) for `data`.
+- `pub fun ArtifactStore.Store(self, name: String, mediaType: String, data: Slice[U8], createdAtMs: I64) -> Result[ArtifactMeta,world.OakError]` — Stores `data` under its BLAKE3 content address along with dual-digest metadata.
+- `pub fun ArtifactStore.List(self) -> Result[List[ArtifactMeta],world.OakError]` — Lists all stored artifacts ordered by BLAKE3 digest.
+- `pub fun ArtifactStore.Verify(self, blake3Hex: String) -> Result[ArtifactVerifyResult,world.OakError]` — Verifies the stored blob for `blake3Hex` matches recorded size, SHA-256, and BLAKE3.
+- `pub struct FabricNodeStatus { pub name: String pub provenance: kernel.Provenance pub driver: drivers.DriverKind pub available: Bool pub running: Bool }` — Runtime status of a managed fabric node.
+- `pub struct FabricPlanStep { pub step: kernel.StepKind pub status: String pub selectedNode: String pub selectedDriver: String pub reason: String }` — Planned action entry for a single step in `FabricPlan`.
+- `pub struct FabricPlanResult { pub workflow: String pub steps: List[FabricPlanStep] pub ok: Bool }` — Result of `FabricPlan` across a workflow's step sequence.
+- `pub struct FabricRuntime { pub spec: FabricSpec pub upNodes: Map[String,Bool] pub startedAtMs: I64 }` — Mutable runtime state tracked across `FabricUp` / `FabricStatus` / `FabricDown`.
+- `pub struct WorkflowStepOutcome { pub step: kernel.StepKind pub node: String pub driver: String pub ok: Bool pub detail: String }` — Single step execution record returned by `WorkflowRun`.
+- `pub struct WorkflowRunResult { pub workflow: String pub ok: Bool pub steps: List[WorkflowStepOutcome] }` — Full outcome returned by `WorkflowRun`.
+- `pub fun FabricNodes(spec: FabricSpec) -> List[kernel.NodeDescriptor]` — Lists all nodes declared in `spec` as `kernel.NodeDescriptor` candidates.
+- `pub fun FabricRoute(spec: FabricSpec, step: kernel.StepKind) -> drivers.DriverRouteDecision` — Routes a single `kernel.StepKind` against `spec` using `oakbox.drivers.DriverRoute`.
+- `pub fun FabricPlan(spec: FabricSpec, workflowName: String) -> Result[FabricPlanResult,world.OakError]` — Computes an immutable routing plan for `workflowName` without mutating any host state.
+- `pub fun FabricUp(spec: FabricSpec, nowMs: I64) -> FabricRuntime` — Brings all available nodes in `spec` up in a deterministic `FabricRuntime`.
+- `pub fun FabricStatus(runtime: FabricRuntime) -> List[FabricNodeStatus]` — Reports current availability and running state for every node in `runtime`.
+- `pub fun FabricDown(var runtime: FabricRuntime) -> I64` — Marks all running nodes in `runtime` stopped cleanly.
+- `pub fun WorkflowList(spec: FabricSpec) -> List[String]` — Lists all workflow names declared in `spec`.
+- `pub fun WorkflowRun(runtime: FabricRuntime, workflowName: String) -> Result[WorkflowRunResult,world.OakError]` — Executes `workflowName` against `runtime`, enforcing kernel routing guardrails fail-closed.
+- `pub const FABRIC_SCHEMA_VERSION: I64` — Current supported `oakbox.toml` schema version.
+- `pub struct FabricProject { pub name: String pub description: String pub homeDir: String }` — `[project]` metadata block in `oakbox.toml`.
+- `pub struct FabricPolicy { pub deniedSteps: List[kernel.StepKind] pub preferenceOrder: List[kernel.Provenance] pub stepOverrides: Map[String,List[kernel.Provenance]] }` — `[policy]` block mapping into `oakbox.kernel.RoutingPolicy`.
+- `pub fun FabricPolicy.ToKernelPolicy(self) -> kernel.RoutingPolicy` — Converts this TOML policy block into an `oakbox.kernel.RoutingPolicy`.
+- `pub struct FabricDeviceSpec { pub name: String pub driver: drivers.DriverKind pub target: String pub os: String pub arch: String pub labels: Map[String,String] }` — `[devices.<name>]` entry in `oakbox.toml`.
+- `pub struct FabricNodeSpec { pub name: String pub provenance: kernel.Provenance pub available: Bool pub priority: I64 pub driver: drivers.DriverKind pub endpoint: String pub labels: Map[String,String] }` — `[nodes.<name>]` entry in `oakbox.toml`.
+- `pub fun FabricNodeSpec.ToNodeDescriptor(self) -> kernel.NodeDescriptor` — Converts this node spec into a `kernel.NodeDescriptor`.
+- `pub struct FabricSweepSpec { pub name: String pub devices: List[String] pub postures: List[String] pub appearances: List[String] pub locales: List[String] }` — `[sweeps.<name>]` visual/a11y matrix entry in `oakbox.toml`.
+- `pub struct FabricWorkflowStep { pub kind: kernel.StepKind pub command: String pub target: String }` — Single step inside `[workflows.<name>]`.
+- `pub struct FabricWorkflowSpec { pub name: String pub description: String pub steps: List[FabricWorkflowStep] }` — `[workflows.<name>]` definition in `oakbox.toml`.
+- `pub struct FabricSpec { pub schemaVersion: I64 pub project: FabricProject pub policy: FabricPolicy pub devices: List[FabricDeviceSpec] pub nodes: List[FabricNodeSpec] pub sweeps: List[FabricSweepSpec] pub workflows: List[FabricWorkflowSpec] }` — Parsed and validated `oakbox.toml` v1 document.
+- `pub fun ParseFabricSpec(rawToml: String) -> Result[FabricSpec,world.OakError]` — Parses and validates an `oakbox.toml` v1 string using `lin-community/toml`.
+- `pub fun LoadFabricSpec(path: String) -> Result[FabricSpec,world.OakError]` — Loads and parses `oakbox.toml` from disk.
+- `pub fun RenderFabricInitToml(projectName: String) -> Result[String,world.OakError]` — Renders a starter `oakbox.toml` v1 configuration template for `projectName`.
+- `pub fun FabricInit(dir: String, projectName: String) -> Result[String,world.OakError]` — Initializes a starter `oakbox.toml` inside `dir` (fails closed if it already exists).
+- `pub struct SimlockEntry { pub deviceId: String pub owner: String pub expiresAtMs: I64 }` — Record stored in a `.simlock` file.
+- `pub struct SimlockManager { pub lockDir: String }` — File-based `simlock` device lease manager.
+- `pub fun SimlockManager.Open(lockDir: String) -> Result[SimlockManager,world.OakError]` — Opens or initializes a `SimlockManager` directory.
+- `pub fun SimlockManager.Acquire(self, deviceId: String, owner: String, nowMs: I64, ttlMs: I64) -> Result[SimlockEntry,world.OakError]` — Acquires a lock for `deviceId` (fails if held by another unexpired owner).
+- `pub fun SimlockManager.Read(self, deviceId: String) -> Result[SimlockEntry,world.OakError]` — Reads the current `simlock` entry for `deviceId`.
+- `pub fun SimlockManager.Release(self, deviceId: String, owner: String) -> Result[Unit,world.OakError]` — Releases `deviceId` lock if currently held by `owner`.
+- `pub struct MaestroStep { pub action: String pub value: String }` — Single validated step inside a `maestro` YAML flow document.
+- `pub struct MaestroFlow { pub appId: String pub steps: List[MaestroStep] }` — Parsed and validated `maestro` YAML flow.
+- `pub struct MaestroRunResult { pub appId: String pub executed: I64 pub ok: Bool pub log: List[String] }` — Execution summary returned by `RunMaestroSubset`.
+- `pub fun ValidateMaestroYaml(rawYaml: String) -> Result[MaestroFlow,world.OakError]` — Parses and validates a `maestro` YAML flow document using `lin-community/yaml`.
+- `pub fun RunMaestroSubset(flow: MaestroFlow, visibleLabels: List[String]) -> MaestroRunResult` — Executes a validated `MaestroFlow` against an in-memory set of visible UI labels (native subset).
+- `pub fun BuildAgentDeviceArgv(subcommand: String, args: List[String]) -> Result[List[String],world.OakError]` — Builds a strictly allowlisted safe direct-argv slice for `agent-device` CLI invocation.
+- `pub struct OakStateFileEntry { pub path: String pub size: I64 pub sha256: String pub blake3: String }` — Single file entry recorded inside an `.oakstate` manifest.
+- `pub struct OakStateManifest { pub format: String pub label: String pub epochMs: I64 pub redacted: Bool pub files: List[OakStateFileEntry] pub treeBlake3: String }` — Tamper-evident manifest embedded inside every `.oakstate` archive.
+- `pub struct OakStateDiff { pub added: List[String] pub removed: List[String] pub modified: List[String] }` — Diff summary between two `.oakstate` archives.
+- `pub fun CaptureOakState(sourceDir: String, archivePath: String, label: String, epochMs: I64, redactSecrets: Bool) -> Result[OakStateManifest,world.OakError]` — Captures `sourceDir` into a deterministic secret-redacted tamper-evident `.oakstate` `.tar.gz` archive.
+- `pub fun InspectOakState(archivePath: String) -> Result[OakStateManifest,world.OakError]` — Inspects and cryptographically verifies an `.oakstate` archive without extracting files.
+- `pub fun RestoreOakState(archivePath: String, targetDir: String) -> Result[OakStateManifest,world.OakError]` — Restores an `.oakstate` archive into `targetDir` after strict path preflight and
+- `pub fun DiffOakState(archiveA: String, archiveB: String) -> Result[OakStateDiff,world.OakError]` — Compares two verified `.oakstate` archives and returns added, removed, and modified paths.
+- `pub struct SweepCell { pub device: String pub posture: String pub appearance: String pub locale: String }` — Single cell coordinate in a visual/accessibility matrix sweep.
+- `pub fun SweepCell.Key(self) -> String` — Returns the deterministic identifier `<device>/<posture>/<appearance>/<locale>`.
+- `pub struct PngCheckSummary { pub width: I64 pub height: I64 pub nonBlank: Bool pub distinctSamples: I64 pub changedPixels: I64 pub totalPixels: I64 pub changedRatio: F64 }` — Summary of comparing two PNG byte buffers via `lin-community/image`.
+- `pub struct A11yFinding { pub nodePath: String pub role: String pub issue: String }` — Single accessibility audit finding emitted by `AuditAccessibilityJson`.
+- `pub struct SweepCellResult { pub cell: SweepCell pub ok: Bool pub png: PngCheckSummary pub a11yFindings: List[A11yFinding] pub note: String }` — Result of evaluating a single sweep cell.
+- `pub struct SweepReport { pub name: String pub generatedAtMs: I64 pub totalCells: I64 pub passedCells: I64 pub failedCells: I64 pub results: List[SweepCellResult] }` — Full visual/accessibility sweep report across the expanded matrix.
+- `pub fun ExpandSweepMatrix(spec: FabricSweepSpec) -> List[SweepCell]` — Expands `devices × postures × appearances × locales` into deterministic matrix coordinates.
+- `pub fun CheckPngNonBlank(pngBytes: List[U8]) -> Result[PngCheckSummary,world.OakError]` — Decodes a PNG and checks that it is non-blank (contains more than one unique RGBA color).
+- `pub fun ComparePngBuffers(baselinePng: List[U8], actualPng: List[U8]) -> Result[PngCheckSummary,world.OakError]` — Diffs two PNG byte buffers pixel-by-pixel via `lin-community/image`.
+- `pub fun AuditAccessibilityJson(a11yJson: String) -> Result[List[A11yFinding],world.OakError]` — Audits an accessibility JSON tree for interactive controls missing labels or zero bounds.
+- `pub fun EvaluateSweep(name: String, generatedAtMs: I64, results: List[SweepCellResult]) -> SweepReport` — Evaluates a visual & accessibility sweep report from captured cell artifacts.
+- `pub fun RenderSweepHtml(report: SweepReport) -> String` — Renders a **self-contained offline HTML visual sweep report** (zero CDN, zero external links).
+
+## Module `oakbox.mesh` [Requires: `HAS_PROCESS`]
+Wire schemas, JSON codecs, and SSRF/origin validation for `oakbox.mesh` (M8).
+- `pub const MIN_BROKER_TOKEN_LEN: I64` — Minimum allowed length for broker Bearer tokens when `devEphemeral` is `false`.
+- `pub const DEFAULT_MAX_JOB_QUEUE: I64` — Maximum default bounded job queue capacity.
+- `pub const DEFAULT_JOB_LEASE_TTL_MS: I64` — Default lease TTL for mesh jobs in milliseconds (60 seconds).
+- `pub enum MeshJobState { Queued Leased Completed Failed }` — Job lifecycle status within the mesh broker.
+- `pub fun MeshJobState.Name(self) -> String` — Returns the canonical lowercase status string.
+- `pub fun MeshJobState.Parse(s: String) -> Option[MeshJobState]` — Parses a canonical status string.
+- `pub fun MeshJobState.Eq(self, other: MeshJobState) -> Bool`
+- `pub struct MeshJobRequest { pub jobId: String pub step: String pub target: String pub payloadJson: String }` — Wire request to enqueue a remote execution job on the mesh broker.
+- `pub struct MeshJobResult { pub jobId: String pub nodeId: String pub leaseGeneration: I64 pub ok: Bool pub outputJson: String pub errorMessage: String }` — Wire result reported by a worker upon completing or failing a leased job.
+- `pub struct MeshJobRecord { pub request: MeshJobRequest pub state: MeshJobState pub leasedBy: String pub leaseGeneration: I64 pub leaseExpiresAtMs: I64 pub result: Option[MeshJobResult] }` — Broker-internal tracked job record.
+- `pub struct MeshNodeRecord { pub nodeId: String pub tokenDigestHex: String pub provenance: String pub registeredAtMs: I64 pub lastSeenAtMs: I64 }` — Digest-only persisted node registration record (`0600` store; zero plaintext tokens).
+- `pub struct MeshJoinCodeRecord { pub codeId: String pub codeDigestHex: String pub provenance: String pub expiresAtMs: I64 pub used: Bool }` — One-time join code metadata (stores ONLY digest of the join code).
+- `pub struct MeshFrameSnapshot { pub contentType: String pub etag: String pub updatedAtMs: I64 pub data: List[U8] }` — Current authenticated frame snapshot served via conditional `GET`/`HEAD /api/worker/frame`.
+- `pub fun ComputeFrameEtag(data: Slice[U8]) -> String` — Computes a strong quoted RFC 9110 `ETag` from raw frame bytes using BLAKE3.
+- `pub fun EtagMatchesIfNoneMatch(ifNoneMatch: String, etag: String) -> Bool` — Evaluates an RFC 9110 `If-None-Match` header against a strong quoted `etag`.
+- `pub fun ValidateBrokerOrigin(origin: String, loopbackOnly: Bool) -> Result[AnonPos(String,U16),world.OakError]` — Validates a broker origin URL against SSRF rules: only `http://` or `https://`,
+- `pub fun ValidateBrokerToken(token: String) -> Result[Unit,world.OakError]` — Validates a broker Bearer token fail-closed (minimum 24 bytes, non-repetitive/non-trivial).
+- `pub fun EncodeJobRequest(req: MeshJobRequest) -> String` — Encodes `MeshJobRequest` into canonical JSON.
+- `pub fun DecodeJobRequest(raw: String) -> Result[MeshJobRequest,world.OakError]` — Decodes `MeshJobRequest` from JSON.
+- `pub fun EncodeJobResult(res: MeshJobResult) -> String` — Encodes `MeshJobResult` into canonical JSON.
+- `pub fun DecodeJobResult(raw: String) -> Result[MeshJobResult,world.OakError]` — Decodes `MeshJobResult` from JSON.
+- `pub fun EncodeJobRecord(rec: MeshJobRecord) -> String` — Encodes a `MeshJobRecord` into JSON.
+- `pub struct MeshBrokerConfig { pub listenHost: String pub listenPort: U16 pub bearerToken: String pub devEphemeral: Bool pub nodeStorePath: String pub maxJobs: I64 pub leaseTtlMs: I64 pub loopbackOnly: Bool }` — Configuration for `MeshBroker`.
+- `pub struct MeshBroker { pub state: MeshBrokerState pub ephemeralToken: String /* private fields */ }` — Live `smart_http`-backed mesh broker server.
+- `pub fun MeshBroker.Start(cfg: MeshBrokerConfig) -> Result[MeshBroker,world.OakError]` — Starts a fail-closed `MeshBroker` bound to `cfg.listenHost:cfg.listenPort`.
+- `pub fun MeshBroker.Port(self) -> U16` — Returns the bound local TCP port.
+- `pub fun MeshBroker.Origin(self) -> String` — Returns the broker HTTP origin (`http://host:port`).
+- `pub fun MeshBroker.IssueJoinCode(self, codeId: String, rawCode: String, provenance: String, expiresAtMs: I64) -> Result[MeshJoinCodeRecord,world.OakError]` — Issues a one-time join code (stores ONLY its SHA-256 digest).
+- `pub fun MeshBroker.EnqueueJob(self, req: MeshJobRequest) -> Result[MeshJobRecord,world.OakError]` — Enqueues a job directly into the bounded broker queue.
+- `pub fun MeshBroker.PublishFrame(self, contentType: String, data: Slice[U8], updatedAtMs: I64) -> String` — Publishes frame bytes and returns their strong quoted RFC 9110 `ETag`.
+- `pub fun MeshBroker.Stop(var self)` — Stops accepting connections and shuts down `smart_http` cleanly.
+- `pub fun StartMeshBroker(cfg: MeshBrokerConfig) -> Result[MeshBroker,world.OakError]` — Starts a fail-closed `MeshBroker` server backed by `smart_http`.
+- `pub struct MeshBrokerState { /* private fields */ }` — Thread-safe broker state enforcing constant-time digest-only Bearer auth (`oakbox.kernel.grant`),
+- `pub fun MeshBrokerState.New(adminToken: String, nodeStorePath: String, maxJobs: I64, leaseTtlMs: I64) -> Result[MeshBrokerState,world.OakError]` — Initializes broker state storing ONLY the 32-byte SHA-256 digest of `adminToken`.
+- `pub fun MeshBrokerState.VerifyBearer(self, rawToken: String) -> Option[String]` — Verifies a raw Bearer token in constant time against admin digest or registered node digests.
+- `pub fun MeshBrokerState.IssueJoinCode(self, codeId: String, rawCode: String, provenance: String, expiresAtMs: I64) -> Result[MeshJoinCodeRecord,world.OakError]` — Registers a one-time join code (stores ONLY its SHA-256 digest).
+- `pub fun MeshBrokerState.RedeemJoinCode(self, rawCode: String, nodeId: String, workerToken: String, nowMs: I64) -> Result[MeshNodeRecord,world.OakError]` — Consumes a one-time join code in constant time and registers a worker node using
+- `pub fun MeshBrokerState.EnqueueJob(self, req: MeshJobRequest) -> Result[MeshJobRecord,world.OakError]` — Enqueues a job in the bounded broker queue.
+- `pub fun MeshBrokerState.LeaseNextJob(self, nodeId: String, nowMs: I64) -> Option[MeshJobRecord]` — Leases the next queued (or lease-expired) job to `nodeId`.
+- `pub fun MeshBrokerState.CompleteJob(self, result: MeshJobResult) -> Result[MeshJobRecord,world.OakError]` — Completes a leased job, enforcing `nodeId` + `leaseGeneration` fencing.
+- `pub fun MeshBrokerState.SetFrame(self, contentType: String, data: Slice[U8], updatedAtMs: I64) -> String` — Stores the latest authenticated worker frame and computes its RFC 9110 quoted `ETag`.
+- `pub fun MeshBrokerState.GetFrame(self) -> MeshFrameSnapshot` — Reads the current authenticated frame snapshot.
+- `pub fun MeshBrokerState.NodeCount(self) -> I64` — Returns the number of registered worker nodes.
+- `pub fun MeshBrokerState.JobCount(self) -> I64` — Returns the total number of tracked jobs.
+- `pub struct MeshWorkerConfig { pub brokerOrigin: String pub nodeId: String pub bearerToken: String pub loopbackOnly: Bool pub ioTimeoutMs: I64 }` — Configuration for an outbound-polling mesh worker client.
+- `pub struct WorkerHttpReply { pub status: I64 pub etag: String pub contentType: String pub body: List[U8] }` — Captured HTTP response returned by `MeshWorkerClient` calls.
+- `pub struct MeshWorkerClient { pub config: MeshWorkerConfig /* private fields */ }` — Outbound-only HTTP/1.1 polling client (opens zero inbound listening sockets).
+- `pub fun MeshWorkerClient.New(cfg: MeshWorkerConfig) -> Result[MeshWorkerClient,world.OakError]` — Constructs a validated `MeshWorkerClient` targeting `cfg.brokerOrigin`.
+- `pub fun MeshWorkerClient.JoinWithCode(self, joinCode: String, workerToken: String) -> Result[WorkerHttpReply,world.OakError]` — Redeems a one-time join code against `POST /api/join` (no inbound port required).
+- `pub fun MeshWorkerClient.PollNextJob(self) -> Result[WorkerHttpReply,world.OakError]` — Polls `POST /api/worker/lease` for the next available job.
+- `pub fun MeshWorkerClient.SubmitResult(self, result: MeshJobResult) -> Result[WorkerHttpReply,world.OakError]` — Reports completion or failure of a leased job to `POST /api/worker/complete`.
+- `pub fun MeshWorkerClient.UploadFrame(self, contentType: String, data: Slice[U8]) -> Result[WorkerHttpReply,world.OakError]` — Uploads frame bytes to `POST /api/worker/frame` and returns the broker's RFC 9110 `ETag`.
+- `pub fun MeshWorkerClient.FetchFrame(self, headOnly: Bool, ifNoneMatch: String) -> Result[WorkerHttpReply,world.OakError]` — Issues an authenticated conditional `GET` or `HEAD /api/worker/frame` with optional `If-None-Match`.
+- `pub fun MeshWorkerClient.RawRequest(self, method: String, path: String, bearerToken: String, ifNoneMatch: String, contentType: String, body: Slice[U8]) -> Result[WorkerHttpReply,world.OakError]` — Issues an authenticated raw HTTP request to `path` on the configured broker.
+
+## Module `oakbox.mcp_server` [Requires: `HAS_PROCESS`]
+`oakbox.mcp_server`: 19-tool Pure-Lin MCP server (`simbox mcp` parity) over
+- `pub const MCP_MAX_LINE_BYTES: I64` — Maximum JSON-RPC stdio line length enforced by `oakbox mcp` (`1 MiB`).
+- `pub const MCP_TOOL_NAMES: List[String]` — Canonical ordered list of all 19 MCP tool names exposed by `oakbox mcp`.
+- `pub struct OakboxMcpConfig { pub homeDir: String pub exposeInternalErrors: Bool pub maxMessageBytes: I64 }` — Configuration for `NewOakboxMcpServer` and `ServeOakboxMcpStdio`.
+- `pub struct OakboxMcpSession { /* private fields */ }` — Shared thread-safe runtime session held by an `oakbox` MCP server instance.
+- `pub fun OakboxMcpSession.New(homeDir: String) -> OakboxMcpSession` — Creates a fresh MCP session rooted at `homeDir`.
+- `pub fun OakboxMcpSession.HomeDir(self) -> String` — Returns the default `OAKBOX_HOME` directory for this session.
+- `pub fun OakboxMcpSession.Clock(self) -> world.VirtualClock` — Returns the active deterministic `VirtualClock`.
+- `pub fun OakboxMcpSession.Close(self)` — Stops any live fault proxy and replay server cleanly.
+- `pub struct OakboxMcpHandle { pub server: mcp.McpServer pub session: OakboxMcpSession }` — Handle pairing an initialized 19-tool `mcp.McpServer` with its `OakboxMcpSession`.
+- `pub fun OakboxMcpHandle.Close(self)` — Stops any background fault proxy or cassette replay servers owned by this MCP session.
+- `pub fun NewOakboxMcpHandle(cfg: OakboxMcpConfig) -> Result[OakboxMcpHandle,world.OakError]` — Constructs a 19-tool `oakbox` MCP server and returns both server and session handle.
+- `pub fun NewOakboxMcpServer(cfg: OakboxMcpConfig) -> Result[mcp.McpServer,world.OakError]` — Constructs a 19-tool `oakbox` `mcp.McpServer` ready for `HandleMessage` or stdio transport.
+- `pub fun ServeOakboxMcpStdio(cfg: OakboxMcpConfig) -> Result[Unit,world.OakError]` — Runs the blocking line-delimited JSON-RPC 2.0 MCP loop on stdin/stdout (1 MiB max line).

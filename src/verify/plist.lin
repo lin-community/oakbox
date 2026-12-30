@@ -1,0 +1,501 @@
+//! Pure-Lin Apple Property List parser (`oakbox.verify`): supports BOTH XML Plist
+//! (via `lin-community/xml`) and Binary Plist (`bplist00`) into a canonical `std.json.Value` tree.
+
+import oakbox.world
+import std.encoding
+import std.json
+import std.strings
+import xml
+
+const BPLIST_MAGIC: String = "bplist00"
+const BPLIST_TRAILER_LEN: I64 = 32
+const BPLIST_MAX_OBJECTS: I64 = 200_000
+const BPLIST_MAX_DEPTH: I64 = 128
+
+// Seconds between Unix epoch (1970-01-01) and Apple CoreData epoch (2001-01-01).
+const APPLE_EPOCH_OFFSET_SECS: I64 = 978_307_200
+
+/// Parses either a Binary Plist (`bplist00`) or an XML Plist into a canonical `std.json.Value`.
+pub fun ParsePlist(data: Slice[U8]) -> json.Value ! world.OakError {
+	if IsBinaryPlist(data) {
+		return ParseBinaryPlist(data)
+	}
+	ParseXmlPlist(String.FromBytes(data))
+}
+
+/// Returns `true` if `data` starts with the 8-byte `"bplist00"` magic header.
+pub fun IsBinaryPlist(data: Slice[U8]) -> Bool {
+	if data.Len() < 8 {
+		return false
+	}
+	var i: I64 = 0
+	for i < 8 {
+		if data[i] != BPLIST_MAGIC.ByteAt(i) {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Parses an XML Apple Property List (`<plist>...</plist>`) using `lin-community/xml`.
+/// Rejects any `<!ENTITY` or internal DTD subset `[` fail-closed while allowing the benign
+/// external `<!DOCTYPE plist ...>` header standard in Apple `.plist` files.
+pub fun ParseXmlPlist(rawText: String) -> json.Value ! world.OakError {
+	let sanitized = try StripSafePlistDoctype(rawText)
+	let doc = match xml.Parse(sanitized) {
+		.Ok(d) => d
+		.Err(e) => return .Err(world.OakError.New(.InvalidInput, "xml plist parse failed: " + e.ToString()))
+	}
+	if doc.root == xml.NO_NODE {
+		return .Err(world.OakError.New(.InvalidInput, "xml plist: missing root element"))
+	}
+	let rootNode = doc.nodes[doc.root as I64]
+	if rootNode.name != "plist" {
+		return .Err(world.OakError.New(.InvalidInput, "xml plist: root element must be <plist>, got <" + rootNode.name + ">"))
+	}
+	let children = XmlChildElements(doc, doc.root)
+	if children.Len() == 0 {
+		return .Ok(json.Value.Null)
+	}
+	if children.Len() > 1 {
+		return .Err(world.OakError.New(.InvalidInput, "xml plist: expected single root value under <plist>"))
+	}
+	DecodeXmlPlistNode(doc, children[0], 0)
+}
+
+fun StripSafePlistDoctype(raw: String) -> String ! world.OakError {
+	if raw.Contains("<!ENTITY") || raw.Contains("<!entity") {
+		return .Err(world.OakError.New(.InvalidInput, "xml plist: <!ENTITY declarations are forbidden"))
+	}
+	let idxOpt = raw.IndexOf("<!DOCTYPE")
+	let start = match idxOpt {
+		.Some(i) => i
+		.None => return .Ok(raw)
+	}
+	var i = start + 9
+	let n = raw.Len()
+	for i < n {
+		let b = raw.ByteAt(i)
+		if b == b'[' {
+			return .Err(world.OakError.New(.InvalidInput, "xml plist: internal DTD subset '[' is forbidden"))
+		}
+		if b == b'>' {
+			let header = String.FromBytes(raw.Bytes()[start..i + 1])
+			if !header.Contains("plist") {
+				return .Err(world.OakError.New(.InvalidInput, "xml plist: non-plist DOCTYPE rejected"))
+			}
+			let prefix = String.FromBytes(raw.Bytes()[0..start])
+			let suffix = String.FromBytes(raw.Bytes()[i + 1..n])
+			return .Ok(prefix + suffix)
+		}
+		i += 1
+	}
+	.Err(world.OakError.New(.InvalidInput, "xml plist: unterminated <!DOCTYPE"))
+}
+
+fun XmlChildElements(doc: xml.XmlDoc, parentIdx: I32) -> List[I32] {
+	let out: List[I32] = []
+	var cur = doc.nodes[parentIdx as I64].firstChild
+	for cur != xml.NO_NODE {
+		let node = doc.nodes[cur as I64]
+		if let .Element = node.kind {
+			out.Push(cur)
+		}
+		cur = node.nextSibling
+	}
+	out
+}
+
+fun XmlElementText(doc: xml.XmlDoc, elemIdx: I32) -> String {
+	let sb = StringBuilder.WithCapacity(32)
+	var cur = doc.nodes[elemIdx as I64].firstChild
+	for cur != xml.NO_NODE {
+		let node = doc.nodes[cur as I64]
+		match node.kind {
+			.Text => sb.Append(node.value)
+			.Cdata => sb.Append(node.value)
+			_ => {}
+		}
+		cur = node.nextSibling
+	}
+	sb.Build()
+}
+
+fun DecodeXmlPlistNode(doc: xml.XmlDoc, nodeIdx: I32, depth: I64) -> json.Value ! world.OakError {
+	if depth > BPLIST_MAX_DEPTH {
+		return .Err(world.OakError.New(.LimitExceeded, "xml plist: nesting depth exceeds cap"))
+	}
+	let node = doc.nodes[nodeIdx as I64]
+	let tag = node.name
+	if tag == "string" {
+		return .Ok(json.Value.Str(XmlElementText(doc, nodeIdx)))
+	}
+	if tag == "true" {
+		return .Ok(json.Value.Bool(true))
+	}
+	if tag == "false" {
+		return .Ok(json.Value.Bool(false))
+	}
+	if tag == "integer" {
+		let txt = XmlElementText(doc, nodeIdx).Trim()
+		let n = try ParseI64Strict(txt)
+		return .Ok(json.Value.Int(n))
+	}
+	if tag == "real" {
+		let txt = XmlElementText(doc, nodeIdx).Trim()
+		let f = try ParseF64Strict(txt)
+		return .Ok(json.Value.Float(f))
+	}
+	if tag == "date" {
+		let txt = XmlElementText(doc, nodeIdx).Trim()
+		return .Ok(MakePlistDateJson(txt))
+	}
+	if tag == "data" {
+		let rawB64 = StripWhitespace(XmlElementText(doc, nodeIdx))
+		let decoded = match encoding.Base64Decode(rawB64) {
+			.Ok(b) => b
+			.Err(e) => return .Err(world.OakError.New(.InvalidInput, "xml plist: invalid base64 in <data>: " + e.ToString()))
+		}
+		return .Ok(MakePlistDataJson(decoded.AsSlice()))
+	}
+	if tag == "array" {
+		let kids = XmlChildElements(doc, nodeIdx)
+		let arr: List[json.Value] = List[json.Value].WithCapacity(kids.Len())
+		for k in kids {
+			arr.Push(try DecodeXmlPlistNode(doc, k, depth + 1))
+		}
+		return .Ok(json.Value.Arr(arr))
+	}
+	if tag == "dict" {
+		let kids = XmlChildElements(doc, nodeIdx)
+		if kids.Len() % 2 != 0 {
+			return .Err(world.OakError.New(.InvalidInput, "xml plist: <dict> has odd number of child elements"))
+		}
+		let obj: Map[String, json.Value] = [:]
+		var i: I64 = 0
+		for i < kids.Len() {
+			let keyNode = doc.nodes[kids[i] as I64]
+			if keyNode.name != "key" {
+				return .Err(world.OakError.New(.InvalidInput, "xml plist: expected <key> in <dict>, got <" + keyNode.name + ">"))
+			}
+			let keyStr = XmlElementText(doc, kids[i])
+			let val = try DecodeXmlPlistNode(doc, kids[i + 1], depth + 1)
+			obj.Set(keyStr, val)
+			i += 2
+		}
+		return .Ok(json.Value.Obj(obj))
+	}
+	.Err(world.OakError.New(.Unsupported, "xml plist: unsupported element <" + tag + ">"))
+}
+
+/// Parses an Apple Binary Plist (`bplist00`) into a canonical `std.json.Value` tree.
+pub fun ParseBinaryPlist(data: Slice[U8]) -> json.Value ! world.OakError {
+	let n = data.Len()
+	if n < 8 + BPLIST_TRAILER_LEN {
+		return .Err(world.OakError.New(.InvalidInput, "bplist: input too short (< 40 bytes)"))
+	}
+	if !IsBinaryPlist(data) {
+		return .Err(world.OakError.New(.InvalidInput, "bplist: missing 'bplist00' magic"))
+	}
+	let tr = n - BPLIST_TRAILER_LEN
+	let offsetIntSize = data[tr + 6] as I64
+	let objectRefSize = data[tr + 7] as I64
+	let numObjects = ReadU64BE(data, tr + 8) as I64
+	let topObject = ReadU64BE(data, tr + 16) as I64
+	let offsetTableOffset = ReadU64BE(data, tr + 24) as I64
+
+	if offsetIntSize != 1 && offsetIntSize != 2 && offsetIntSize != 4 && offsetIntSize != 8 {
+		return .Err(world.OakError.New(.InvalidInput, "bplist: invalid offsetIntSize"))
+	}
+	if objectRefSize != 1 && objectRefSize != 2 && objectRefSize != 4 && objectRefSize != 8 {
+		return .Err(world.OakError.New(.InvalidInput, "bplist: invalid objectRefSize"))
+	}
+	if numObjects <= 0 || numObjects > BPLIST_MAX_OBJECTS {
+		return .Err(world.OakError.New(.LimitExceeded, "bplist: invalid numObjects " + numObjects.ToString()))
+	}
+	if topObject < 0 || topObject >= numObjects {
+		return .Err(world.OakError.New(.InvalidInput, "bplist: topObject index out of range"))
+	}
+	let tableBytes = numObjects * offsetIntSize
+	if offsetTableOffset < 8 || offsetTableOffset + tableBytes > tr {
+		return .Err(world.OakError.New(.InvalidInput, "bplist: offset table out of bounds"))
+	}
+	let offsets: List[I64] = List[I64].WithCapacity(numObjects)
+	var i: I64 = 0
+	for i < numObjects {
+		let objOff = ReadUnsignedBE(data, offsetTableOffset + i * offsetIntSize, offsetIntSize)
+		if objOff < 8 || objOff >= offsetTableOffset {
+			return .Err(world.OakError.New(.InvalidInput, "bplist: object offset out of bounds"))
+		}
+		offsets.Push(objOff)
+		i += 1
+	}
+	let dec = BplistDecoder{
+		data: data
+		offsetTableOffset: offsetTableOffset
+		objectRefSize: objectRefSize
+		offsets: offsets
+	}
+	let active: Map[I64, Bool] = [:]
+	dec.DecodeObject(topObject, 0, active)
+}
+
+struct BplistDecoder {
+	data: Slice[U8]
+	offsetTableOffset: I64
+	objectRefSize: I64
+	offsets: List[I64]
+}
+
+struct BplistCount {
+	count: I64
+	nextOff: I64
+}
+
+def BplistDecoder {
+	fun DecodeObject(self, idx: I64, depth: I64, active: Map[I64, Bool]) -> json.Value ! world.OakError {
+		if depth > BPLIST_MAX_DEPTH {
+			return .Err(world.OakError.New(.LimitExceeded, "bplist: nesting depth exceeds cap"))
+		}
+		if idx < 0 || idx >= self.offsets.Len() {
+			return .Err(world.OakError.New(.InvalidInput, "bplist: object ref out of range"))
+		}
+		if active.Get(idx) == .Some(true) {
+			return .Err(world.OakError.New(.VerifyFailed, "bplist: cycle detected in object graph"))
+		}
+		active.Set(idx, true)
+		defer {
+			active.Set(idx, false)
+		}
+		let off = self.offsets[idx]
+		let marker = self.data[off]
+		let kind = (marker >> 4u8) & 0x0Fu8
+		let info = (marker & 0x0Fu8) as I64
+
+		if kind == 0x00u8 {
+			if marker == 0x00u8 || marker == 0x0Fu8 {
+				return .Ok(json.Value.Null)
+			}
+			if marker == 0x08u8 {
+				return .Ok(json.Value.Bool(false))
+			}
+			if marker == 0x09u8 {
+				return .Ok(json.Value.Bool(true))
+			}
+			return .Err(world.OakError.New(.Unsupported, "bplist: unsupported singleton marker"))
+		}
+		if kind == 0x01u8 {
+			let byteLen = 1 << info
+			if byteLen > 16 || off + 1 + byteLen > self.offsetTableOffset {
+				return .Err(world.OakError.New(.InvalidInput, "bplist: integer out of bounds"))
+			}
+			if byteLen == 8 {
+				return .Ok(json.Value.Int(ReadSignedBE(self.data, off + 1, 8)))
+			}
+			if byteLen == 16 {
+				// Use low 8 bytes as signed 64-bit integer.
+				return .Ok(json.Value.Int(ReadSignedBE(self.data, off + 9, 8)))
+			}
+			return .Ok(json.Value.Int(ReadUnsignedBE(self.data, off + 1, byteLen)))
+		}
+		if kind == 0x02u8 {
+			if info == 2 {
+				if off + 5 > self.offsetTableOffset {
+					return .Err(world.OakError.New(.InvalidInput, "bplist: truncated float32"))
+				}
+				let bits = WalReadU32BE(self.data, off + 1)
+				return .Ok(json.Value.Float(DecodeIeee754F32(bits)))
+			}
+			if info == 3 {
+				if off + 9 > self.offsetTableOffset {
+					return .Err(world.OakError.New(.InvalidInput, "bplist: truncated float64"))
+				}
+				let bits = ReadU64BE(self.data, off + 1)
+				return .Ok(json.Value.Float(DecodeIeee754F64(bits)))
+			}
+			return .Err(world.OakError.New(.Unsupported, "bplist: unsupported real size"))
+		}
+		if kind == 0x03u8 {
+			if info != 3 || off + 9 > self.offsetTableOffset {
+				return .Err(world.OakError.New(.InvalidInput, "bplist: invalid date object"))
+			}
+			let bits = ReadU64BE(self.data, off + 1)
+			let secs = DecodeIeee754F64(bits)
+			let iso = FormatAppleEpochIso(secs)
+			return .Ok(MakePlistDateJson(iso))
+		}
+		if kind == 0x04u8 {
+			let sz = try self.ReadCount(off, info)
+			let count = sz.count
+			let start = sz.nextOff
+			if start + count > self.offsetTableOffset {
+				return .Err(world.OakError.New(.InvalidInput, "bplist: data object out of bounds"))
+			}
+			return .Ok(MakePlistDataJson(self.data[start..start + count]))
+		}
+		if kind == 0x05u8 {
+			let sz = try self.ReadCount(off, info)
+			let count = sz.count
+			let start = sz.nextOff
+			if start + count > self.offsetTableOffset {
+				return .Err(world.OakError.New(.InvalidInput, "bplist: ASCII string out of bounds"))
+			}
+			return .Ok(json.Value.Str(String.FromBytes(self.data[start..start + count])))
+		}
+		if kind == 0x06u8 {
+			let sz = try self.ReadCount(off, info)
+			let charCount = sz.count
+			let start = sz.nextOff
+			let byteCount = charCount * 2
+			if start + byteCount > self.offsetTableOffset {
+				return .Err(world.OakError.New(.InvalidInput, "bplist: UTF-16 string out of bounds"))
+			}
+			return .Ok(json.Value.Str(DecodeUtf16ToUtf8(self.data[start..start + byteCount], true)))
+		}
+		if kind == 0x08u8 {
+			let byteLen = info + 1
+			if byteLen > 8 || off + 1 + byteLen > self.offsetTableOffset {
+				return .Err(world.OakError.New(.InvalidInput, "bplist: UID out of bounds"))
+			}
+			return .Ok(json.Value.Int(ReadUnsignedBE(self.data, off + 1, byteLen)))
+		}
+		if kind == 0x0Au8 || kind == 0x0Cu8 {
+			let sz = try self.ReadCount(off, info)
+			let count = sz.count
+			let start = sz.nextOff
+			if start + count * self.objectRefSize > self.offsetTableOffset {
+				return .Err(world.OakError.New(.InvalidInput, "bplist: array refs out of bounds"))
+			}
+			let arr: List[json.Value] = List[json.Value].WithCapacity(count)
+			var i: I64 = 0
+			for i < count {
+				let refIdx = ReadUnsignedBE(self.data, start + i * self.objectRefSize, self.objectRefSize)
+				arr.Push(try self.DecodeObject(refIdx, depth + 1, active))
+				i += 1
+			}
+			return .Ok(json.Value.Arr(arr))
+		}
+		if kind == 0x0Du8 {
+			let sz = try self.ReadCount(off, info)
+			let count = sz.count
+			let start = sz.nextOff
+			let refsSpan = count * 2 * self.objectRefSize
+			if start + refsSpan > self.offsetTableOffset {
+				return .Err(world.OakError.New(.InvalidInput, "bplist: dict refs out of bounds"))
+			}
+			let obj: Map[String, json.Value] = [:]
+			var i: I64 = 0
+			for i < count {
+				let kRef = ReadUnsignedBE(self.data, start + i * self.objectRefSize, self.objectRefSize)
+				let vRef = ReadUnsignedBE(self.data, start + (count + i) * self.objectRefSize, self.objectRefSize)
+				let kVal = try self.DecodeObject(kRef, depth + 1, active)
+				let kStr = match kVal.AsStr() {
+					.Some(s) => s
+					.None => kVal.Stringify()
+				}
+				let vVal = try self.DecodeObject(vRef, depth + 1, active)
+				obj.Set(kStr, vVal)
+				i += 1
+			}
+			return .Ok(json.Value.Obj(obj))
+		}
+		.Err(world.OakError.New(.Unsupported, "bplist: unsupported object marker"))
+	}
+
+	fun ReadCount(self, off: I64, info: I64) -> BplistCount ! world.OakError {
+		if info < 0x0F {
+			return .Ok(BplistCount{ count: info; nextOff: off + 1 })
+		}
+		if off + 2 > self.offsetTableOffset {
+			return .Err(world.OakError.New(.InvalidInput, "bplist: truncated extended length"))
+		}
+		let lenMarker = self.data[off + 1]
+		if ((lenMarker >> 4u8) & 0x0Fu8) != 0x01u8 {
+			return .Err(world.OakError.New(.InvalidInput, "bplist: extended length must be integer marker"))
+		}
+		let byteLen = 1 << ((lenMarker & 0x0Fu8) as I64)
+		if byteLen > 8 || off + 2 + byteLen > self.offsetTableOffset {
+			return .Err(world.OakError.New(.InvalidInput, "bplist: extended length out of bounds"))
+		}
+		let count = ReadUnsignedBE(self.data, off + 2, byteLen)
+		if count < 0 {
+			return .Err(world.OakError.New(.InvalidInput, "bplist: negative length"))
+		}
+		.Ok(BplistCount{ count: count; nextOff: off + 2 + byteLen })
+	}
+}
+
+fun ReadUnsignedBE(data: Slice[U8], off: I64, len: I64) -> I64 {
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < len {
+		acc = (acc << 8) | (data[off + i] as I64)
+		i += 1
+	}
+	acc
+}
+
+fun MakePlistDateJson(iso: String) -> json.Value {
+	let obj: Map[String, json.Value] = [:]
+	obj.Set("$type", json.Value.Str("date"))
+	obj.Set("iso", json.Value.Str(iso))
+	json.Value.Obj(obj)
+}
+
+fun MakePlistDataJson(raw: Slice[U8]) -> json.Value {
+	let obj: Map[String, json.Value] = [:]
+	obj.Set("$type", json.Value.Str("data"))
+	obj.Set("base64", json.Value.Str(encoding.Base64Encode(raw)))
+	json.Value.Obj(obj)
+}
+
+fun StripWhitespace(s: String) -> String {
+	let sb = StringBuilder.WithCapacity(s.Len())
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if !IsAsciiWs(b) {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Converts Apple CoreData timestamp (seconds since 2001-01-01T00:00:00Z) to ISO-8601 UTC.
+fun FormatAppleEpochIso(appleSecs: F64) -> String {
+	let unixSecs = appleSecs as I64 + APPLE_EPOCH_OFFSET_SECS
+	var days = unixSecs / 86400
+	var rem = unixSecs % 86400
+	if rem < 0 {
+		rem += 86400
+		days -= 1
+	}
+	let hour = rem / 3600
+	let minute = rem % 3600 / 60
+	let second = rem % 60
+	// Howard Hinnant civil-from-days algorithm.
+	let z = days + 719468
+	let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+	let doe = z - era * 146097
+	let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+	var year = yoe + era * 400
+	let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+	let mp = (5 * doy + 2) / 153
+	let day = doy - (153 * mp + 2) / 5 + 1
+	let month = mp + (if mp < 10 { 3 } else { -9 })
+	if month <= 2 {
+		year += 1
+	}
+	PadInt(year, 4) + "-" + PadInt(month, 2) + "-" + PadInt(day, 2) + "T" + PadInt(hour, 2) +
+		":" + PadInt(minute, 2) + ":" + PadInt(second, 2) + "Z"
+}
+
+fun PadInt(v: I64, width: I64) -> String {
+	var s = v.ToString()
+	for s.Len() < width {
+		s = "0" + s
+	}
+	s
+}

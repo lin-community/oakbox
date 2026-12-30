@@ -1,0 +1,410 @@
+//! Portable, deterministic, secret-redacted, tamper-evident `.oakstate` (`.tar.gz`)
+//! fixture manager (`oakbox.fabric`) using `tar`, `gzip`, `blake3`, `oakbox.kernel`
+//! path preflight, and `oakbox.world.Redactor`.
+
+import gzip
+import oakbox.kernel
+import oakbox.world
+import std.fs
+import std.json
+import std.strings
+import tar
+
+const OAKSTATE_MANIFEST_PATH: String = "oakstate.manifest.json"
+const MAX_OAKSTATE_UNCOMPRESSED_BYTES: I64 = 67_108_864
+
+/// Single file entry recorded inside an `.oakstate` manifest.
+pub struct OakStateFileEntry {
+	pub path: String
+	pub size: I64
+	pub sha256: String
+	pub blake3: String
+}
+
+/// Tamper-evident manifest embedded inside every `.oakstate` archive.
+pub struct OakStateManifest {
+	pub format: String
+	pub label: String
+	pub epochMs: I64
+	pub redacted: Bool
+	pub files: List[OakStateFileEntry]
+	pub treeBlake3: String
+}
+
+/// Diff summary between two `.oakstate` archives.
+pub struct OakStateDiff {
+	pub added: List[String]
+	pub removed: List[String]
+	pub modified: List[String]
+}
+
+/// Captures `sourceDir` into a deterministic secret-redacted tamper-evident `.oakstate` `.tar.gz` archive.
+pub fun CaptureOakState(
+	sourceDir: String,
+	archivePath: String,
+	label: String,
+	epochMs: I64,
+	redactSecrets: Bool,
+) -> OakStateManifest ! world.OakError {
+	_ = try world.CheckNoSymlinkChain(sourceDir, "")
+	var relPaths: List[String] = []
+	try CollectRelativeFiles(sourceDir, "", relPaths)
+	world.SortStrings(var relPaths)
+
+	let redactor = world.Redactor.Default()
+	let preflight: List[kernel.ArchiveEntryPreflight] = []
+	let fileEntries: List[tar.Entry] = []
+	let manifestFiles: List[OakStateFileEntry] = []
+
+	for rel in relPaths {
+		_ = match kernel.ValidateArchivePath(rel, kernel.DEFAULT_MAX_ARCHIVE_PATH_LEN) {
+			.Ok(p) => p
+			.Err(e) => return .Err(world.OakError.FromKernel(e))
+		}
+		_ = try world.CheckNoSymlinkChain(sourceDir, rel)
+		let fullPath = sourceDir + "/" + rel
+		let rawBytes = match fs.ReadBytes(fullPath) {
+			.Ok(b) => b
+			.Err(e) => return .Err(world.OakError.New(.IoError, "read fixture file failed: " + e.ToString()))
+		}
+		let finalBytes = if redactSecrets {
+			MaybeRedactFileBytes(rel, rawBytes.AsSlice(), redactor)
+		} else {
+			rawBytes
+		}
+		preflight.Push(kernel.ArchiveEntryPreflight{
+			path: rel
+			size: finalBytes.Len()
+			isSymlink: false
+			isHardlink: false
+		})
+		let dual = kernel.HashDual(finalBytes.AsSlice())
+		manifestFiles.Push(OakStateFileEntry{
+			path: rel
+			size: finalBytes.Len()
+			sha256: dual.sha256
+			blake3: dual.blake3
+		})
+		fileEntries.Push(tar.Entry{
+			path: rel
+			kind: .Regular
+			mode: 0o644
+			uid: 0
+			gid: 0
+			mtime: 0
+			data: finalBytes
+		})
+	}
+	_ = match kernel.PreflightArchiveEntries(preflight, kernel.ArchiveBudget{}) {
+		.Ok(b) => b
+		.Err(e) => return .Err(world.OakError.FromKernel(e))
+	}
+	let treeDigest = ComputeOakStateTreeBlake3(manifestFiles)
+	let manifest = OakStateManifest{
+		format: "oakstate/v1"
+		label: label
+		epochMs: epochMs
+		redacted: redactSecrets
+		files: manifestFiles
+		treeBlake3: treeDigest
+	}
+	let manifestJson = EncodeOakStateManifest(manifest)
+	let allEntries: List[tar.Entry] = [
+		tar.Entry{
+			path: OAKSTATE_MANIFEST_PATH
+			kind: .Regular
+			mode: 0o644
+			uid: 0
+			gid: 0
+			mtime: 0
+			data: tar.StringToBytes(manifestJson)
+		},
+	]
+	for fe in fileEntries {
+		allEntries.Push(fe)
+	}
+	let tarBytes = match tar.Encode(allEntries) {
+		.Ok(b) => b
+		.Err(e) => return .Err(world.OakError.New(.IoError, "oakstate tar encode failed: " + e.ToString()))
+	}
+	let gzBytes = gzip.GzipCompress(tarBytes)
+	match fs.WriteBytes(archivePath, gzBytes.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(world.OakError.New(.IoError, "write .oakstate failed: " + e.ToString()))
+	}
+	.Ok(manifest)
+}
+
+/// Inspects and cryptographically verifies an `.oakstate` archive without extracting files.
+pub fun InspectOakState(archivePath: String) -> OakStateManifest ! world.OakError {
+	let pair = try LoadAndVerifyOakState(archivePath)
+	.Ok(pair.0)
+}
+
+/// Restores an `.oakstate` archive into `targetDir` after strict path preflight and
+/// full SHA-256 + BLAKE3 tamper verification.
+pub fun RestoreOakState(archivePath: String, targetDir: String) -> OakStateManifest ! world.OakError {
+	let pair = try LoadAndVerifyOakState(archivePath)
+	let manifest = pair.0
+	let entries = pair.1
+	match fs.EnsureDir(targetDir) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(world.OakError.New(.IoError, "create restore dir failed: " + e.ToString()))
+	}
+	for e in entries {
+		if e.path == OAKSTATE_MANIFEST_PATH {
+			continue
+		}
+		match e.path.LastIndexOf("/") {
+			.Some(idx) => {
+				let parent = targetDir + "/" + String.FromBytes(e.path.Bytes()[0..idx])
+				match fs.EnsureDir(parent) {
+					.Ok(_) => {}
+					.Err(err) => return .Err(world.OakError.New(.IoError, "mkdir failed: " + err.ToString()))
+				}
+			}
+			.None => {}
+		}
+		match fs.WriteBytes(targetDir + "/" + e.path, e.data.AsSlice()) {
+			.Ok(_) => {}
+			.Err(err) => return .Err(world.OakError.New(.IoError, "restore write failed: " + err.ToString()))
+		}
+	}
+	.Ok(manifest)
+}
+
+/// Compares two verified `.oakstate` archives and returns added, removed, and modified paths.
+pub fun DiffOakState(archiveA: String, archiveB: String) -> OakStateDiff ! world.OakError {
+	let mA = try InspectOakState(archiveA)
+	let mB = try InspectOakState(archiveB)
+	let mapA: Map[String, String] = [:]
+	for f in mA.files {
+		mapA.Set(f.path, f.blake3)
+	}
+	let mapB: Map[String, String] = [:]
+	for f in mB.files {
+		mapB.Set(f.path, f.blake3)
+	}
+	var added: List[String] = []
+	var removed: List[String] = []
+	var modified: List[String] = []
+	for f in mA.files {
+		match mapB.Get(f.path) {
+			.None => removed.Push(f.path)
+			.Some(hB) => {
+				if hB != f.blake3 {
+					modified.Push(f.path)
+				}
+			}
+		}
+	}
+	for f in mB.files {
+		if mapA.Get(f.path) == .None {
+			added.Push(f.path)
+		}
+	}
+	world.SortStrings(var added)
+	world.SortStrings(var removed)
+	world.SortStrings(var modified)
+	.Ok(OakStateDiff{ added: added; removed: removed; modified: modified })
+}
+
+fun LoadAndVerifyOakState(archivePath: String) -> struct(OakStateManifest, List[tar.Entry]) ! world.OakError {
+	let gzBytes = match fs.ReadBytes(archivePath) {
+		.Ok(b) => b
+		.Err(e) => return .Err(world.OakError.New(.IoError, "read .oakstate failed: " + e.ToString()))
+	}
+	let tarBytes = match gzip.GzipDecompressWithLimit(gzBytes, MAX_OAKSTATE_UNCOMPRESSED_BYTES) {
+		.Ok(b) => b
+		.Err(e) => return .Err(world.OakError.New(.VerifyFailed, "oakstate gzip decompress failed: " + e.ToString()))
+	}
+	let entries = match tar.Decode(tarBytes) {
+		.Ok(es) => es
+		.Err(e) => return .Err(world.OakError.New(.VerifyFailed, "oakstate tar decode failed: " + e.ToString()))
+	}
+	let preflight: List[kernel.ArchiveEntryPreflight] = []
+	var manifestEntry: ?tar.Entry = .None
+	let payloadMap: Map[String, List[U8]] = [:]
+	for e in entries {
+		preflight.Push(kernel.ArchiveEntryPreflight{
+			path: e.path
+			size: e.data.Len()
+			isSymlink: e.kind == .Symlink
+			isHardlink: false
+		})
+		if e.kind != .Regular {
+			return .Err(world.OakError.New(.VerifyFailed, "oakstate rejects non-regular tar entry: " + e.path))
+		}
+		if e.path == OAKSTATE_MANIFEST_PATH {
+			manifestEntry = .Some(e)
+		} else {
+			payloadMap.Set(e.path, e.data)
+		}
+	}
+	_ = match kernel.PreflightArchiveEntries(preflight, kernel.ArchiveBudget{}) {
+		.Ok(b) => b
+		.Err(e) => return .Err(world.OakError.FromKernel(e))
+	}
+	let mEntry = match manifestEntry {
+		.Some(me) => me
+		.None => return .Err(world.OakError.New(.VerifyFailed, "oakstate missing " + OAKSTATE_MANIFEST_PATH))
+	}
+	let manifest = try DecodeOakStateManifest(tar.BytesToString(mEntry.data))
+	let expectedTree = ComputeOakStateTreeBlake3(manifest.files)
+	if expectedTree != manifest.treeBlake3 {
+		return .Err(world.OakError.New(.VerifyFailed, "oakstate manifest tree digest tampered"))
+	}
+	if payloadMap.Len() != manifest.files.Len() {
+		return .Err(world.OakError.New(.VerifyFailed, "oakstate file count does not match manifest"))
+	}
+	for mf in manifest.files {
+		let data = match payloadMap.Get(mf.path) {
+			.Some(d) => d
+			.None => return .Err(world.OakError.New(.VerifyFailed, "oakstate missing payload file: " + mf.path))
+		}
+		if data.Len() != mf.size {
+			return .Err(world.OakError.New(.VerifyFailed, "oakstate file size mismatch: " + mf.path))
+		}
+		let got = kernel.HashDual(data.AsSlice())
+		if got.blake3 != mf.blake3 || got.sha256 != mf.sha256 {
+			return .Err(world.OakError.New(.VerifyFailed, "oakstate content tampered: " + mf.path))
+		}
+	}
+	.Ok(.(manifest, entries))
+}
+
+fun MaybeRedactFileBytes(relPath: String, raw: Slice[U8], redactor: world.Redactor) -> List[U8] {
+	let lower = relPath.ToAsciiLower()
+	let ct = if lower.EndsWith(".json") {
+		"application/json"
+	} else if lower.EndsWith(".env") || lower.EndsWith(".txt") || lower.EndsWith(".log") || lower.EndsWith(".toml") {
+		"text/plain"
+	} else {
+		"application/octet-stream"
+	}
+	let res = redactor.RedactPayload(ct, raw)
+	if res.1 == .OpaqueBinary {
+		let out: List[U8] = []
+		out.AppendSlice(raw)
+		return out
+	}
+	let out: List[U8] = []
+	out.AppendSlice(res.0.Bytes())
+	out
+}
+
+fun CollectRelativeFiles(rootDir: String, relPrefix: String, out: List[String]) -> Unit ! world.OakError {
+	let curDir = if relPrefix.Len() == 0 {
+		rootDir
+	} else {
+		rootDir + "/" + relPrefix
+	}
+	let names = match fs.ListEntries(curDir) {
+		.Ok(n) => n
+		.Err(e) => return .Err(world.OakError.New(.IoError, "ReadDir failed: " + e.ToString()))
+	}
+	for name in names {
+		if name == "." || name == ".." {
+			continue
+		}
+		let rel = if relPrefix.Len() == 0 {
+			name
+		} else {
+			relPrefix + "/" + name
+		}
+		let full = rootDir + "/" + rel
+		let meta = match fs.Lstat(full) {
+			.Ok(m) => m
+			.Err(e) => return .Err(world.OakError.New(.IoError, "Lstat failed: " + e.ToString()))
+		}
+		if meta.isSymlink {
+			return .Err(world.OakError.New(.SymlinkRejected, "symlink rejected in oakstate capture: " + rel))
+		}
+		if meta.isDir {
+			try CollectRelativeFiles(rootDir, rel, out)
+		} else {
+			out.Push(rel)
+		}
+	}
+	.Ok(.())
+}
+
+fun ComputeOakStateTreeBlake3(files: List[OakStateFileEntry]) -> String {
+	let arr: List[json.Value] = []
+	for f in files {
+		let o: Map[String, json.Value] = [:]
+		o.Set("path", json.Value.Str(f.path))
+		o.Set("size", json.Value.Int(f.size))
+		o.Set("sha256", json.Value.Str(f.sha256))
+		o.Set("blake3", json.Value.Str(f.blake3))
+		arr.Push(json.Value.Obj(o))
+	}
+	let canon = kernel.CanonicalJsonString(json.Value.Arr(arr))
+	kernel.Blake3Hex(canon.Bytes())
+}
+
+fun EncodeOakStateManifest(m: OakStateManifest) -> String {
+	let obj: Map[String, json.Value] = [:]
+	obj.Set("format", json.Value.Str(m.format))
+	obj.Set("label", json.Value.Str(m.label))
+	obj.Set("epoch_ms", json.Value.Int(m.epochMs))
+	obj.Set("redacted", json.Value.Bool(m.redacted))
+	obj.Set("tree_blake3", json.Value.Str(m.treeBlake3))
+	let arr: List[json.Value] = []
+	for f in m.files {
+		let o: Map[String, json.Value] = [:]
+		o.Set("path", json.Value.Str(f.path))
+		o.Set("size", json.Value.Int(f.size))
+		o.Set("sha256", json.Value.Str(f.sha256))
+		o.Set("blake3", json.Value.Str(f.blake3))
+		arr.Push(json.Value.Obj(o))
+	}
+	obj.Set("files", json.Value.Arr(arr))
+	kernel.CanonicalJsonString(json.Value.Obj(obj))
+}
+
+fun DecodeOakStateManifest(raw: String) -> OakStateManifest ! world.OakError {
+	let val = match json.Parse(raw) {
+		.Ok(v) => v
+		.Err(e) => return .Err(world.OakError.New(.JsonError, "oakstate manifest parse error: " + e.ToString()))
+	}
+	let fmt = val.GetStr("format") ?? ""
+	if fmt != "oakstate/v1" {
+		return .Err(world.OakError.New(.VerifyFailed, "unsupported oakstate format: " + fmt))
+	}
+	let label = val.GetStr("label") ?? ""
+	let epochMs = val.GetInt("epoch_ms") ?? 0
+	let redacted = val.GetBool("redacted") ?? false
+	let tree = val.GetStr("tree_blake3") ?? ""
+	if !kernel.IsValidHex64(tree) {
+		return .Err(world.OakError.New(.VerifyFailed, "invalid tree_blake3 in oakstate manifest"))
+	}
+	let rawFiles = match val.GetArr("files") {
+		.Some(a) => a
+		.None => return .Err(world.OakError.New(.VerifyFailed, "oakstate manifest missing files array"))
+	}
+	let files: List[OakStateFileEntry] = []
+	for rf in rawFiles {
+		let path = rf.GetStr("path") ?? ""
+		let size = rf.GetInt("size") ?? -1
+		let sha = rf.GetStr("sha256") ?? ""
+		let b3 = rf.GetStr("blake3") ?? ""
+		if path.Len() == 0 || size < 0 || !kernel.IsValidHex64(sha) || !kernel.IsValidHex64(b3) {
+			return .Err(world.OakError.New(.VerifyFailed, "invalid entry in oakstate manifest"))
+		}
+		files.Push(OakStateFileEntry{
+			path: path
+			size: size
+			sha256: sha
+			blake3: b3
+		})
+	}
+	.Ok(OakStateManifest{
+		format: fmt
+		label: label
+		epochMs: epochMs
+		redacted: redacted
+		files: files
+		treeBlake3: tree
+	})
+}

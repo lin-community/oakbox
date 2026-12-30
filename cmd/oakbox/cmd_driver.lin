@@ -1,0 +1,380 @@
+//! Driver & MCP CLI commands:
+//! `mcp`, `driver {probe, route, devices, capture, restore, teardown, reconcile}`.
+
+import oakbox.drivers
+import oakbox.kernel
+import oakbox.mcp_server
+import oakbox.world
+import std.fs
+import std.json
+import std.strings
+
+fun CmdMcp(a: CliArgs) -> I64 {
+	let cfg = mcp_server.OakboxMcpConfig{
+		homeDir: a.homeDir
+		exposeInternalErrors: FlagBool(a, "expose-errors")
+	}
+	match mcp_server.ServeOakboxMcpStdio(cfg) {
+		.Ok(_) => 0
+		.Err(e) => EmitOakErr(a.jsonMode, e)
+	}
+}
+
+fun CmdDriver(rawArgs: List[String]) -> I64 {
+	if rawArgs.Len() == 0 {
+		return EmitFail(
+			false,
+			2,
+			"InvalidInput",
+			"usage: oakbox driver <probe|route|devices|capture|restore|teardown|reconcile> [args...]",
+			[:],
+		)
+	}
+	let sub = rawArgs[0]
+	let a = ParseCliArgs(SliceArgs(rawArgs, 1))
+	match sub {
+		"probe" | "devices" => CmdDriverProbe(a)
+		"route" => CmdDriverRoute(a)
+		"capture" => CmdDriverCapture(a)
+		"restore" => CmdDriverRestore(a)
+		"teardown" => CmdDriverTeardown(a)
+		"reconcile" => CmdDriverReconcile(a)
+		_ => EmitFail(a.jsonMode, 2, "InvalidInput", "unknown driver subcommand: " + sub, [:])
+	}
+}
+
+fun CmdDriverProbe(a: CliArgs) -> I64 {
+	let probes = drivers.ProbeHostDrivers()
+	let items: List[json.Value] = []
+	var avail: I64 = 0
+	for p in probes {
+		if p.available {
+			avail += 1
+		}
+		let obj: Map[String, json.Value] = [:]
+		obj.Set("tool", json.Value.Str(p.tool))
+		obj.Set("driver", json.Value.Str(p.driverKind.Name()))
+		obj.Set("available", json.Value.Bool(p.available))
+		obj.Set("resolved_path", json.Value.Str(p.resolvedPath))
+		obj.Set("provenance", json.Value.Str(p.provenance.Name()))
+		obj.Set("licensing_notice", json.Value.Str(p.licensingNotice))
+		obj.Set("limits_notice", json.Value.Str(p.limitsNotice))
+		items.Push(json.Value.Obj(obj))
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("host_os", json.Value.Str(drivers.HostOsName()))
+	out.Set("available", json.Value.Int(avail))
+	out.Set("total", json.Value.Int(probes.Len()))
+	out.Set("devices", json.Value.Arr(items))
+	EmitOk(
+		a.jsonMode,
+		out,
+		"driver probe (" + drivers.HostOsName() + "): " + avail.ToString() + "/" +
+			probes.Len().ToString() + " available",
+	)
+}
+
+fun CmdDriverRoute(a: CliArgs) -> I64 {
+	let stepStr = if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		FlagStr(a, "step", "")
+	}
+	if stepStr.Len() == 0 {
+		return EmitFail(a.jsonMode, 2, "InvalidInput", "usage: oakbox driver route <step-kind> [--deny STEP]", [:])
+	}
+	let step = match kernel.StepKind.Parse(stepStr) {
+		.Some(s) => s
+		.None => return EmitFail(a.jsonMode, 2, "InvalidInput", "unknown step kind: " + stepStr, [:])
+	}
+	let denied: List[kernel.StepKind] = []
+	for d in FlagList(a, "deny") {
+		if let .Some(sk) = kernel.StepKind.Parse(d) {
+			denied.Push(sk)
+		}
+	}
+	let policy = kernel.RoutingPolicy{ deniedSteps: denied }
+	let nodes = drivers.ProbesToNodes(drivers.ProbeHostDrivers())
+	let dec = drivers.DriverRoute(policy, step, nodes)
+	let out: Map[String, json.Value] = [:]
+	out.Set("step", json.Value.Str(step.Name()))
+	out.Set("mandatory_apple_hardware", json.Value.Bool(step.IsMandatoryAppleHardware()))
+	match dec.decision {
+		.Selected(node) => {
+			let drvName = match dec.selectedDriver {
+				.Some(d) => d.Name()
+				.None => "local"
+			}
+			out.Set("ok", json.Value.Bool(true))
+			out.Set("status", json.Value.Str("selected"))
+			out.Set("selected_node", json.Value.Str(node.id))
+			out.Set("selected_driver", json.Value.Str(drvName))
+			out.Set("provenance", json.Value.Str(node.provenance.Name()))
+			EmitOk(
+				a.jsonMode,
+				out,
+				"route " + step.Name() + " -> " + node.id + " (" + drvName + ", " + node.provenance.Name() + ")",
+			)
+		}
+		.Denied(msg) => {
+			out.Set("status", json.Value.Str("denied"))
+			EmitFail(a.jsonMode, 1, "Denied", msg, out)
+		}
+		.Unavailable(msg) => {
+			out.Set("status", json.Value.Str("unavailable"))
+			EmitFail(a.jsonMode, 1, "Unavailable", msg, out)
+		}
+		.ProvenanceRefused(msg) => {
+			out.Set("status", json.Value.Str("provenance-refused"))
+			EmitFail(a.jsonMode, 1, "ProvenanceRefused", msg, out)
+		}
+	}
+}
+
+fun MakeCliDriver(
+	kindStr: String,
+	deviceId: String,
+	target: String,
+	homeDir: String,
+) -> drivers.SandboxDriver ! world.OakError {
+	let kind = match drivers.DriverKind.Parse(kindStr) {
+		.Some(k) => k
+		.None => return .Err(world.OakError.New(.InvalidInput, "unknown driver: " + kindStr))
+	}
+	match kind {
+		.Local => drivers.NewLocalDriver(deviceId, homeDir)
+		.Android => .Ok(drivers.NewAndroidDriver(deviceId, target, homeDir))
+		.MacNative => .Ok(drivers.NewMacNativeDriver(deviceId, target, homeDir))
+		.Harmony => .Ok(drivers.NewHarmonyDriver(deviceId, target, homeDir))
+		.QemuVm => {
+			let q = drivers.QemuVmDriver.New(
+				deviceId,
+				homeDir,
+				drivers.VmLaunchConfig{ arch: "x86_64"; diskImage: "disk.qcow2" },
+				1u64,
+			)
+			.Ok(q.driver)
+		}
+	}
+}
+
+fun OpenCliLeaseJournal(homeDir: String, deviceId: String) -> kernel.FileJournal ! world.OakError {
+	try drivers.ValidateSafeToken(deviceId, "device-id")
+	let dir = homeDir + "/leases"
+	match fs.EnsureDir(dir) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(world.OakError.New(.IoError, "mkdir leases failed: " + e.ToString()))
+	}
+	let path = dir + "/" + deviceId.Replace(":", "_").Replace("/", "_") + ".journal"
+	match kernel.FileJournal.Open(path, deviceId) {
+		.Ok(j) => .Ok(j)
+		.Err(e) => .Err(world.OakError.FromKernel(e))
+	}
+}
+
+fun CmdDriverCapture(a: CliArgs) -> I64 {
+	let deviceId = FlagStr(a, "device", if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		""
+	})
+	let sourceDir = FlagStr(a, "source", if a.positionals.Len() > 1 {
+		a.positionals[1]
+	} else {
+		""
+	})
+	if deviceId.Len() == 0 || sourceDir.Len() == 0 {
+		return EmitFail(
+			a.jsonMode,
+			2,
+			"InvalidInput",
+			"usage: oakbox driver capture <device-id> <source-dir> [--driver local] [--holder H]",
+			[:],
+		)
+	}
+	let drvKind = FlagStr(a, "driver", "local")
+	let target = FlagStr(a, "target", deviceId)
+	let holder = FlagStr(a, "holder", "oakbox-cli")
+	let epochMs = FlagInt(a, "epoch-ms", NowEpochMs())
+	let ttlMs = FlagInt(a, "ttl-ms", 60_000)
+
+	let drv = match MakeCliDriver(drvKind, deviceId, target, a.homeDir) {
+		.Ok(d) => d
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	var journal = match OpenCliLeaseJournal(a.homeDir, deviceId) {
+		.Ok(j) => j
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let cur = journal.Current()
+	let lease = if cur.state == .Active && cur.holder == holder {
+		drivers.DriverLeaseHandle{
+			deviceId: cur.deviceId
+			holder: cur.holder
+			revision: cur.revision
+			generation: cur.generation
+			state: cur.state
+		}
+	} else {
+		let rt = kernel.DeviceRuntimeState{ running: true; frozen: false; allEffectsCleared: false }
+		match drv.AcquireLease(var journal, holder, rt, epochMs, ttlMs) {
+			.Ok(l) => l
+			.Err(e) => return EmitFail(a.jsonMode, 1, e.kind.Name(), e.message, [:])
+		}
+	}
+	let snap = match drv.Capture(var journal, lease, sourceDir, epochMs) {
+		.Ok(s) => s
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("driver", json.Value.Str(snap.driver.Name()))
+	out.Set("device_id", json.Value.Str(snap.deviceId))
+	out.Set("world_digest", json.Value.Str(snap.worldDigest))
+	out.Set("bytes", json.Value.Int(snap.bytes))
+	out.Set("lease_revision", json.Value.Int(lease.revision))
+	out.Set("lease_generation", json.Value.Int(lease.generation))
+	EmitOk(a.jsonMode, out, "captured " + snap.deviceId + " -> " + snap.worldDigest)
+}
+
+fun CmdDriverRestore(a: CliArgs) -> I64 {
+	let deviceId = FlagStr(a, "device", if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		""
+	})
+	let digest = FlagStr(a, "digest", if a.positionals.Len() > 1 {
+		a.positionals[1]
+	} else {
+		""
+	})
+	let targetDir = FlagStr(a, "target-dir", if a.positionals.Len() > 2 {
+		a.positionals[2]
+	} else {
+		""
+	})
+	if deviceId.Len() == 0 || digest.Len() == 0 || targetDir.Len() == 0 {
+		return EmitFail(
+			a.jsonMode,
+			2,
+			"InvalidInput",
+			"usage: oakbox driver restore <device-id> <digest> <target-dir> [--driver local]",
+			[:],
+		)
+	}
+	let drvKind = FlagStr(a, "driver", "local")
+	let holder = FlagStr(a, "holder", "oakbox-cli")
+	let nowMs = FlagInt(a, "now-ms", NowEpochMs())
+	let ttlMs = FlagInt(a, "ttl-ms", 60_000)
+
+	let drv = match MakeCliDriver(drvKind, deviceId, deviceId, a.homeDir) {
+		.Ok(d) => d
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	var journal = match OpenCliLeaseJournal(a.homeDir, deviceId) {
+		.Ok(j) => j
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let snap = drivers.DriverSnapshotRef{
+		driver: drv.kind
+		deviceId: deviceId
+		snapshotId: digest
+		worldDigest: digest
+		epochMs: nowMs
+		bytes: 0
+	}
+	let rt = kernel.DeviceRuntimeState{ running: false; frozen: false; allEffectsCleared: true }
+	let lease = match drv.Restore(var journal, holder, rt, snap, targetDir, nowMs, ttlMs) {
+		.Ok(l) => l
+		.Err(e) => return EmitFail(a.jsonMode, 1, e.kind.Name(), e.message, [:])
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("device_id", json.Value.Str(deviceId))
+	out.Set("world_digest", json.Value.Str(digest))
+	out.Set("target_dir", json.Value.Str(targetDir))
+	out.Set("lease_state", json.Value.Str(lease.state.Name()))
+	out.Set("lease_revision", json.Value.Int(lease.revision))
+	out.Set("lease_generation", json.Value.Int(lease.generation))
+	EmitOk(a.jsonMode, out, "restored " + deviceId + " (" + digest + ") -> " + targetDir)
+}
+
+fun CmdDriverTeardown(a: CliArgs) -> I64 {
+	let deviceId = FlagStr(a, "device", if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		""
+	})
+	if deviceId.Len() == 0 {
+		return EmitFail(
+			a.jsonMode,
+			2,
+			"InvalidInput",
+			"usage: oakbox driver teardown <device-id> [--holder H] [--revision R] [--generation G]",
+			[:],
+		)
+	}
+	let drvKind = FlagStr(a, "driver", "local")
+	let nowMs = FlagInt(a, "now-ms", NowEpochMs())
+	let drv = match MakeCliDriver(drvKind, deviceId, deviceId, a.homeDir) {
+		.Ok(d) => d
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	var journal = match OpenCliLeaseJournal(a.homeDir, deviceId) {
+		.Ok(j) => j
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let cur = journal.Current()
+	let lease = drivers.DriverLeaseHandle{
+		deviceId: deviceId
+		holder: FlagStr(a, "holder", cur.holder)
+		revision: FlagInt(a, "revision", cur.revision)
+		generation: FlagInt(a, "generation", cur.generation)
+		state: cur.state
+	}
+	let rec = match drv.Teardown(var journal, lease, nowMs) {
+		.Ok(r) => r
+		.Err(e) => return EmitFail(a.jsonMode, 1, e.kind.Name(), e.message, [:])
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("device_id", json.Value.Str(rec.deviceId))
+	out.Set("state", json.Value.Str(rec.state.Name()))
+	out.Set("revision", json.Value.Int(rec.revision))
+	out.Set("generation", json.Value.Int(rec.generation))
+	EmitOk(a.jsonMode, out, "teardown " + rec.deviceId + " -> " + rec.state.Name())
+}
+
+fun CmdDriverReconcile(a: CliArgs) -> I64 {
+	let deviceId = FlagStr(a, "device", if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		""
+	})
+	if deviceId.Len() == 0 {
+		return EmitFail(a.jsonMode, 2, "InvalidInput", "usage: oakbox driver reconcile <device-id> [--now-ms N]", [:])
+	}
+	let drvKind = FlagStr(a, "driver", "local")
+	let nowMs = FlagInt(a, "now-ms", NowEpochMs())
+	let drv = match MakeCliDriver(drvKind, deviceId, deviceId, a.homeDir) {
+		.Ok(d) => d
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	var journal = match OpenCliLeaseJournal(a.homeDir, deviceId) {
+		.Ok(j) => j
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let rec = match drv.Reconcile(var journal, nowMs) {
+		.Ok(r) => r
+		.Err(e) => return EmitFail(a.jsonMode, 1, e.kind.Name(), e.message, [:])
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("device_id", json.Value.Str(rec.deviceId))
+	out.Set("state", json.Value.Str(rec.state.Name()))
+	out.Set("holder", json.Value.Str(rec.holder))
+	out.Set("revision", json.Value.Int(rec.revision))
+	out.Set("generation", json.Value.Int(rec.generation))
+	EmitOk(a.jsonMode, out, "reconcile " + rec.deviceId + " -> " + rec.state.Name())
+}

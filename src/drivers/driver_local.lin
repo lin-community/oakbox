@@ -1,0 +1,74 @@
+//! Always-ready deterministic local process/world driver (`oakbox.drivers`).
+
+import oakbox.kernel
+import oakbox.world
+import std.fs
+
+/// Creates an always-ready deterministic local `SandboxDriver` backed by `WorldStore`.
+pub fun NewLocalDriver(deviceId: String, homeDir: String) -> SandboxDriver ! world.OakError {
+	let store = try world.WorldStore.Open(homeDir)
+	.Ok(SandboxDriver{
+		kind: .Local
+		deviceId: deviceId
+		provenance: .LocalHost
+		available: true
+		capabilities: DriverCapabilities{
+			supportsSnapshot: true
+			supportsRestore: true
+			supportsFork: true
+			supportsMotion: true
+			supportsQmp: false
+			supportsOfflineRestore: true
+		}
+		licensingNotice: "Apache-2.0 (oakbox pure-Lin local driver)"
+		limitsNotice: "Deterministic file-tree snapshots via WorldStore; 1 GiB/file, 4 GiB total, 250k entries."
+		workspaceDir: homeDir
+		store: .Some(store)
+		activeTarget: deviceId
+	})
+}
+
+/// Captures `sourceDir` into the local driver's `WorldStore` at `epochMs`.
+pub fun LocalCapture(driver: SandboxDriver, sourceDir: String, epochMs: I64) -> DriverSnapshotRef ! world.OakError {
+	let store = match driver.store {
+		.Some(s) => s
+		.None => return .Err(world.OakError.New(.FaultError, "local driver missing WorldStore"))
+	}
+	let snap = try store.Snap(sourceDir, epochMs)
+	let snapId = "local-" + String.FromBytes(snap.digest.Bytes()[0..12])
+	.Ok(DriverSnapshotRef{
+		driver: .Local
+		deviceId: driver.deviceId
+		snapshotId: snapId
+		worldDigest: snap.digest
+		epochMs: snap.epochMs
+		bytes: snap.totalBytes
+		metadata: ["files": snap.totalFiles.ToString()]
+	})
+}
+
+/// Restores a previously captured `DriverSnapshotRef` into `targetDir`.
+pub fun LocalRestore(driver: SandboxDriver, snap: DriverSnapshotRef, targetDir: String) -> Unit ! world.OakError {
+	let store = match driver.store {
+		.Some(s) => s
+		.None => return .Err(world.OakError.New(.FaultError, "local driver missing WorldStore"))
+	}
+	if !kernel.IsValidHex64(snap.worldDigest) {
+		return .Err(world.OakError.New(.InvalidInput, "invalid world digest in snapshot ref"))
+	}
+	match fs.EnsureDir(targetDir) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(world.OakError.New(.IoError, "failed to create restore dir: " + e.ToString()))
+	}
+	_ = try store.Restore(snap.worldDigest, targetDir)
+	.Ok(.())
+}
+
+/// Forks an existing snapshot digest into an isolated writable workspace under `WorldStore`.
+pub fun LocalFork(driver: SandboxDriver, worldDigest: String, label: String) -> world.WorldFork ! world.OakError {
+	let store = match driver.store {
+		.Some(s) => s
+		.None => return .Err(world.OakError.New(.FaultError, "local driver missing WorldStore"))
+	}
+	store.Fork(worldDigest, label)
+}

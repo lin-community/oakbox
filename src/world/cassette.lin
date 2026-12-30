@@ -1,0 +1,318 @@
+//! Redacted HTTP cassette recorder (1,024-exchange / 16 MiB budget) and deterministic
+//! offline cassette matcher refusing opaque/binary requests without advancing cursor (`oakbox.world`).
+
+import oakbox.kernel
+import std.json
+import std.strings
+import std.sync
+
+/// Maximum number of HTTP exchanges retained in a single cassette (`1,024`).
+pub const MAX_CASSETTE_EXCHANGES: I64 = 1024
+
+/// Maximum cumulative byte budget for a single cassette (`16 MiB`).
+pub const MAX_CASSETTE_BYTES: I64 = 16_777_216
+
+/// Single redacted HTTP request/response exchange recorded in a cassette.
+pub struct CassetteExchange {
+	pub seq: I64
+	pub virtualTimeMs: I64
+	pub method: String
+	pub path: String
+	pub requestHeaders: Map[String, String]
+	pub requestBody: String
+	pub requestBodyHash: String
+	pub requestOpaque: Bool
+	pub responseStatus: I64
+	pub responseContentType: String
+	pub responseHeaders: Map[String, String]
+	pub responseBody: String
+	pub responseOpaque: Bool
+}
+
+struct CassetteRecorderState {
+	exchanges: List[CassetteExchange]
+	totalBytes: I64
+	maxExchanges: I64
+	maxBytes: I64
+}
+
+/// Thread-safe redacted HTTP cassette recorder capped at 1,024 exchanges / 16 MiB.
+pub struct CassetteRecorder {
+	redactor: Redactor
+	state: sync.RwLock[CassetteRecorderState]
+}
+
+def CassetteRecorder {
+	/// Creates a `CassetteRecorder` with default limits (`1,024` exchanges, `16 MiB`).
+	pub fun New(redactor: Redactor) -> CassetteRecorder {
+		CassetteRecorder.WithLimits(redactor, MAX_CASSETTE_EXCHANGES, MAX_CASSETTE_BYTES)
+	}
+
+	/// Creates a `CassetteRecorder` with explicit exchange and byte caps.
+	pub fun WithLimits(redactor: Redactor, maxExchanges: I64, maxBytes: I64) -> CassetteRecorder {
+		let capEx = if maxExchanges <= 0 || maxExchanges > MAX_CASSETTE_EXCHANGES {
+			MAX_CASSETTE_EXCHANGES
+		} else {
+			maxExchanges
+		}
+		let capBytes = if maxBytes <= 0 || maxBytes > MAX_CASSETTE_BYTES {
+			MAX_CASSETTE_BYTES
+		} else {
+			maxBytes
+		}
+		CassetteRecorder{
+			redactor: redactor
+			state: sync.RwLock[CassetteRecorderState].New(CassetteRecorderState{
+				exchanges: []
+				totalBytes: 0
+				maxExchanges: capEx
+				maxBytes: capBytes
+			})
+		}
+	}
+
+	/// Records a single HTTP exchange after scrubbing sensitive headers, query params, and bodies.
+	pub fun Record(
+		self,
+		virtualTimeMs: I64,
+		method: String,
+		target: String,
+		reqHeaders: Map[String, String],
+		reqContentType: String,
+		reqBody: Slice[U8],
+		respStatus: I64,
+		respHeaders: Map[String, String],
+		respContentType: String,
+		respBody: Slice[U8],
+	) -> CassetteExchange ! OakError {
+		let cleanTarget = self.redactor.RedactUrlQuery(target)
+		let cleanReqHeaders = self.redactor.RedactHeaders(reqHeaders)
+		let cleanRespHeaders = self.redactor.RedactHeaders(respHeaders)
+		let reqPair = self.redactor.RedactPayload(reqContentType, reqBody)
+		let respPair = self.redactor.RedactPayload(respContentType, respBody)
+		let reqHash = kernel.Blake3Hex(reqPair.0.Bytes())
+		let estBytes = method.Len() + cleanTarget.Len() + reqPair.0.Len() + respPair.0.Len() + 128
+
+		var g = self.state.Write()
+		defer g.Unlock()
+		let st = g.Get()
+		if st.exchanges.Len() >= st.maxExchanges {
+			return .Err(OakError.New(.LimitExceeded, "cassette exceeds maxExchanges (1024)"))
+		}
+		if estBytes > st.maxBytes - st.totalBytes {
+			return .Err(OakError.New(.LimitExceeded, "cassette exceeds maxBytes (16 MiB)"))
+		}
+		let seq = st.exchanges.Len() + 1
+		let ex = CassetteExchange{
+			seq: seq
+			virtualTimeMs: virtualTimeMs
+			method: method.Trim().ToAsciiUpper()
+			path: cleanTarget
+			requestHeaders: cleanReqHeaders
+			requestBody: reqPair.0
+			requestBodyHash: reqHash
+			requestOpaque: reqPair.1.IsOpaque()
+			responseStatus: respStatus
+			responseContentType: if respContentType.Len() > 0 {
+				respContentType
+			} else {
+				"application/json"
+			}
+			responseHeaders: cleanRespHeaders
+			responseBody: respPair.0
+			responseOpaque: respPair.1.IsOpaque()
+		}
+		st.exchanges.Push(ex)
+		st.totalBytes += estBytes
+		.Ok(ex)
+	}
+
+	/// Returns an immutable snapshot of all recorded exchanges.
+	pub fun Exchanges(self) -> List[CassetteExchange] {
+		self.state.WithRead { st =>
+			let out: List[CassetteExchange] = List[CassetteExchange].WithCapacity(st.exchanges.Len())
+			for ex in st.exchanges {
+				out.Push(ex)
+			}
+			out
+		}
+	}
+
+	/// Returns the recorded byte footprint.
+	pub fun TotalBytes(self) -> I64 {
+		self.state.WithRead { st => st.totalBytes }
+	}
+
+	/// Serializes all recorded exchanges to canonical JSON.
+	pub fun EncodeJson(self) -> String {
+		EncodeCassetteJson(self.Exchanges())
+	}
+}
+
+/// Serializes a list of `CassetteExchange`s into canonical JSON.
+pub fun EncodeCassetteJson(exchanges: List[CassetteExchange]) -> String {
+	let root: Map[String, json.Value] = [:]
+	root.Set("format", json.Value.Str("oakcassette/v1"))
+	let arr: List[json.Value] = List[json.Value].WithCapacity(exchanges.Len())
+	for ex in exchanges {
+		let obj: Map[String, json.Value] = [:]
+		obj.Set("seq", json.Value.Int(ex.seq))
+		obj.Set("virtual_time_ms", json.Value.Int(ex.virtualTimeMs))
+		obj.Set("method", json.Value.Str(ex.method))
+		obj.Set("path", json.Value.Str(ex.path))
+		obj.Set("request_body", json.Value.Str(ex.requestBody))
+		obj.Set("request_body_hash", json.Value.Str(ex.requestBodyHash))
+		obj.Set("request_opaque", json.Value.Bool(ex.requestOpaque))
+		obj.Set("response_status", json.Value.Int(ex.responseStatus))
+		obj.Set("response_content_type", json.Value.Str(ex.responseContentType))
+		obj.Set("response_body", json.Value.Str(ex.responseBody))
+		obj.Set("response_opaque", json.Value.Bool(ex.responseOpaque))
+		let rqh: Map[String, json.Value] = [:]
+		for k, v in ex.requestHeaders {
+			rqh.Set(k, json.Value.Str(v))
+		}
+		obj.Set("request_headers", json.Value.Obj(rqh))
+		let rsh: Map[String, json.Value] = [:]
+		for k, v in ex.responseHeaders {
+			rsh.Set(k, json.Value.Str(v))
+		}
+		obj.Set("response_headers", json.Value.Obj(rsh))
+		arr.Push(json.Value.Obj(obj))
+	}
+	root.Set("exchanges", json.Value.Arr(arr))
+	kernel.CanonicalJsonString(json.Value.Obj(root))
+}
+
+/// Decodes a canonical JSON cassette into `List[CassetteExchange]`.
+pub fun DecodeCassetteJson(raw: String) -> List[CassetteExchange] ! OakError {
+	let val = match json.Parse(raw) {
+		.Ok(v) => v
+		.Err(e) => return .Err(OakError.New(.JsonError, "cassette JSON parse failed: " + e.ToString()))
+	}
+	let arr = match val.GetArr("exchanges") {
+		.Some(a) => a
+		.None => return .Err(OakError.New(.JsonError, "cassette missing exchanges array"))
+	}
+	if arr.Len() > MAX_CASSETTE_EXCHANGES {
+		return .Err(OakError.New(.LimitExceeded, "cassette exceeds MAX_CASSETTE_EXCHANGES"))
+	}
+	let out: List[CassetteExchange] = List[CassetteExchange].WithCapacity(arr.Len())
+	for item in arr {
+		let seq = item.GetInt("seq") ?? out.Len() + 1
+		let vms = item.GetInt("virtual_time_ms") ?? 0
+		let method = item.GetStr("method") ?? "GET"
+		let path = item.GetStr("path") ?? "/"
+		let reqBody = item.GetStr("request_body") ?? ""
+		let reqHash = item.GetStr("request_body_hash") ?? kernel.Blake3Hex(reqBody.Bytes())
+		let reqOpaque = item.GetBool("request_opaque") ?? false
+		let respStatus = item.GetInt("response_status") ?? 200
+		let respCt = item.GetStr("response_content_type") ?? "application/json"
+		let respBody = item.GetStr("response_body") ?? ""
+		let respOpaque = item.GetBool("response_opaque") ?? false
+		let reqH: Map[String, String] = [:]
+		match item.GetObj("request_headers") {
+			.Some(m) => {
+				for k, v in m {
+					reqH.Set(k, v.AsStr() ?? v.Stringify())
+				}
+			}
+			.None => {}
+		}
+		let respH: Map[String, String] = [:]
+		match item.GetObj("response_headers") {
+			.Some(m) => {
+				for k, v in m {
+					respH.Set(k, v.AsStr() ?? v.Stringify())
+				}
+			}
+			.None => {}
+		}
+		out.Push(CassetteExchange{
+			seq: seq
+			virtualTimeMs: vms
+			method: method
+			path: path
+			requestHeaders: reqH
+			requestBody: reqBody
+			requestBodyHash: reqHash
+			requestOpaque: reqOpaque
+			responseStatus: respStatus
+			responseContentType: respCt
+			responseHeaders: respH
+			responseBody: respBody
+			responseOpaque: respOpaque
+		})
+	}
+	.Ok(out)
+}
+
+struct MatcherState {
+	exchanges: List[CassetteExchange]
+	cursor: I64
+}
+
+/// Deterministic sequential offline cassette matcher.
+/// Refuses opaque/binary requests WITHOUT advancing the replay cursor.
+pub struct CassetteMatcher {
+	redactor: Redactor
+	state: sync.RwLock[MatcherState]
+}
+
+def CassetteMatcher {
+	/// Creates a deterministic `CassetteMatcher` over `exchanges`.
+	pub fun New(exchanges: List[CassetteExchange], redactor: Redactor) -> CassetteMatcher {
+		let copied: List[CassetteExchange] = List[CassetteExchange].WithCapacity(exchanges.Len())
+		for ex in exchanges {
+			copied.Push(ex)
+		}
+		CassetteMatcher{
+			redactor: redactor
+			state: sync.RwLock[MatcherState].New(MatcherState{ exchanges: copied; cursor: 0 })
+		}
+	}
+
+	/// Returns the current 0-based cursor index.
+	pub fun Cursor(self) -> I64 {
+		self.state.WithRead { st => st.cursor }
+	}
+
+	/// Matches the next recorded exchange deterministically by `(method, redactedPath, redactedBodyHash)`.
+	///
+	/// If the incoming request is classified as opaque/binary (or mismatches), returns an error
+	/// WITHOUT advancing `self.cursor`.
+	pub fun MatchNext(
+		self,
+		method: String,
+		target: String,
+		contentType: String,
+		body: Slice[U8],
+	) -> CassetteExchange ! OakError {
+		let pair = self.redactor.RedactPayload(contentType, body)
+		if pair.1.IsOpaque() {
+			return .Err(OakError.New(
+				.OpaqueRefused,
+				"offline cassette replay refuses opaque/binary request without advancing cursor",
+			))
+		}
+		let normMethod = method.Trim().ToAsciiUpper()
+		let cleanTarget = self.redactor.RedactUrlQuery(target)
+		let bodyHash = kernel.Blake3Hex(pair.0.Bytes())
+
+		var g = self.state.Write()
+		defer g.Unlock()
+		let st = g.Get()
+		if st.cursor >= st.exchanges.Len() {
+			return .Err(OakError.New(.NotFound, "cassette exhausted at cursor " + st.cursor.ToString()))
+		}
+		let expected = st.exchanges[st.cursor]
+		if expected.requestOpaque {
+			return .Err(OakError.New(.OpaqueRefused, "recorded cassette exchange is opaque and cannot be replayed offline"))
+		}
+		if expected.method != normMethod || expected.path != cleanTarget || expected.requestBodyHash != bodyHash {
+			return .Err(OakError.New(.VerifyFailed, "cassette mismatch at cursor " + st.cursor.ToString() + ": expected " +
+				expected.method + " " + expected.path + ", got " + normMethod + " " + cleanTarget))
+		}
+		st.cursor += 1
+		.Ok(expected)
+	}
+}

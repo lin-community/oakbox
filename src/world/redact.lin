@@ -1,0 +1,400 @@
+//! Secret redactor for HTTP headers, JSON, form/URL credentials, and logs,
+//! plus opaque/binary payload classification (`oakbox.world`).
+
+import oakbox.kernel
+import std.json
+import std.strings
+
+/// Classification of an HTTP request/response payload for cassette recording & redaction.
+pub enum PayloadClass {
+	Json
+	FormUrlEncoded
+	Text
+	OpaqueBinary
+}
+
+def PayloadClass {
+	/// Returns canonical string name of this payload class.
+	pub fun Name(self) -> String {
+		match self {
+			.Json => "json"
+			.FormUrlEncoded => "form-urlencoded"
+			.Text => "text"
+			.OpaqueBinary => "opaque-binary"
+		}
+	}
+
+	/// Returns `true` if the payload is classified as opaque/binary.
+	pub fun IsOpaque(self) -> Bool {
+		match self {
+			.OpaqueBinary => true
+			_ => false
+		}
+	}
+}
+
+def PayloadClass: Eq {
+	pub fun Eq(self, other: PayloadClass) -> Bool {
+		self.Name() == other.Name()
+	}
+}
+
+/// Classifies an HTTP payload using `Content-Type` and byte inspection.
+/// Rejects NUL bytes, invalid UTF-8, protobuf/grpc/octet-stream/media types, and binary blobs
+/// as `PayloadClass.OpaqueBinary`.
+pub fun ClassifyPayload(contentType: String, body: Slice[U8]) -> PayloadClass {
+	let ct = contentType.Trim().ToAsciiLower()
+	if ct.Contains("octet-stream") || ct.Contains("protobuf") || ct.Contains("grpc") ||
+			ct.StartsWith("image/") || ct.StartsWith("audio/") || ct.StartsWith("video/") ||
+			ct.Contains("application/pdf") || ct.Contains("application/zip") ||
+			ct.Contains("application/gzip") {
+		return .OpaqueBinary
+	}
+	if body.Len() > 0 {
+		var nonPrint: I64 = 0
+		var i: I64 = 0
+		let n = body.Len()
+		for i < n {
+			let b = body[i]
+			if b == 0u8 {
+				return .OpaqueBinary
+			}
+			if b < 0x20u8 && b != b'\t' && b != b'\n' && b != b'\r' {
+				nonPrint += 1
+			}
+			i += 1
+		}
+		if nonPrint * 10 > n {
+			return .OpaqueBinary
+		}
+		let asStr = String.FromBytes(body)
+		if !asStr.IsValidUtf8() {
+			return .OpaqueBinary
+		}
+	}
+	if ct.Contains("application/json") || ct.Contains("+json") {
+		return .Json
+	}
+	if ct.Contains("application/x-www-form-urlencoded") {
+		return .FormUrlEncoded
+	}
+	if body.Len() > 0 {
+		let trimmed = String.FromBytes(body).Trim()
+		if trimmed.StartsWith("{") || trimmed.StartsWith("[") {
+			match json.Parse(trimmed) {
+				.Ok(_) => return .Json
+				.Err(_) => {}
+			}
+		}
+	}
+	.Text
+}
+
+/// Sensitive-value redactor covering HTTP headers, JSON fields, form/URL parameters, and logs.
+pub struct Redactor {
+	pub headerKeys: List[String]
+	pub secretKeys: List[String]
+	pub mask: String = "[REDACTED]"
+}
+
+def Redactor {
+	/// Creates the default `Redactor` scrubbing `Authorization`, `Cookie`, `Set-Cookie`,
+	/// `X-Api-Key`, `Proxy-Authorization`, and common credential keys (`token`, `secret`,
+	/// `password`, `api_key`, `apikey`, `passwd`, `credential`, `session`).
+	pub fun Default() -> Redactor {
+		Redactor{
+			headerKeys: ["authorization", "cookie", "set-cookie", "x-api-key", "proxy-authorization"]
+			secretKeys: [
+				"authorization", "cookie", "set-cookie", "x-api-key", "proxy-authorization",
+				"token", "secret", "password", "passwd", "api_key", "apikey", "credential",
+				"access_token", "refresh_token", "client_secret", "private_key",
+			]
+			mask: "[REDACTED]"
+		}
+	}
+
+	/// Creates a `Redactor` extending defaults with extra case-insensitive keys.
+	pub fun WithExtraKeys(extraKeys: List[String]) -> Redactor {
+		let r = Redactor.Default()
+		for k in extraKeys {
+			let lower = k.Trim().ToAsciiLower()
+			if lower.Len() > 0 {
+				r.headerKeys.Push(lower)
+				r.secretKeys.Push(lower)
+			}
+		}
+		r
+	}
+
+	/// Returns `true` if `name` matches any sensitive header or credential key.
+	pub fun IsSensitiveKey(self, name: String) -> Bool {
+		let lower = name.Trim().ToAsciiLower()
+		if lower.Len() == 0 {
+			return false
+		}
+		for k in self.headerKeys {
+			if lower == k {
+				return true
+			}
+		}
+		for k in self.secretKeys {
+			if lower == k || lower.Contains(k) {
+				return true
+			}
+		}
+		false
+	}
+
+	/// Redacts a single header value when its header `name` is sensitive.
+	pub fun RedactHeader(self, name: String, value: String) -> String {
+		if self.IsSensitiveKey(name) {
+			return self.mask
+		}
+		value
+	}
+
+	/// Redacts all sensitive headers in `headers`.
+	pub fun RedactHeaders(self, headers: Map[String, String]) -> Map[String, String] {
+		let out: Map[String, String] = [:]
+		for k, v in headers {
+			out.Set(k, self.RedactHeader(k, v))
+		}
+		out
+	}
+
+	/// Recursively redacts sensitive object fields inside `val`.
+	pub fun RedactJsonValue(self, val: json.Value) -> json.Value {
+		match val {
+			.Obj(m) => {
+				let out: Map[String, json.Value] = [:]
+				for k, v in m {
+					if self.IsSensitiveKey(k) {
+						out.Set(k, json.Value.Str(self.mask))
+					} else {
+						out.Set(k, self.RedactJsonValue(v))
+					}
+				}
+				json.Value.Obj(out)
+			}
+			.Arr(items) => {
+				let out: List[json.Value] = List[json.Value].WithCapacity(items.Len())
+				for item in items {
+					out.Push(self.RedactJsonValue(item))
+				}
+				json.Value.Arr(out)
+			}
+			_ => val
+		}
+	}
+
+	/// Parses JSON text, redacts all sensitive fields, and returns compact sorted canonical JSON.
+	pub fun RedactJson(self, raw: String) -> String ! OakError {
+		let parsed = match json.Parse(raw) {
+			.Ok(v) => v
+			.Err(e) => return .Err(OakError.New(.JsonError, "redact json parse failed: " + e.ToString()))
+		}
+		.Ok(kernel.CanonicalJsonString(self.RedactJsonValue(parsed)))
+	}
+
+	/// Redacts credential query parameters in a URL or path (`?token=abc&ok=1` -> `?token=[REDACTED]&ok=1`).
+	pub fun RedactUrlQuery(self, target: String) -> String {
+		let qIdx = match target.IndexOf("?") {
+			.Some(i) => i
+			.None => return target
+		}
+		let prefix = String.FromBytes(target.Bytes()[0..qIdx + 1])
+		let query = String.FromBytes(target.Bytes()[qIdx + 1..target.Len()])
+		prefix + self.RedactFormBody(query)
+	}
+
+	/// Redacts sensitive keys in an `application/x-www-form-urlencoded` string (`a=1&password=x`).
+	pub fun RedactFormBody(self, form: String) -> String {
+		if form.Len() == 0 {
+			return form
+		}
+		let parts = form.Split("&")
+		let out: List[String] = List[String].WithCapacity(parts.Len())
+		for part in parts {
+			match part.IndexOf("=") {
+				.Some(eq) => {
+					let k = String.FromBytes(part.Bytes()[0..eq])
+					if self.IsSensitiveKey(k) {
+						out.Push(k + "=" + self.mask)
+					} else {
+						out.Push(part)
+					}
+				}
+				.None => out.Push(part)
+			}
+		}
+		String.Join(out.AsSlice(), "&")
+	}
+
+	/// Redacts sensitive key/value patterns (`Key: value`, `key=value`, `"key": "value"`) in free-form text.
+	pub fun RedactText(self, text: String) -> String {
+		if text.Len() == 0 {
+			return text
+		}
+		let lines = text.Split("\n")
+		let outLines: List[String] = List[String].WithCapacity(lines.Len())
+		for line in lines {
+			outLines.Push(self.RedactLine(line))
+		}
+		String.Join(outLines.AsSlice(), "\n")
+	}
+
+	/// Redacts an HTTP body according to its classified `PayloadClass`.
+	/// Returns `("[OPAQUE]", .OpaqueBinary)` when payload is opaque/binary.
+	pub fun RedactPayload(self, contentType: String, body: Slice[U8]) -> struct(String, PayloadClass) {
+		let cls = ClassifyPayload(contentType, body)
+		match cls {
+			.OpaqueBinary => .("[OPAQUE]", .OpaqueBinary)
+			.Json => {
+				let raw = String.FromBytes(body)
+				match self.RedactJson(raw) {
+					.Ok(s) => .(s, .Json)
+					.Err(_) => .(self.RedactText(raw), .Text)
+				}
+			}
+			.FormUrlEncoded => .(self.RedactFormBody(String.FromBytes(body)), .FormUrlEncoded)
+			.Text => .(self.RedactText(String.FromBytes(body)), .Text)
+		}
+	}
+
+	fun RedactLine(self, line: String) -> String {
+		let n = line.Len()
+		if n == 0 {
+			return line
+		}
+		let lower = line.ToAsciiLower()
+		let sb = StringBuilder.WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			let matchedLen = self.MatchKeyAt(lower, i)
+			if matchedLen > 0 {
+				var sepIdx = i + matchedLen
+				if sepIdx < n && (line.ByteAt(sepIdx) == b'"' || line.ByteAt(sepIdx) == b'\'') {
+					sepIdx += 1
+				}
+				for sepIdx < n && (line.ByteAt(sepIdx) == b' ' || line.ByteAt(sepIdx) == b'\t') {
+					sepIdx += 1
+				}
+				if sepIdx < n && (line.ByteAt(sepIdx) == b':' || line.ByteAt(sepIdx) == b'=') {
+					let sepByte = line.ByteAt(sepIdx)
+					var valStart = sepIdx + 1
+					for valStart < n && (line.ByteAt(valStart) == b' ' || line.ByteAt(valStart) == b'\t') {
+						valStart += 1
+					}
+					sb.Append(String.FromBytes(line.Bytes()[i..valStart]))
+					if valStart < n && (line.ByteAt(valStart) == b'"' || line.ByteAt(valStart) == b'\'') {
+						let q = line.ByteAt(valStart)
+						var endQ = valStart + 1
+						for endQ < n {
+							let cb = line.ByteAt(endQ)
+							if cb == b'\\' && endQ + 1 < n {
+								endQ += 2
+								continue
+							}
+							if cb == q {
+								break
+							}
+							endQ += 1
+						}
+						sb.AppendByte(q)
+						sb.Append(self.mask)
+						if endQ < n && line.ByteAt(endQ) == q {
+							sb.AppendByte(q)
+							i = endQ + 1
+						} else {
+							i = n
+						}
+					} else if sepByte == b':' {
+						var endV = valStart
+						for endV < n && line.ByteAt(endV) != b'\r' && line.ByteAt(endV) != b'\n' {
+							endV += 1
+						}
+						sb.Append(self.mask)
+						i = endV
+					} else {
+						var endV = valStart
+						for endV < n {
+							let cb = line.ByteAt(endV)
+							if cb == b' ' || cb == b'\t' || cb == b'&' || cb == b';' ||
+									cb == b',' || cb == b'\r' || cb == b'\n' || cb == b')' ||
+									cb == b']' || cb == b'}' {
+								break
+							}
+							endV += 1
+						}
+						sb.Append(self.mask)
+						i = endV
+					}
+					continue
+				}
+			}
+			sb.AppendByte(line.ByteAt(i))
+			i += 1
+		}
+		sb.Build()
+	}
+
+	fun MatchKeyAt(self, lower: String, pos: I64) -> I64 {
+		let n = lower.Len()
+		if pos > 0 {
+			let prev = lower.ByteAt(pos - 1)
+			let isWord = (prev >= b'a' && prev <= b'z') || (prev >= b'0' && prev <= b'9')
+			if isWord {
+				return 0
+			}
+		}
+		var best: I64 = 0
+		for k in self.secretKeys {
+			let kl = k.Len()
+			if kl > best && pos + kl <= n {
+				var ok = true
+				var j: I64 = 0
+				for j < kl {
+					if lower.ByteAt(pos + j) != k.ByteAt(j) {
+						ok = false
+						break
+					}
+					j += 1
+				}
+				if ok {
+					best = kl
+				}
+			}
+		}
+		best
+	}
+}
+
+/// Encodes `TraceEvent`s into `.oaktrace` NDJSON after scrubbing sensitive details and metadata.
+pub fun EncodeTraceRedacted(events: List[TraceEvent], redactor: Redactor) -> String {
+	if events.Len() == 0 {
+		return ""
+	}
+	let sb = StringBuilder.WithCapacity(events.Len() * 128)
+	for ev in events {
+		let scrubbedMeta: Map[String, String] = [:]
+		for k, v in ev.metadata {
+			scrubbedMeta.Set(k, if redactor.IsSensitiveKey(k) {
+				redactor.mask
+			} else {
+				redactor.RedactText(v)
+			})
+		}
+		let scrubbed = TraceEvent{
+			seq: ev.seq
+			tsMs: ev.tsMs
+			kind: ev.kind
+			target: redactor.RedactUrlQuery(redactor.RedactText(ev.target))
+			detail: redactor.RedactText(ev.detail)
+			ruleId: ev.ruleId
+			metadata: scrubbedMeta
+		}
+		sb.Append(EncodeTraceEvent(scrubbed))
+		sb.AppendByte(b'\n')
+	}
+	sb.Build()
+}

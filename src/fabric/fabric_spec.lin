@@ -1,0 +1,484 @@
+//! `oakbox.toml` v1 specification parser, validator, and `FabricInit` (`oakbox.fabric`).
+
+import oakbox.drivers
+import oakbox.kernel
+import oakbox.world
+import std.fs
+import std.strings
+import toml
+
+/// Current supported `oakbox.toml` schema version.
+pub const FABRIC_SCHEMA_VERSION: I64 = 1
+
+/// `[project]` metadata block in `oakbox.toml`.
+pub struct FabricProject {
+	pub name: String
+	pub description: String = ""
+	pub homeDir: String = ".oakbox"
+}
+
+/// `[policy]` block mapping into `oakbox.kernel.RoutingPolicy`.
+pub struct FabricPolicy {
+	pub deniedSteps: List[kernel.StepKind] = []
+	pub preferenceOrder: List[kernel.Provenance] = [.AppleHardware, .LinuxKvm, .LocalHost, .PhysicalDevice, .HarmonyDevice, .LinuxEmulated]
+	pub stepOverrides: Map[String, List[kernel.Provenance]] = [:]
+}
+
+def FabricPolicy {
+	/// Converts this TOML policy block into an `oakbox.kernel.RoutingPolicy`.
+	pub fun ToKernelPolicy(self) -> kernel.RoutingPolicy {
+		kernel.RoutingPolicy{
+			deniedSteps: self.deniedSteps
+			stepOverrides: self.stepOverrides
+			preferenceOrder: self.preferenceOrder
+		}
+	}
+}
+
+/// `[devices.<name>]` entry in `oakbox.toml`.
+pub struct FabricDeviceSpec {
+	pub name: String
+	pub driver: drivers.DriverKind
+	pub target: String = ""
+	pub os: String = ""
+	pub arch: String = ""
+	pub labels: Map[String, String] = [:]
+}
+
+/// `[nodes.<name>]` entry in `oakbox.toml`.
+pub struct FabricNodeSpec {
+	pub name: String
+	pub provenance: kernel.Provenance
+	pub available: Bool = true
+	pub priority: I64 = 0
+	pub driver: drivers.DriverKind = .Local
+	pub endpoint: String = ""
+	pub labels: Map[String, String] = [:]
+}
+
+def FabricNodeSpec {
+	/// Converts this node spec into a `kernel.NodeDescriptor`.
+	pub fun ToNodeDescriptor(self) -> kernel.NodeDescriptor {
+		let lbls: Map[String, String] = [:]
+		for k, v in self.labels {
+			lbls.Set(k, v)
+		}
+		if lbls.Get("driver") == .None {
+			lbls.Set("driver", self.driver.Name())
+		}
+		kernel.NodeDescriptor{
+			id: self.name
+			provenance: self.provenance
+			available: self.available
+			priority: self.priority
+			labels: lbls
+		}
+	}
+}
+
+/// `[sweeps.<name>]` visual/a11y matrix entry in `oakbox.toml`.
+pub struct FabricSweepSpec {
+	pub name: String
+	pub devices: List[String]
+	pub postures: List[String] = ["portrait"]
+	pub appearances: List[String] = ["light"]
+	pub locales: List[String] = ["en-US"]
+}
+
+/// Single step inside `[workflows.<name>]`.
+pub struct FabricWorkflowStep {
+	pub kind: kernel.StepKind
+	pub command: String = ""
+	pub target: String = ""
+}
+
+/// `[workflows.<name>]` definition in `oakbox.toml`.
+pub struct FabricWorkflowSpec {
+	pub name: String
+	pub description: String = ""
+	pub steps: List[FabricWorkflowStep] = []
+}
+
+/// Parsed and validated `oakbox.toml` v1 document.
+pub struct FabricSpec {
+	pub schemaVersion: I64
+	pub project: FabricProject
+	pub policy: FabricPolicy
+	pub devices: List[FabricDeviceSpec] = []
+	pub nodes: List[FabricNodeSpec] = []
+	pub sweeps: List[FabricSweepSpec] = []
+	pub workflows: List[FabricWorkflowSpec] = []
+}
+
+/// Parses and validates an `oakbox.toml` v1 string using `lin-community/toml`.
+pub fun ParseFabricSpec(rawToml: String) -> FabricSpec ! world.OakError {
+	let tbl = match toml.ParseTable(rawToml) {
+		.Ok(m) => m
+		.Err(e) => return .Err(world.OakError.New(.InvalidInput, "oakbox.toml parse failed: " + e.ToString()))
+	}
+	let ver = match tbl.Get("schema_version") {
+		.Some(.Int(v)) => v
+		.Some(_) => return .Err(world.OakError.New(.InvalidInput, "schema_version must be integer 1"))
+		.None => return .Err(world.OakError.New(.InvalidInput, "oakbox.toml missing required schema_version"))
+	}
+	if ver != FABRIC_SCHEMA_VERSION {
+		return .Err(world.OakError.New(.InvalidInput, "unsupported schema_version: " + ver.ToString()))
+	}
+	let project = try ParseProject(tbl)
+	let policy = try ParsePolicy(tbl)
+	let devices = try ParseDevices(tbl)
+	let nodes = try ParseNodes(tbl)
+	let sweeps = try ParseSweeps(tbl, devices)
+	let workflows = try ParseWorkflows(tbl)
+	.Ok(FabricSpec{
+		schemaVersion: ver
+		project: project
+		policy: policy
+		devices: devices
+		nodes: nodes
+		sweeps: sweeps
+		workflows: workflows
+	})
+}
+
+/// Loads and parses `oakbox.toml` from disk.
+pub fun LoadFabricSpec(path: String) -> FabricSpec ! world.OakError {
+	let raw = match fs.ReadText(path) {
+		.Ok(s) => s
+		.Err(e) => return .Err(world.OakError.New(.IoError, "failed to read " + path + ": " + e.ToString()))
+	}
+	ParseFabricSpec(raw)
+}
+
+/// Renders a starter `oakbox.toml` v1 configuration template for `projectName`.
+pub fun RenderFabricInitToml(projectName: String) -> String ! world.OakError {
+	let clean = projectName.Trim()
+	if clean.Len() == 0 {
+		return .Err(world.OakError.New(.InvalidInput, "projectName cannot be empty"))
+	}
+	let out = "schema_version = 1\n\n" + "[project]\n" + "name = \"" + EscapeTomlStr(clean) + "\"\n" +
+		#"description = "Deterministic oakbox verification fabric"\#n"# +
+		#"home_dir = ".oakbox"\#n\#n"# + "[policy]\n" + "denied_steps = []\n" + """
+		preference_order = ["apple-hardware", "linux-kvm", "local-host", "physical-device", "harmony-device", "linux-emulated"]
+
+
+		""" + "[devices.local]\n" + #"driver = "local"\#n"# + #"target = "local-0"\#n"# + #"os = "host"\#n"# + #"arch = "native"\#n\#n"# + "[nodes.local-host]\n" + #"provenance = "local-host"\#n"# + #"driver = "local"\#n"# + "available = true\n" + "priority = 10\n\n" + "[sweeps.default]\n" + #"devices = ["local"]\#n"# + #"postures = ["portrait"]\#n"# + #"appearances = ["light", "dark"]\#n"# + #"locales = ["en-US"]\#n\#n"# + "[workflows.verify]\n" + #"description = "Default preflight and verification workflow"\#n"# + #"steps = ["preflight", "verify", "sweep"]\#n"#
+	.Ok(out)
+}
+
+/// Initializes a starter `oakbox.toml` inside `dir` (fails closed if it already exists).
+pub fun FabricInit(dir: String, projectName: String) -> String ! world.OakError {
+	let cleanDir = dir.Trim()
+	if cleanDir.Len() == 0 {
+		return .Err(world.OakError.New(.InvalidPath, "FabricInit directory cannot be empty"))
+	}
+	match fs.EnsureDir(cleanDir) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(world.OakError.New(.IoError, "mkdir failed: " + e.ToString()))
+	}
+	let path = if cleanDir.EndsWith("/") {
+		cleanDir + "oakbox.toml"
+	} else {
+		cleanDir + "/oakbox.toml"
+	}
+	if fs.Exists(path) {
+		return .Err(world.OakError.New(.AlreadyExists, "oakbox.toml already exists at " + path))
+	}
+	let content = try RenderFabricInitToml(projectName)
+	match fs.WriteText(path, content) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(world.OakError.New(.IoError, "write oakbox.toml failed: " + e.ToString()))
+	}
+	.Ok(path)
+}
+
+fun EscapeTomlStr(s: String) -> String {
+	s.Replace("\\", #"\\"#).Replace("\"", #"\""#)
+}
+
+fun GetStrField(tbl: Map[String, toml.Value], key: String) -> ?String {
+	match tbl.Get(key) {
+		.Some(.Str(s)) => .Some(s)
+		_ => .None
+	}
+}
+
+fun GetBoolField(tbl: Map[String, toml.Value], key: String, fallback: Bool) -> Bool {
+	match tbl.Get(key) {
+		.Some(.Bool(b)) => b
+		_ => fallback
+	}
+}
+
+fun GetIntField(tbl: Map[String, toml.Value], key: String, fallback: I64) -> I64 {
+	match tbl.Get(key) {
+		.Some(.Int(n)) => n
+		_ => fallback
+	}
+}
+
+fun GetStrList(tbl: Map[String, toml.Value], key: String) -> List[String] ! world.OakError {
+	let out: List[String] = []
+	match tbl.Get(key) {
+		.Some(.Array(arr)) => {
+			for item in arr {
+				match item {
+					.Str(s) => out.Push(s)
+					_ => return .Err(world.OakError.New(.InvalidInput, "field '" + key + "' must contain only strings"))
+				}
+			}
+		}
+		.Some(_) => return .Err(world.OakError.New(.InvalidInput, "field '" + key + "' must be an array"))
+		.None => {}
+	}
+	.Ok(out)
+}
+
+fun GetSubTable(tbl: Map[String, toml.Value], key: String) -> ?Map[String, toml.Value] {
+	match tbl.Get(key) {
+		.Some(.Table(sub)) => .Some(sub)
+		_ => .None
+	}
+}
+
+fun ParseProject(tbl: Map[String, toml.Value]) -> FabricProject ! world.OakError {
+	let proj = match GetSubTable(tbl, "project") {
+		.Some(p) => p
+		.None => return .Err(world.OakError.New(.InvalidInput, "oakbox.toml missing [project] table"))
+	}
+	let name = match GetStrField(proj, "name") {
+		.Some(n) => n.Trim()
+		.None => return .Err(world.OakError.New(.InvalidInput, "[project] missing 'name'"))
+	}
+	if name.Len() == 0 {
+		return .Err(world.OakError.New(.InvalidInput, "[project].name cannot be empty"))
+	}
+	.Ok(FabricProject{
+		name: name
+		description: GetStrField(proj, "description") ?? ""
+		homeDir: GetStrField(proj, "home_dir") ?? ".oakbox"
+	})
+}
+
+fun ParsePolicy(tbl: Map[String, toml.Value]) -> FabricPolicy ! world.OakError {
+	let pol = match GetSubTable(tbl, "policy") {
+		.Some(p) => p
+		.None => return .Ok(FabricPolicy{})
+	}
+	let deniedNames = try GetStrList(pol, "denied_steps")
+	let denied: List[kernel.StepKind] = []
+	for dn in deniedNames {
+		match kernel.StepKind.Parse(dn) {
+			.Some(k) => denied.Push(k)
+			.None => return .Err(world.OakError.New(.InvalidInput, "unknown step in denied_steps: " + dn))
+		}
+	}
+	var order: List[kernel.Provenance] = [
+		.AppleHardware, .LinuxKvm, .LocalHost, .PhysicalDevice, .HarmonyDevice, .LinuxEmulated,
+	]
+	let prefNames = try GetStrList(pol, "preference_order")
+	if prefNames.Len() > 0 {
+		order = []
+		for pn in prefNames {
+			match kernel.Provenance.Parse(pn) {
+				.Some(p) => order.Push(p)
+				.None => return .Err(world.OakError.New(.InvalidInput, "unknown provenance in preference_order: " + pn))
+			}
+		}
+	}
+	let overrides: Map[String, List[kernel.Provenance]] = [:]
+	match GetSubTable(pol, "overrides") {
+		.Some(ovTbl) => {
+			for stepKey, v in ovTbl {
+				let stepKind = match kernel.StepKind.Parse(stepKey) {
+					.Some(k) => k
+					.None => return .Err(world.OakError.New(.InvalidInput, "unknown step in [policy.overrides]: " + stepKey))
+				}
+				let provs: List[kernel.Provenance] = []
+				match v {
+					.Array(arr) => {
+						for item in arr {
+							match item {
+								.Str(s) => {
+									match kernel.Provenance.Parse(s) {
+										.Some(p) => provs.Push(p)
+										.None => return .Err(world.OakError.New(.InvalidInput, "unknown provenance override: " + s))
+									}
+								}
+								_ => return .Err(world.OakError.New(.InvalidInput, "override entries must be strings"))
+							}
+						}
+					}
+					_ => return .Err(world.OakError.New(.InvalidInput, "override entry must be array"))
+				}
+				overrides.Set(stepKind.Name(), provs)
+			}
+		}
+		.None => {}
+	}
+	.Ok(FabricPolicy{
+		deniedSteps: denied
+		preferenceOrder: order
+		stepOverrides: overrides
+	})
+}
+
+fun ParseDevices(tbl: Map[String, toml.Value]) -> List[FabricDeviceSpec] ! world.OakError {
+	let out: List[FabricDeviceSpec] = []
+	let devs = match GetSubTable(tbl, "devices") {
+		.Some(d) => d
+		.None => return .Ok(out)
+	}
+	for name, val in devs {
+		let dTbl = match val {
+			.Table(t) => t
+			_ => return .Err(world.OakError.New(.InvalidInput, "[devices." + name + "] must be a table"))
+		}
+		let drvStr = GetStrField(dTbl, "driver") ?? "local"
+		let drv = match drivers.DriverKind.Parse(drvStr) {
+			.Some(k) => k
+			.None => return .Err(world.OakError.New(.InvalidInput, "unknown driver '" + drvStr + "' for device " + name))
+		}
+		out.Push(FabricDeviceSpec{
+			name: name
+			driver: drv
+			target: GetStrField(dTbl, "target") ?? name
+			os: GetStrField(dTbl, "os") ?? ""
+			arch: GetStrField(dTbl, "arch") ?? ""
+			labels: ParseStringMapField(dTbl, "labels")
+		})
+	}
+	.Ok(out)
+}
+
+fun ParseNodes(tbl: Map[String, toml.Value]) -> List[FabricNodeSpec] ! world.OakError {
+	let out: List[FabricNodeSpec] = []
+	let nodes = match GetSubTable(tbl, "nodes") {
+		.Some(n) => n
+		.None => return .Ok(out)
+	}
+	for name, val in nodes {
+		let nTbl = match val {
+			.Table(t) => t
+			_ => return .Err(world.OakError.New(.InvalidInput, "[nodes." + name + "] must be a table"))
+		}
+		let provStr = GetStrField(nTbl, "provenance") ?? "local-host"
+		let prov = match kernel.Provenance.Parse(provStr) {
+			.Some(p) => p
+			.None => return .Err(world.OakError.New(.InvalidInput, "unknown provenance '" + provStr + "' for node " + name))
+		}
+		let drvStr = GetStrField(nTbl, "driver") ?? "local"
+		let drv = match drivers.DriverKind.Parse(drvStr) {
+			.Some(k) => k
+			.None => return .Err(world.OakError.New(.InvalidInput, "unknown driver '" + drvStr + "' for node " + name))
+		}
+		out.Push(FabricNodeSpec{
+			name: name
+			provenance: prov
+			available: GetBoolField(nTbl, "available", true)
+			priority: GetIntField(nTbl, "priority", 0)
+			driver: drv
+			endpoint: GetStrField(nTbl, "endpoint") ?? ""
+			labels: ParseStringMapField(nTbl, "labels")
+		})
+	}
+	.Ok(out)
+}
+
+fun ParseSweeps(
+	tbl: Map[String, toml.Value],
+	devices: List[FabricDeviceSpec],
+) -> List[FabricSweepSpec] ! world.OakError {
+	let out: List[FabricSweepSpec] = []
+	let sweeps = match GetSubTable(tbl, "sweeps") {
+		.Some(s) => s
+		.None => return .Ok(out)
+	}
+	let devSet: Map[String, Bool] = [:]
+	for d in devices {
+		devSet.Set(d.name, true)
+	}
+	for name, val in sweeps {
+		let sTbl = match val {
+			.Table(t) => t
+			_ => return .Err(world.OakError.New(.InvalidInput, "[sweeps." + name + "] must be a table"))
+		}
+		let devList = try GetStrList(sTbl, "devices")
+		if devList.Len() == 0 {
+			return .Err(world.OakError.New(.InvalidInput, "[sweeps." + name + "] must list at least one device"))
+		}
+		for dn in devList {
+			if devSet.Get(dn) == .None {
+				return .Err(world.OakError.New(.InvalidInput, "[sweeps." + name + "] references unknown device: " + dn))
+			}
+		}
+		let postures = try GetStrList(sTbl, "postures")
+		let appearances = try GetStrList(sTbl, "appearances")
+		let locales = try GetStrList(sTbl, "locales")
+		out.Push(FabricSweepSpec{
+			name: name
+			devices: devList
+			postures: if postures.Len() > 0 {
+				postures
+			} else {
+				["portrait"]
+			}
+			appearances: if appearances.Len() > 0 {
+				appearances
+			} else {
+				["light"]
+			}
+			locales: if locales.Len() > 0 {
+				locales
+			} else {
+				["en-US"]
+			}
+		})
+	}
+	.Ok(out)
+}
+
+fun ParseWorkflows(tbl: Map[String, toml.Value]) -> List[FabricWorkflowSpec] ! world.OakError {
+	let out: List[FabricWorkflowSpec] = []
+	let wfs = match GetSubTable(tbl, "workflows") {
+		.Some(w) => w
+		.None => return .Ok(out)
+	}
+	for name, val in wfs {
+		let wTbl = match val {
+			.Table(t) => t
+			_ => return .Err(world.OakError.New(.InvalidInput, "[workflows." + name + "] must be a table"))
+		}
+		let stepNames = try GetStrList(wTbl, "steps")
+		let steps: List[FabricWorkflowStep] = []
+		for sn in stepNames {
+			let kind = match kernel.StepKind.Parse(sn) {
+				.Some(k) => k
+				.None => return .Err(world.OakError.New(.InvalidInput, "[workflows." + name + "] unknown step: " + sn))
+			}
+			steps.Push(FabricWorkflowStep{ kind: kind })
+		}
+		out.Push(FabricWorkflowSpec{
+			name: name
+			description: GetStrField(wTbl, "description") ?? ""
+			steps: steps
+		})
+	}
+	.Ok(out)
+}
+
+fun ParseStringMapField(tbl: Map[String, toml.Value], key: String) -> Map[String, String] {
+	let out: Map[String, String] = [:]
+	match GetSubTable(tbl, key) {
+		.Some(sub) => {
+			for k, v in sub {
+				match v {
+					.Str(s) => out.Set(k, s)
+					_ => {}
+				}
+			}
+		}
+		.None => {}
+	}
+	out
+}

@@ -1,0 +1,388 @@
+//! Read-only SQLite3 SQL lexer and recursive-descent parser (`oakbox.verify`).
+
+import oakbox.world
+import std.strings
+
+enum SqlTokKind {
+	Ident
+	Number
+	FloatNum
+	Str
+	Star
+	Comma
+	LParen
+	RParen
+	Semicolon
+	Eq
+	Neq
+	Lt
+	Lte
+	Gt
+	Gte
+	Eof
+}
+
+struct SqlTok {
+	kind: SqlTokKind
+	text: String
+}
+
+enum SelectExpr {
+	Star
+	Column(String)
+	CountStar
+	CountCol(String)
+	SumCol(String)
+	MinCol(String)
+	MaxCol(String)
+	AvgCol(String)
+}
+
+struct SelectItem {
+	expr: SelectExpr
+	alias: String
+}
+
+struct OrderKey {
+	col: String
+	desc: Bool
+}
+
+enum WhereExpr {
+	And(List[WhereExpr])
+	Or(List[WhereExpr])
+	Not(List[WhereExpr])
+	IsNull(String, Bool)
+	Cmp(String, String, SqliteValue)
+	Like(String, String)
+	InList(String, List[SqliteValue])
+}
+
+struct ParsedSelect {
+	distinct: Bool
+	items: List[SelectItem]
+	tableName: String
+	whereOpt: ?WhereExpr
+	orderKeys: List[OrderKey]
+	limitOpt: ?I64
+	offsetVal: I64
+}
+
+fun ParseSelectSql(sql: String) -> ParsedSelect ! world.OakError {
+	let toks = try TokenizeSql(sql)
+	if toks.Len() == 0 || MatchesTokKind(toks[0].kind, .Eof) {
+		return .Err(world.OakError.New(.InvalidInput, "sql: empty query"))
+	}
+	let firstUp = toks[0].text.ToAsciiUpper()
+	if firstUp != "SELECT" {
+		return .Err(world.OakError.New(.Unsupported, "sql: only read-only SELECT queries are supported (got '" + firstUp + "')"))
+	}
+	var p = SqlParser{ toks: toks; pos: 1 }
+	var distinct = false
+	if p.PeekUpper() == "DISTINCT" {
+		distinct = true
+		p.pos += 1
+	}
+	let items = try p.ParseSelectItems()
+	if p.PeekUpper() != "FROM" {
+		return .Err(world.OakError.New(.Unsupported, "sql: expected FROM clause"))
+	}
+	p.pos += 1
+	let tableName = try p.ExpectIdent()
+	if p.PeekUpper() == "JOIN" || p.PeekUpper() == "INNER" || p.PeekUpper() == "LEFT" ||
+			p.PeekUpper() == "CROSS" || p.PeekUpper() == "GROUP" || p.PeekUpper() == "HAVING" {
+		return .Err(world.OakError.New(.Unsupported, "sql: unsupported clause '" + p.PeekUpper() + "'"))
+	}
+	var whereOpt: ?WhereExpr = .None
+	if p.PeekUpper() == "WHERE" {
+		p.pos += 1
+		whereOpt = .Some(try p.ParseOrExpr())
+	}
+	let orderKeys: List[OrderKey] = []
+	if p.PeekUpper() == "ORDER" {
+		p.pos += 1
+		if p.PeekUpper() != "BY" {
+			return .Err(world.OakError.New(.InvalidInput, "sql: expected BY after ORDER"))
+		}
+		p.pos += 1
+		for true {
+			let col = try p.ExpectIdent()
+			var desc = false
+			if p.PeekUpper() == "DESC" {
+				desc = true
+				p.pos += 1
+			} else if p.PeekUpper() == "ASC" {
+				p.pos += 1
+			}
+			orderKeys.Push(OrderKey{ col: col; desc: desc })
+			if MatchesTokKind(p.Peek().kind, .Comma) {
+				p.pos += 1
+			} else {
+				break
+			}
+		}
+	}
+	var limitOpt: ?I64 = .None
+	var offsetVal: I64 = 0
+	if p.PeekUpper() == "LIMIT" {
+		p.pos += 1
+		let lim = try p.ExpectInt()
+		if lim < 0 {
+			return .Err(world.OakError.New(.InvalidInput, "sql: LIMIT must be non-negative"))
+		}
+		limitOpt = .Some(lim)
+		if p.PeekUpper() == "OFFSET" {
+			p.pos += 1
+			let off = try p.ExpectInt()
+			if off < 0 {
+				return .Err(world.OakError.New(.InvalidInput, "sql: OFFSET must be non-negative"))
+			}
+			offsetVal = off
+		}
+	}
+	if MatchesTokKind(p.Peek().kind, .Semicolon) {
+		p.pos += 1
+	}
+	if !MatchesTokKind(p.Peek().kind, .Eof) {
+		return .Err(world.OakError.New(.Unsupported, "sql: unexpected trailing token '" + p.Peek().text + "'"))
+	}
+	.Ok(ParsedSelect{
+		distinct: distinct
+		items: items
+		tableName: tableName
+		whereOpt: whereOpt
+		orderKeys: orderKeys
+		limitOpt: limitOpt
+		offsetVal: offsetVal
+	})
+}
+
+struct SqlParser {
+	toks: List[SqlTok]
+	pos: I64
+}
+
+def SqlParser {
+	fun Peek(self) -> SqlTok {
+		if self.pos < self.toks.Len() {
+			self.toks[self.pos]
+		} else {
+			SqlTok{ kind: .Eof; text: "" }
+		}
+	}
+
+	fun PeekUpper(self) -> String {
+		self.Peek().text.ToAsciiUpper()
+	}
+
+	fun ExpectIdent(var self) -> String ! world.OakError {
+		let t = self.Peek()
+		if MatchesTokKind(t.kind, .Ident) {
+			self.pos += 1
+			return .Ok(t.text)
+		}
+		.Err(world.OakError.New(.InvalidInput, "sql: expected identifier, got '" + t.text + "'"))
+	}
+
+	fun ExpectInt(var self) -> I64 ! world.OakError {
+		let t = self.Peek()
+		if MatchesTokKind(t.kind, .Number) {
+			self.pos += 1
+			return ParseI64Strict(t.text)
+		}
+		.Err(world.OakError.New(.InvalidInput, "sql: expected integer, got '" + t.text + "'"))
+	}
+
+	fun ParseSelectItems(var self) -> List[SelectItem] ! world.OakError {
+		let items: List[SelectItem] = []
+		for true {
+			let t = self.Peek()
+			var expr = SelectExpr.Star
+			if MatchesTokKind(t.kind, .Star) {
+				self.pos += 1
+				expr = .Star
+			} else if MatchesTokKind(t.kind, .Ident) {
+				let name = t.text
+				let up = name.ToAsciiUpper()
+				self.pos += 1
+				if MatchesTokKind(self.Peek().kind, .LParen) {
+					self.pos += 1
+					if up == "COUNT" && MatchesTokKind(self.Peek().kind, .Star) {
+						self.pos += 1
+						expr = .CountStar
+					} else {
+						let argCol = try self.ExpectIdent()
+						if up == "COUNT" {
+							expr = .CountCol(argCol)
+						} else if up == "SUM" {
+							expr = .SumCol(argCol)
+						} else if up == "MIN" {
+							expr = .MinCol(argCol)
+						} else if up == "MAX" {
+							expr = .MaxCol(argCol)
+						} else if up == "AVG" {
+							expr = .AvgCol(argCol)
+						} else {
+							return .Err(world.OakError.New(.Unsupported, "sql: unsupported function '" + up + "'"))
+						}
+					}
+					if !MatchesTokKind(self.Peek().kind, .RParen) {
+						return .Err(world.OakError.New(.InvalidInput, "sql: expected ')' in aggregate call"))
+					}
+					self.pos += 1
+				} else {
+					expr = .Column(name)
+				}
+			} else {
+				return .Err(world.OakError.New(.InvalidInput, "sql: unexpected token in SELECT list: '" + t.text + "'"))
+			}
+			var alias = ""
+			if self.PeekUpper() == "AS" {
+				self.pos += 1
+				alias = try self.ExpectIdent()
+			}
+			items.Push(SelectItem{ expr: expr; alias: alias })
+			if MatchesTokKind(self.Peek().kind, .Comma) {
+				self.pos += 1
+			} else {
+				break
+			}
+		}
+		.Ok(items)
+	}
+
+	fun ParseOrExpr(var self) -> WhereExpr ! world.OakError {
+		let first = try self.ParseAndExpr()
+		if self.PeekUpper() != "OR" {
+			return .Ok(first)
+		}
+		let parts: List[WhereExpr] = [first]
+		for self.PeekUpper() == "OR" {
+			self.pos += 1
+			parts.Push(try self.ParseAndExpr())
+		}
+		.Ok(.Or(parts))
+	}
+
+	fun ParseAndExpr(var self) -> WhereExpr ! world.OakError {
+		let first = try self.ParseUnaryExpr()
+		if self.PeekUpper() != "AND" {
+			return .Ok(first)
+		}
+		let parts: List[WhereExpr] = [first]
+		for self.PeekUpper() == "AND" {
+			self.pos += 1
+			parts.Push(try self.ParseUnaryExpr())
+		}
+		.Ok(.And(parts))
+	}
+
+	fun ParseUnaryExpr(var self) -> WhereExpr ! world.OakError {
+		if self.PeekUpper() == "NOT" {
+			self.pos += 1
+			let inner = try self.ParseUnaryExpr()
+			return .Ok(.Not([inner]))
+		}
+		if MatchesTokKind(self.Peek().kind, .LParen) {
+			self.pos += 1
+			let inner = try self.ParseOrExpr()
+			if !MatchesTokKind(self.Peek().kind, .RParen) {
+				return .Err(world.OakError.New(.InvalidInput, "sql: missing ')' in WHERE expression"))
+			}
+			self.pos += 1
+			return .Ok(inner)
+		}
+		let col = try self.ExpectIdent()
+		let up = self.PeekUpper()
+		if up == "IS" {
+			self.pos += 1
+			var wantNull = true
+			if self.PeekUpper() == "NOT" {
+				wantNull = false
+				self.pos += 1
+			}
+			if self.PeekUpper() != "NULL" {
+				return .Err(world.OakError.New(.InvalidInput, "sql: expected NULL after IS"))
+			}
+			self.pos += 1
+			return .Ok(.IsNull(col, wantNull))
+		}
+		if up == "LIKE" {
+			self.pos += 1
+			let t = self.Peek()
+			if !MatchesTokKind(t.kind, .Str) {
+				return .Err(world.OakError.New(.InvalidInput, "sql: LIKE expects string literal"))
+			}
+			self.pos += 1
+			return .Ok(.Like(col, t.text))
+		}
+		if up == "IN" {
+			self.pos += 1
+			if !MatchesTokKind(self.Peek().kind, .LParen) {
+				return .Err(world.OakError.New(.InvalidInput, "sql: IN expects '('"))
+			}
+			self.pos += 1
+			let vals: List[SqliteValue] = []
+			for true {
+				vals.Push(try self.ParseLiteral())
+				if MatchesTokKind(self.Peek().kind, .Comma) {
+					self.pos += 1
+				} else {
+					break
+				}
+			}
+			if !MatchesTokKind(self.Peek().kind, .RParen) {
+				return .Err(world.OakError.New(.InvalidInput, "sql: IN missing ')'"))
+			}
+			self.pos += 1
+			return .Ok(.InList(col, vals))
+		}
+		let opTok = self.Peek()
+		let opStr = match opTok.kind {
+			.Eq => "="
+			.Neq => "!="
+			.Lt => "<"
+			.Lte => "<="
+			.Gt => ">"
+			.Gte => ">="
+			_ => return .Err(world.OakError.New(.InvalidInput, "sql: expected comparison operator, got '" + opTok.text + "'"))
+		}
+		self.pos += 1
+		let rhs = try self.ParseLiteral()
+		.Ok(.Cmp(col, opStr, rhs))
+	}
+
+	fun ParseLiteral(var self) -> SqliteValue ! world.OakError {
+		let t = self.Peek()
+		match t.kind {
+			.Str => {
+				self.pos += 1
+				.Ok(.Text(t.text))
+			}
+			.Number => {
+				self.pos += 1
+				let n = try ParseI64Strict(t.text)
+				.Ok(.Int(n))
+			}
+			.FloatNum => {
+				self.pos += 1
+				let f = try ParseF64Strict(t.text)
+				.Ok(.Float(f))
+			}
+			.Ident => {
+				let up = t.text.ToAsciiUpper()
+				self.pos += 1
+				if up == "NULL" {
+					.Ok(.Null)
+				} else if up == "TRUE" {
+					.Ok(.Int(1))
+				} else if up == "FALSE" {
+					.Ok(.Int(0))
+				} else {
+					.Err(world.OakError.New(.InvalidInput, "sql: unexpected literal '" + t.text + "'"))
+				}
+			}
+			_ => .Err(world.OakError.New(.InvalidInput, "sql: expected literal value, got '" + t.text + "'"))
+		}
+	}
+}

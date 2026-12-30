@@ -1,0 +1,233 @@
+//! Live loopback tests for `oakbox.mesh` (M8): fail-closed auth, weak-token refusal,
+//! one-time join codes, digest-only `0600` node store, bounded job queue/lease/complete,
+//! and conditional `GET`/`HEAD /api/worker/frame` with RFC 9110 `ETag` / `304 Not Modified`.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_THREADS)
+
+import std.fs
+import std.testing
+import std.time
+
+@Test
+fun TestMeshBrokerAuthJoinCodeLeaseAndConditionalFrame(t: ^testing.Test) {
+	// 1. Fail-closed refusal on missing or weak tokens unless devEphemeral=true.
+	t.Assert(StartMeshBroker(MeshBrokerConfig{}).IsErr(), "missing token must fail closed")
+	t.Assert(StartMeshBroker(MeshBrokerConfig{ bearerToken: "short-token" }).IsErr(), "weak short token must fail")
+	t.Assert(
+		StartMeshBroker(MeshBrokerConfig{ bearerToken: "password-password-password-1234" }).IsErr(),
+		"placeholder token must fail",
+	)
+
+	let tmp = t.TempDir()
+	let nodeStorePath = tmp + "/nodes.json"
+	let adminToken = "oakbox-admin-token-9f8e7d6c5b4a3210-strong"
+
+	var broker = match StartMeshBroker(MeshBrokerConfig{
+		listenHost: "127.0.0.1"
+		listenPort: 0u16
+		bearerToken: adminToken
+		nodeStorePath: nodeStorePath
+		maxJobs: 4
+		leaseTtlMs: 30_000
+	}) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("StartMeshBroker failed: " + e.ToString())
+			return
+		}
+	}
+	defer broker.Stop()
+
+	let origin = broker.Origin()
+	let adminClient = match MeshWorkerClient.New(MeshWorkerConfig{ brokerOrigin: origin; nodeId: "admin-cli"; bearerToken: adminToken }) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("MeshWorkerClient.New admin failed: " + e.ToString())
+			return
+		}
+	}
+
+	// 2. Auth refusal on missing/wrong Bearer token.
+	let noAuth = match adminClient.RawRequest("POST", "/api/worker/lease", "", "", "application/json", "{}".Bytes()) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("noAuth request failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(noAuth.status, 401)
+
+	let badAuth = match adminClient.RawRequest(
+		"POST",
+		"/api/worker/lease",
+		"wrong-token-value-1234567890",
+		"",
+		"application/json",
+		"{}".Bytes(),
+	) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("badAuth request failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(badAuth.status, 401)
+
+	// 3. One-time join code exchange + digest-only 0600 node store.
+	let nowMs = time.SystemTime.Now().UnixNanos() / 1_000_000
+	let joinSecret = "join-once-alpha-0123456789"
+	let workerToken = "oakbox-worker-token-a1b2c3d4e5f60718-strong"
+	_ = match broker.IssueJoinCode("jc-1", joinSecret, "apple-hardware", nowMs + 60_000) {
+		.Ok(j) => j
+		.Err(e) => {
+			t.Fail("IssueJoinCode failed: " + e.ToString())
+			return
+		}
+	}
+	let workerClient = match MeshWorkerClient.New(MeshWorkerConfig{
+		brokerOrigin: origin
+		nodeId: "mac-worker-1"
+		bearerToken: workerToken
+	}) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("MeshWorkerClient.New worker failed: " + e.ToString())
+			return
+		}
+	}
+	let join1 = match workerClient.JoinWithCode(joinSecret, workerToken) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("first JoinWithCode failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(join1.status, 201)
+
+	let join2 = match workerClient.JoinWithCode(joinSecret, workerToken) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("second JoinWithCode failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(join2.status, 403)
+
+	let persisted = fs.ReadText(nodeStorePath) ?? ""
+	t.Assert(persisted.Contains("mac-worker-1"), "node persisted")
+	t.Assert(!persisted.Contains(workerToken), "plaintext workerToken must NEVER be persisted")
+
+	// 4. Job enqueue -> lease -> complete lifecycle with lease fence.
+	let reqJson = EncodeJobRequest(MeshJobRequest{
+		jobId: "job-101"
+		step: "verify"
+		target: "mac-worker-1"
+		payloadJson: "{}"
+	})
+	let enq = match adminClient.RawRequest("POST", "/api/jobs", adminToken, "", "application/json", reqJson.Bytes()) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("enqueue failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(enq.status, 201)
+
+	let leased = match workerClient.PollNextJob() {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("PollNextJob failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(leased.status, 200)
+
+	let badGen = workerClient.SubmitResult(MeshJobResult{
+		jobId: "job-101"
+		nodeId: "mac-worker-1"
+		leaseGeneration: 99
+		ok: true
+	})
+	match badGen {
+		.Ok(r) => t.Equal(r.status, 409)
+		.Err(e) => t.Fail("badGen request errored: " + e.ToString())
+	}
+
+	let done = match workerClient.SubmitResult(MeshJobResult{
+		jobId: "job-101"
+		nodeId: "mac-worker-1"
+		leaseGeneration: 1
+		ok: true
+		outputJson: #"{"passed":true}"#
+	}) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("SubmitResult failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(done.status, 200)
+
+	// 5. Authenticated conditional GET/HEAD /api/worker/frame with RFC 9110 ETag / 304.
+	let up = match workerClient.UploadFrame("image/png", "PNG-FRAME-BYTES-01".Bytes()) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("UploadFrame failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(up.status, 200)
+	t.Assert(up.etag.StartsWith("\"") && up.etag.EndsWith("\""), "strong quoted ETag returned")
+
+	let get200 = match adminClient.FetchFrame(false, "") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("FetchFrame GET failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(get200.status, 200)
+	t.Equal(get200.etag, up.etag)
+	t.Equal(String.FromBytes(get200.body.AsSlice()), "PNG-FRAME-BYTES-01")
+
+	let head200 = match adminClient.FetchFrame(true, "") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("FetchFrame HEAD failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(head200.status, 200)
+	t.Equal(head200.etag, up.etag)
+	t.Equal(head200.body.Len(), 0)
+
+	let get304 = match adminClient.FetchFrame(false, up.etag) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("FetchFrame conditional GET failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(get304.status, 304)
+	t.Equal(get304.etag, up.etag)
+
+	// 6. Explicit devEphemeral allows starting without preset token.
+	var devBroker = match StartMeshBroker(MeshBrokerConfig{ devEphemeral: true }) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("devEphemeral broker failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(devBroker.ephemeralToken.Len() >= MIN_BROKER_TOKEN_LEN, "ephemeral token generated")
+	devBroker.Stop()
+}
+
+@Test
+fun TestMeshOriginSsrfGuard(t: ^testing.Test) {
+	t.Assert(ValidateBrokerOrigin("http://127.0.0.1:8080", true).IsOk(), "loopback IPv4 allowed")
+	t.Assert(ValidateBrokerOrigin("http://[::1]:8080", true).IsOk(), "loopback IPv6 allowed")
+	t.Assert(ValidateBrokerOrigin("http://169.254.169.254:80", true).IsErr(), "metadata IP blocked")
+	t.Assert(ValidateBrokerOrigin("file:///etc/passwd", false).IsErr(), "non-http scheme blocked")
+	t.Assert(ValidateBrokerOrigin("http://user:pass@127.0.0.1:8080", true).IsErr(), "userinfo blocked")
+}

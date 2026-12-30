@@ -1,0 +1,282 @@
+//! Pure-Lin QEMU Machine Protocol (QMP) JSON client helpers (standby/wake/register-sample)
+//! and deterministic `icount` record-replay (`RR`) ledger & divergence classifier (`oakbox.world`).
+
+import oakbox.kernel
+import std.json
+import std.strings
+
+/// Parsed QMP JSON response frame (`return` or `error` object).
+pub struct QmpResponse {
+	pub ok: Bool
+	pub returnJson: String
+	pub errorClass: String
+	pub errorDesc: String
+}
+
+/// Builds the QMP capability negotiation command (`qmp_capabilities`).
+pub fun BuildQmpCapabilitiesCmd() -> String {
+	#"{"execute":"qmp_capabilities"}"# + "\n"
+}
+
+/// Builds the QMP standby (`stop`) command to pause guest vCPUs cleanly.
+pub fun BuildQmpStandbyCmd() -> String {
+	#"{"execute":"stop"}"# + "\n"
+}
+
+/// Builds the QMP wake (`cont`) command to resume guest vCPUs cleanly.
+pub fun BuildQmpWakeCmd() -> String {
+	#"{"execute":"cont"}"# + "\n"
+}
+
+/// Builds the QMP register sample command (`human-monitor-command` -> `info registers`)
+/// for capturing deterministic CPU state at an `icount` checkpoint.
+pub fun BuildQmpRegisterSampleCmd() -> String {
+	#"{"execute":"human-monitor-command","arguments":{"command-line":"info registers"}}"# + "\n"
+}
+
+/// Builds a QMP `query-status` command to inspect VM running/paused state.
+pub fun BuildQmpQueryStatusCmd() -> String {
+	#"{"execute":"query-status"}"# + "\n"
+}
+
+/// Parses a single QMP JSON line into a structured `QmpResponse`.
+pub fun ParseQmpResponse(line: String) -> QmpResponse ! OakError {
+	let trimmed = line.Trim()
+	if trimmed.Len() == 0 {
+		return .Err(OakError.New(.JsonError, "qmp: empty response line"))
+	}
+	let val = match json.Parse(trimmed) {
+		.Ok(v) => v
+		.Err(e) => return .Err(OakError.New(.JsonError, "qmp: malformed JSON: " + e.ToString()))
+	}
+	match val.Get("error") {
+		.Some(errObj) => {
+			let cls = errObj.GetStr("class") ?? "GenericError"
+			let desc = errObj.GetStr("desc") ?? errObj.Stringify()
+			return .Ok(QmpResponse{
+				ok: false
+				returnJson: ""
+				errorClass: cls
+				errorDesc: desc
+			})
+		}
+		.None => {}
+	}
+	match val.Get("return") {
+		.Some(ret) => {
+			return .Ok(QmpResponse{
+				ok: true
+				returnJson: kernel.CanonicalJsonString(ret)
+				errorClass: ""
+				errorDesc: ""
+			})
+		}
+		.None => {}
+	}
+	match val.Get("QMP") {
+		.Some(greeting) => {
+			return .Ok(QmpResponse{
+				ok: true
+				returnJson: kernel.CanonicalJsonString(greeting)
+				errorClass: ""
+				errorDesc: ""
+			})
+		}
+		.None => .Err(OakError.New(.JsonError, "qmp: frame missing 'return', 'error', or 'QMP' greeting"))
+	}
+}
+
+/// Deterministic register-sample fingerprint at a single guest `icount` step.
+pub struct IcountStep {
+	pub step: I64
+	pub icount: I64
+	pub pcHex: String
+	pub registerDigest: String
+	pub label: String = ""
+}
+
+def IcountStep: Eq {
+	pub fun Eq(self, other: IcountStep) -> Bool {
+		self.step == other.step && self.icount == other.icount && self.pcHex == other.pcHex &&
+			self.registerDigest == other.registerDigest
+	}
+}
+
+/// Actionable deterministic replay plan emitted on `RrOutcome.Diverged`.
+pub struct ReplayPlan {
+	pub divergentStep: I64
+	pub divergentIcount: I64
+	pub rewindToStep: I64
+	pub rewindToIcount: I64
+	pub reason: String
+}
+
+/// Result of comparing a replayed `IcountLedger` against a recorded golden `IcountLedger`.
+pub enum RrOutcome {
+	Matched(I64)
+	Diverged(I64, I64, ReplayPlan)
+}
+
+/// Hashes raw register sample text into a deterministic 64-char BLAKE3 hex fingerprint.
+pub fun DigestRegisterSample(sampleText: String) -> String {
+	kernel.Blake3Hex(sampleText.Trim().Bytes())
+}
+
+/// Append-only deterministic QEMU `icount` record/replay ledger.
+pub struct IcountLedger {
+	pub runId: String
+	pub seed: U64
+	pub steps: List[IcountStep]
+}
+
+def IcountLedger {
+	/// Creates an empty `IcountLedger` for `runId` and `seed`.
+	pub fun New(runId: String, seed: U64) -> IcountLedger {
+		IcountLedger{ runId: runId; seed: seed; steps: [] }
+	}
+
+	/// Appends a monotonically increasing `icount` register sample checkpoint.
+	pub fun RecordStep(
+		var self,
+		icount: I64,
+		pcHex: String,
+		registerSample: String,
+		label: String,
+	) -> IcountStep ! OakError {
+		if icount < 0 {
+			return .Err(OakError.New(.InvalidInput, "icount must be non-negative"))
+		}
+		if self.steps.Len() > 0 {
+			let prev = self.steps[self.steps.Len() - 1]
+			if icount < prev.icount {
+				return .Err(OakError.New(.InvalidInput, "icount must be monotonically non-decreasing"))
+			}
+		}
+		let stepNum = self.steps.Len() + 1
+		let rec = IcountStep{
+			step: stepNum
+			icount: icount
+			pcHex: pcHex.Trim().ToAsciiLower()
+			registerDigest: DigestRegisterSample(registerSample)
+			label: label
+		}
+		self.steps.Push(rec)
+		.Ok(rec)
+	}
+
+	/// Compares `self` (recorded golden ledger) against `replay` step-by-step.
+	/// Returns `RrOutcome.Matched(totalSteps)` or `RrOutcome.Diverged(step, icount, replayPlan)`.
+	pub fun CompareWith(self, replay: IcountLedger) -> RrOutcome {
+		let nA = self.steps.Len()
+		let nB = replay.steps.Len()
+		let minLen = if nA < nB { nA } else { nB }
+		var i: I64 = 0
+		for i < minLen {
+			let a = self.steps[i]
+			let b = replay.steps[i]
+			if a != b {
+				let prevStep = if i > 0 { self.steps[i - 1].step } else { 0 }
+				let prevIcount = if i > 0 { self.steps[i - 1].icount } else { 0 }
+				let reason = if a.icount != b.icount {
+					"icount mismatch: expected " + a.icount.ToString() + ", got " + b.icount.ToString()
+				} else if a.pcHex != b.pcHex {
+					"pc mismatch: expected " + a.pcHex + ", got " + b.pcHex
+				} else {
+					"register digest mismatch at pc=" + a.pcHex
+				}
+				let plan = ReplayPlan{
+					divergentStep: a.step
+					divergentIcount: b.icount
+					rewindToStep: prevStep
+					rewindToIcount: prevIcount
+					reason: reason
+				}
+				return .Diverged(a.step, b.icount, plan)
+			}
+			i += 1
+		}
+		if nA != nB {
+			let divStep = minLen + 1
+			let prevStep = if minLen > 0 {
+				self.steps[minLen - 1].step
+			} else {
+				0
+			}
+			let prevIcount = if minLen > 0 {
+				self.steps[minLen - 1].icount
+			} else {
+				0
+			}
+			let divIcount = if nB > minLen {
+				replay.steps[minLen].icount
+			} else if nA > minLen {
+				self.steps[minLen].icount
+			} else {
+				prevIcount
+			}
+			let plan = ReplayPlan{
+				divergentStep: divStep
+				divergentIcount: divIcount
+				rewindToStep: prevStep
+				rewindToIcount: prevIcount
+				reason: "ledger length mismatch: expected " + nA.ToString() + " steps, got " + nB.ToString()
+			}
+			return .Diverged(divStep, divIcount, plan)
+		}
+		.Matched(nA)
+	}
+
+	/// Encodes this `IcountLedger` into deterministic NDJSON lines.
+	pub fun EncodeNdjson(self) -> String {
+		if self.steps.Len() == 0 {
+			return ""
+		}
+		let sb = StringBuilder.WithCapacity(self.steps.Len() * 128)
+		for st in self.steps {
+			let obj: Map[String, json.Value] = [:]
+			obj.Set("step", json.Value.Int(st.step))
+			obj.Set("icount", json.Value.Int(st.icount))
+			obj.Set("pc", json.Value.Str(st.pcHex))
+			obj.Set("reg_digest", json.Value.Str(st.registerDigest))
+			obj.Set("label", json.Value.Str(st.label))
+			sb.Append(kernel.CanonicalJsonString(json.Value.Obj(obj)))
+			sb.AppendByte(b'\n')
+		}
+		sb.Build()
+	}
+
+	/// Decodes NDJSON ledger lines back into an `IcountLedger`.
+	pub fun DecodeNdjson(runId: String, seed: U64, raw: String) -> IcountLedger ! OakError {
+		let steps: List[IcountStep] = []
+		let lines = raw.Split("\n")
+		for rawLine in lines {
+			let trimmed = rawLine.Trim()
+			if trimmed.Len() == 0 {
+				continue
+			}
+			let val = match json.Parse(trimmed) {
+				.Ok(v) => v
+				.Err(e) => return .Err(OakError.New(.JsonError, "icount ledger JSON error: " + e.ToString()))
+			}
+			let step = match val.GetInt("step") {
+				.Some(v) => v
+				.None => return .Err(OakError.New(.JsonError, "icount ledger missing step"))
+			}
+			let icount = match val.GetInt("icount") {
+				.Some(v) => v
+				.None => return .Err(OakError.New(.JsonError, "icount ledger missing icount"))
+			}
+			let pc = val.GetStr("pc") ?? ""
+			let digest = val.GetStr("reg_digest") ?? ""
+			let label = val.GetStr("label") ?? ""
+			steps.Push(IcountStep{
+				step: step
+				icount: icount
+				pcHex: pc
+				registerDigest: digest
+				label: label
+			})
+		}
+		.Ok(IcountLedger{ runId: runId; seed: seed; steps: steps })
+	}
+}

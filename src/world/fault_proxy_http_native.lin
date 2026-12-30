@@ -1,0 +1,363 @@
+//! Native HTTP/1.1 wire reader/writer and header helpers for `fault_proxy_native.lin`.
+
+@file:When(BuildTarget.HAS_THREADS)
+
+import smart_http
+import std.net
+import std.strings
+import std.time
+
+fun BuildReplayResponseBytes(ex: CassetteExchange) -> List[U8] {
+	let body = ex.responseBody.Bytes()
+	let head = "HTTP/1.1 " + ex.responseStatus.ToString() + " " + HttpReasonPhrase(ex.responseStatus) +
+		"\r\n" + "Content-Type: " + ex.responseContentType + "\r\n" + "X-Oakbox-Virtual-Time-Ms: " +
+		ex.virtualTimeMs.ToString() + "\r\n" + "Content-Length: " + body.Len().ToString() + "\r\n" +
+		"Connection: close\r\n\r\n"
+	let out: List[U8] = List[U8].WithCapacity(head.Len() + body.Len())
+	out.AppendSlice(head.Bytes())
+	if body.Len() > 0 {
+		out.AppendSlice(body)
+	}
+	out
+}
+
+fun HasExpect100Continue(headers: List[smart_http.HeaderEntry]) -> Bool {
+	for h in headers {
+		if h.name.ToAsciiLower() == "expect" && h.value.ToAsciiLower().Contains("100-continue") {
+			return true
+		}
+	}
+	false
+}
+
+fun FindHeaderValue(headers: List[smart_http.HeaderEntry], lowerName: String) -> String {
+	for h in headers {
+		if h.name.ToAsciiLower() == lowerName {
+			return h.value
+		}
+	}
+	""
+}
+
+fun HeaderListToMap(headers: List[smart_http.HeaderEntry]) -> Map[String, String] {
+	let out: Map[String, String] = [:]
+	for h in headers {
+		out.Set(h.name, h.value)
+	}
+	out
+}
+
+fun ForwardToUpstream(
+	upstreamAddr: net.SocketAddr,
+	upstreamHostHeader: String,
+	req: RawHttpRequest,
+	vTimeMs: I64,
+	timeout: time.Duration,
+	maxResponseBytes: I64,
+) -> RawHttpResponse ! OakError {
+	var up = match net.TcpStream.ConnectWith(upstreamAddr, net.ConnectConfig{ timeout: timeout; noDelay: true; keepAlive: false }) {
+		.Ok(s) => s
+		.Err(e) => return .Err(OakError.New(.NetworkError, "upstream connect failed: " + e.ToString()))
+	}
+	defer up.Close()
+	up.SetReadTimeout(timeout)
+	up.SetWriteTimeout(timeout)
+	let wireReq = SerializeUpstreamRequest(req, upstreamHostHeader, vTimeMs)
+	try WriteAllTcp(var up, wireReq.AsSlice())
+	ReadHttpResponse(var up, maxResponseBytes)
+}
+
+fun SerializeUpstreamRequest(req: RawHttpRequest, hostHeader: String, vTimeMs: I64) -> List[U8] {
+	let sb = StringBuilder.WithCapacity(256)
+	sb.Append(req.method)
+	sb.Append(" ")
+	sb.Append(req.target)
+	sb.Append(" HTTP/1.1\r\n")
+	var hasHost = false
+	for h in req.headers {
+		let lower = h.name.ToAsciiLower()
+		if lower == "connection" || lower == "content-length" ||
+				lower == "transfer-encoding" || lower == "x-oakbox-virtual-time-ms" {
+			continue
+		}
+		if lower == "host" {
+			hasHost = true
+		}
+		sb.Append(h.name)
+		sb.Append(": ")
+		sb.Append(h.value)
+		sb.Append("\r\n")
+	}
+	if !hasHost {
+		sb.Append("Host: ")
+		sb.Append(hostHeader)
+		sb.Append("\r\n")
+	}
+	sb.Append("X-Oakbox-Virtual-Time-Ms: ")
+	sb.Append(vTimeMs.ToString())
+	sb.Append("\r\nContent-Length: ")
+	sb.Append(req.body.Len().ToString())
+	sb.Append("\r\nConnection: close\r\n\r\n")
+	let headStr = sb.Build()
+	let out: List[U8] = List[U8].WithCapacity(headStr.Len() + req.body.Len())
+	out.AppendSlice(headStr.Bytes())
+	if req.body.Len() > 0 {
+		out.AppendSlice(req.body.AsSlice())
+	}
+	out
+}
+
+fun SerializeResponse(resp: RawHttpResponse, bodyOut: Slice[U8], declaredLen: I64, vTimeMs: I64) -> List[U8] {
+	let sb = StringBuilder.WithCapacity(256)
+	sb.Append("HTTP/1.1 ")
+	sb.Append(resp.status.ToString())
+	sb.Append(" ")
+	sb.Append(if resp.reason.Len() > 0 {
+		resp.reason
+	} else {
+		HttpReasonPhrase(resp.status)
+	})
+	sb.Append("\r\n")
+	for h in resp.headers {
+		let lower = h.name.ToAsciiLower()
+		if lower == "connection" || lower == "content-length" ||
+				lower == "transfer-encoding" || lower == "x-oakbox-virtual-time-ms" {
+			continue
+		}
+		sb.Append(h.name)
+		sb.Append(": ")
+		sb.Append(h.value)
+		sb.Append("\r\n")
+	}
+	sb.Append("X-Oakbox-Virtual-Time-Ms: ")
+	sb.Append(vTimeMs.ToString())
+	sb.Append("\r\nContent-Length: ")
+	sb.Append(declaredLen.ToString())
+	sb.Append("\r\nConnection: close\r\n\r\n")
+	let headStr = sb.Build()
+	let out: List[U8] = List[U8].WithCapacity(headStr.Len() + bodyOut.Len())
+	out.AppendSlice(headStr.Bytes())
+	if bodyOut.Len() > 0 {
+		out.AppendSlice(bodyOut)
+	}
+	out
+}
+
+fun WriteAllTcp(var stream: net.TcpStream, data: Slice[U8]) -> Unit ! OakError {
+	var sent: I64 = 0
+	let total = data.Len()
+	for sent < total {
+		let n = match stream.Write(data[sent..total]) {
+			.Ok(k) => k
+			.Err(e) => return .Err(OakError.New(.NetworkError, "tcp write failed: " + e.ToString()))
+		}
+		if n <= 0 {
+			return .Err(OakError.New(.NetworkError, "tcp short write"))
+		}
+		sent += n
+	}
+	.Ok(.())
+}
+
+fun FindHeaderEnd(buf: Slice[U8]) -> ?I64 {
+	let n = buf.Len()
+	var i: I64 = 0
+	for i + 3 < n {
+		if buf[i] == b'\r' && buf[i + 1] == b'\n' && buf[i + 2] == b'\r' && buf[i + 3] == b'\n' {
+			return .Some(i + 4)
+		}
+		i += 1
+	}
+	.None
+}
+
+fun ParseContentLength(headers: List[smart_http.HeaderEntry]) -> I64 {
+	for h in headers {
+		if h.name.ToAsciiLower() == "content-length" {
+			match I64.Parse(h.value.Trim()) {
+				.Some(v) => return if v < 0 { 0 } else { v }
+				.None => return 0
+			}
+		}
+	}
+	-1
+}
+
+fun ParseHeaders(lines: List[String], startIdx: I64) -> List[smart_http.HeaderEntry] {
+	let out: List[smart_http.HeaderEntry] = []
+	var i = startIdx
+	for i < lines.Len() {
+		let line = lines[i].TrimRight()
+		if line.Len() == 0 {
+			i += 1
+			continue
+		}
+		match line.IndexOf(":") {
+			.Some(colon) => {
+				let name = String.FromBytes(line.Bytes()[0..colon]).Trim()
+				let val = String.FromBytes(line.Bytes()[colon + 1..line.Len()]).Trim()
+				out.Push(smart_http.HeaderEntry{ name: name; value: val })
+			}
+			.None => {}
+		}
+		i += 1
+	}
+	out
+}
+
+fun ReadHttpRequest(var stream: net.TcpStream, maxBytes: I64) -> RawHttpRequest ! OakError {
+	let buf: List[U8] = []
+	var headEnd: I64 = -1
+	for headEnd < 0 {
+		if buf.Len() >= maxBytes {
+			return .Err(OakError.New(.LimitExceeded, "request exceeds maxRequestBytes"))
+		}
+		let remain = maxBytes - buf.Len()
+		let n = match stream.Read(buf, if remain > 4096 { 4096 } else { remain }) {
+			.Ok(k) => k
+			.Err(e) => return .Err(OakError.New(.NetworkError, "read request failed: " + e.ToString()))
+		}
+		if n == 0 {
+			return .Err(OakError.New(.NetworkError, "client closed before request headers complete"))
+		}
+		match FindHeaderEnd(buf.AsSlice()) {
+			.Some(pos) => {
+				headEnd = pos
+			}
+			.None => {}
+		}
+	}
+	let lines = String.FromBytes(buf.AsSlice()[0..headEnd - 4]).Split("\r\n")
+	if lines.Len() == 0 {
+		return .Err(OakError.New(.FaultError, "empty request line"))
+	}
+	let reqParts = lines[0].Trim().Split(" ")
+	if reqParts.Len() < 2 {
+		return .Err(OakError.New(.FaultError, "malformed request line"))
+	}
+	let headers = ParseHeaders(lines, 1)
+	let contentLen = ParseContentLength(headers)
+	let wantLen = if contentLen > 0 { contentLen } else { 0 }
+	if headEnd + wantLen > maxBytes {
+		return .Err(OakError.New(.LimitExceeded, "request body exceeds maxRequestBytes"))
+	}
+	for buf.Len() < headEnd + wantLen {
+		let need = headEnd + wantLen - buf.Len()
+		let n = match stream.Read(buf, if need > 8192 { 8192 } else { need }) {
+			.Ok(k) => k
+			.Err(e) => return .Err(OakError.New(.NetworkError, "read body failed: " + e.ToString()))
+		}
+		if n == 0 {
+			break
+		}
+	}
+	let avail = buf.Len() - headEnd
+	let take = if avail < wantLen { avail } else { wantLen }
+	let body: List[U8] = List[U8].WithCapacity(if take > 0 { take } else { 0 })
+	if take > 0 {
+		body.AppendSlice(buf.AsSlice()[headEnd..headEnd + take])
+	}
+	.Ok(RawHttpRequest{
+		method: reqParts[0].ToAsciiUpper()
+		target: reqParts[1]
+		version: if reqParts.Len() >= 3 {
+			reqParts[2]
+		} else {
+			"HTTP/1.1"
+		}
+		headers: headers
+		body: body
+	})
+}
+
+fun ReadHttpResponse(var stream: net.TcpStream, maxBytes: I64) -> RawHttpResponse ! OakError {
+	let buf: List[U8] = []
+	var headEnd: I64 = -1
+	for headEnd < 0 {
+		if buf.Len() >= maxBytes {
+			return .Err(OakError.New(.LimitExceeded, "response exceeds maxResponseBytes"))
+		}
+		let remain = maxBytes - buf.Len()
+		let n = match stream.Read(buf, if remain > 4096 { 4096 } else { remain }) {
+			.Ok(k) => k
+			.Err(e) => return .Err(OakError.New(.NetworkError, "read response failed: " + e.ToString()))
+		}
+		if n == 0 {
+			return .Err(OakError.New(.NetworkError, "upstream closed before headers complete"))
+		}
+		match FindHeaderEnd(buf.AsSlice()) {
+			.Some(pos) => {
+				headEnd = pos
+			}
+			.None => {}
+		}
+	}
+	let lines = String.FromBytes(buf.AsSlice()[0..headEnd - 4]).Split("\r\n")
+	if lines.Len() == 0 {
+		return .Err(OakError.New(.FaultError, "empty status line"))
+	}
+	let statusLine = lines[0].Trim()
+	let sp1 = match statusLine.IndexOf(" ") {
+		.Some(idx) => idx
+		.None => return .Err(OakError.New(.FaultError, "malformed status line"))
+	}
+	let version = String.FromBytes(statusLine.Bytes()[0..sp1])
+	let rest = String.FromBytes(statusLine.Bytes()[sp1 + 1..statusLine.Len()]).TrimLeft()
+	var statusCode: I64 = 200
+	var reason = "OK"
+	match rest.IndexOf(" ") {
+		.Some(sp2) => {
+			statusCode = I64.Parse(String.FromBytes(rest.Bytes()[0..sp2])) ?? 502
+			reason = String.FromBytes(rest.Bytes()[sp2 + 1..rest.Len()]).Trim()
+		}
+		.None => {
+			statusCode = I64.Parse(rest) ?? 502
+			reason = HttpReasonPhrase(statusCode)
+		}
+	}
+	let headers = ParseHeaders(lines, 1)
+	let contentLen = ParseContentLength(headers)
+	if contentLen >= 0 {
+		if headEnd + contentLen > maxBytes {
+			return .Err(OakError.New(.LimitExceeded, "response body exceeds maxResponseBytes"))
+		}
+		for buf.Len() < headEnd + contentLen {
+			let need = headEnd + contentLen - buf.Len()
+			let n = match stream.Read(buf, if need > 8192 { 8192 } else { need }) {
+				.Ok(k) => k
+				.Err(e) => return .Err(OakError.New(.NetworkError, "read response body failed: " + e.ToString()))
+			}
+			if n == 0 {
+				break
+			}
+		}
+	} else {
+		for buf.Len() < maxBytes {
+			let remain = maxBytes - buf.Len()
+			let n = match stream.Read(buf, if remain > 8192 { 8192 } else { remain }) {
+				.Ok(k) => k
+				.Err(_) => break
+			}
+			if n == 0 {
+				break
+			}
+		}
+	}
+	let avail = buf.Len() - headEnd
+	let take = if contentLen >= 0 && contentLen < avail {
+		contentLen
+	} else {
+		avail
+	}
+	let body: List[U8] = List[U8].WithCapacity(if take > 0 { take } else { 0 })
+	if take > 0 {
+		body.AppendSlice(buf.AsSlice()[headEnd..headEnd + take])
+	}
+	.Ok(RawHttpResponse{
+		version: version
+		status: statusCode
+		reason: reason
+		headers: headers
+		body: body
+	})
+}

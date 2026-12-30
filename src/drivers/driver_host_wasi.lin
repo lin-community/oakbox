@@ -1,0 +1,17 @@
+//! Non-process / `wasm32-wasi` fallback backend for `driver_host.lin`.
+
+@file:When(!(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS))
+
+import oakbox.world
+
+fun PlatHostOsName() -> String {
+	"wasi"
+}
+
+fun PlatProbeBinary(_binary: String) -> ?String {
+	.None
+}
+
+fun PlatRunCommand(program: String, _args: List[String], _cwd: String) -> HostCommandOutput ! world.OakError {
+	.Err(world.OakError.New(.Unsupported, "host command execution unavailable on this target: " + program))
+}

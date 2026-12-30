@@ -1,0 +1,370 @@
+//! 1-Minimal `ddmin` trace shrinker (`oakbox.verify`).
+//!
+//! Shrinks an interleaved JSON trace array while passing candidate traces via `OAKBOX_TRACE`
+//! and child `stdin`, requiring identical `failure_id` across `retries` (`1..=10`) trials,
+//! bounded by a 10,000-probe / 5-minute budget, and proving 1-minimality on completion.
+
+import oakbox.kernel
+import oakbox.world
+import std.fs
+import std.json
+import std.strings
+
+/// Maximum retries permitted per candidate trace (`10`).
+pub const SHRINK_MAX_RETRIES: I64 = 10
+
+/// Hard cap on total probes (`10,000`).
+pub const SHRINK_MAX_PROBES: I64 = 10_000
+
+/// Default maximum wall-clock duration (`5 minutes` = `300,000 ms`).
+pub const SHRINK_DEFAULT_MAX_DURATION_MS: I64 = 300_000
+
+/// Result of a single trace probe evaluation.
+pub struct ProbeResult {
+	pub failed: Bool
+	pub failureId: String = ""
+	pub exitCode: I64 = 0
+	pub detail: String = ""
+}
+
+/// Configuration for `ShrinkTrace` / `ShrinkTraceWithOracle`.
+pub struct ShrinkConfig {
+	pub baseWorldDir: String = ""
+	pub workRootDir: String = ""
+	pub tracePath: String = ""
+	pub command: CommandSpec = CommandSpec{ program: "" }
+	pub seed: I64 = 0
+	pub retries: I64 = 1
+	pub maxProbes: I64 = SHRINK_MAX_PROBES
+	pub maxDurationMs: I64 = SHRINK_DEFAULT_MAX_DURATION_MS
+	pub specPath: ?String = .None
+	pub specSha256: ?String = .None
+}
+
+/// Outcome returned by `ShrinkTrace` / `ShrinkTraceWithOracle`.
+pub struct ShrinkResult {
+	pub targetFailureId: String
+	pub originalLen: I64
+	pub minimizedLen: I64
+	pub minimizedTrace: List[json.Value]
+	pub minimizedJson: String
+	pub probesExecuted: I64
+	pub isOneMinimal: Bool
+	pub budgetExhausted: Bool
+	pub elapsedMs: I64
+}
+
+/// Shrinks a JSON trace array file using the configured subprocess command (`OAKBOX_TRACE` + stdin).
+pub fun ShrinkTrace(cfg: ShrinkConfig) -> ShrinkResult ! world.OakError {
+	if cfg.tracePath.Trim().Len() == 0 {
+		return .Err(world.OakError.New(.InvalidPath, "shrink: tracePath cannot be empty"))
+	}
+	if cfg.command.program.Trim().Len() == 0 {
+		return .Err(world.OakError.New(.InvalidInput, "shrink: command.program cannot be empty"))
+	}
+	let rawTrace = match fs.ReadText(cfg.tracePath) {
+		.Ok(s) => s
+		.Err(e) => return .Err(world.OakError.New(.NotFound, "shrink: read tracePath failed: " + e.ToString()))
+	}
+	let parsed = match json.Parse(rawTrace) {
+		.Ok(v) => v
+		.Err(e) => return .Err(world.OakError.New(.JsonError, "shrink: trace must be valid JSON array: " + e.ToString()))
+	}
+	let items = match parsed.AsArr() {
+		.Some(a) => a
+		.None => return .Err(world.OakError.New(.InvalidInput, "shrink: trace root must be a JSON array"))
+	}
+	var pinnedSpec: ?PinnedSpec = .None
+	if let .Some(sp) = cfg.specPath {
+		pinnedSpec = .Some(try LoadPinnedSpec(sp, cfg.specSha256))
+	}
+	let workRoot = TrimEndSlash(cfg.workRootDir)
+	match fs.EnsureDir(workRoot) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(world.OakError.New(.IoError, "shrink: create workRootDir failed: " + e.ToString()))
+	}
+	let probeSeq: List[I64] = [0]
+	ShrinkTraceWithOracle(items, cfg) { candidate =>
+		let next = probeSeq[0] + 1
+		probeSeq.Set(0, next)
+		PlatRunShrinkProbe(cfg, pinnedSpec, workRoot, next, candidate)
+	}
+}
+
+/// Runs Zeller's `ddmin` algorithm with a caller-supplied deterministic oracle probe function.
+/// Works identically on native and `wasm32-wasi`.
+pub fun ShrinkTraceWithOracle(
+	traceItems: List[json.Value],
+	cfg: ShrinkConfig,
+	probeFn: (List[json.Value]) -> Result[ProbeResult, world.OakError],
+) -> ShrinkResult ! world.OakError {
+	if cfg.retries < 1 || cfg.retries > SHRINK_MAX_RETRIES {
+		return .Err(world.OakError.New(.InvalidInput, "shrink: retries must be in 1..=10"))
+	}
+	let probeCap = if cfg.maxProbes <= 0 || cfg.maxProbes > SHRINK_MAX_PROBES {
+		SHRINK_MAX_PROBES
+	} else {
+		cfg.maxProbes
+	}
+	let durCap = if cfg.maxDurationMs <= 0 || cfg.maxDurationMs > SHRINK_DEFAULT_MAX_DURATION_MS {
+		SHRINK_DEFAULT_MAX_DURATION_MS
+	} else {
+		cfg.maxDurationMs
+	}
+	let startMs = PlatNowMs()
+	var probesUsed: I64 = 0
+	var budgetHit = false
+	let memo: Map[String, Bool] = [:]
+
+	// Step 1: Verify the original trace reproduces the EXACT same failure_id across all retries.
+	var targetFailId = ""
+	var t: I64 = 0
+	for t < cfg.retries {
+		if probesUsed >= probeCap || PlatNowMs() - startMs >= durCap {
+			return .Err(world.OakError.New(.LimitExceeded, "shrink: budget exhausted during initial reproduction"))
+		}
+		probesUsed += 1
+		let pr = try probeFn(traceItems)
+		if !pr.failed || pr.failureId.Len() == 0 {
+			return .Err(world.OakError.New(
+				.VerifyFailed,
+				"shrink: initial trace did not reproduce a failure on trial " + (t + 1).ToString(),
+			))
+		}
+		if t == 0 {
+			targetFailId = pr.failureId
+		} else if pr.failureId != targetFailId {
+			return .Err(world.OakError.New(
+				.VerifyFailed,
+				"shrink: flaky initial failure_id (" + targetFailId + " vs " + pr.failureId + ")",
+			))
+		}
+		t += 1
+	}
+
+	var cur: List[json.Value] = CloneJsonList(traceItems)
+	memo.Set(TraceDigest(cur), true)
+
+	// Fast check: does empty trace already reproduce the failure?
+	if cur.Len() > 0 {
+		let emptyList: List[json.Value] = []
+		let emptyRepro = try TestCandidate(
+			emptyList,
+			targetFailId,
+			cfg.retries,
+			probeCap,
+			startMs,
+			durCap,
+			memo,
+			var probesUsed,
+			var budgetHit,
+			probeFn,
+		)
+		if emptyRepro {
+			cur = emptyList
+		}
+	}
+
+	// Step 2: ddmin reduction loop.
+	var n: I64 = 2
+	for cur.Len() >= 2 && !budgetHit {
+		let len = cur.Len()
+		if n > len {
+			n = len
+		}
+		var reduced = false
+
+		// 2a: Try subsets of size ~len/n.
+		var i: I64 = 0
+		for i < n && !budgetHit {
+			let bounds = ChunkBounds(len, n, i)
+			let sub = SliceRange(cur, bounds.start, bounds.end)
+			if sub.Len() > 0 && sub.Len() < len {
+				let ok = try TestCandidate(
+					sub,
+					targetFailId,
+					cfg.retries,
+					probeCap,
+					startMs,
+					durCap,
+					memo,
+					var probesUsed,
+					var budgetHit,
+					probeFn,
+				)
+				if ok {
+					cur = sub
+					n = 2
+					reduced = true
+					break
+				}
+			}
+			i += 1
+		}
+		if reduced || budgetHit {
+			continue
+		}
+
+		// 2b: Try complements (cur without chunk i).
+		var j: I64 = 0
+		for j < n && !budgetHit {
+			let bounds = ChunkBounds(len, n, j)
+			let comp = SliceComplement(cur, bounds.start, bounds.end)
+			if comp.Len() < len {
+				let ok = try TestCandidate(
+					comp,
+					targetFailId,
+					cfg.retries,
+					probeCap,
+					startMs,
+					durCap,
+					memo,
+					var probesUsed,
+					var budgetHit,
+					probeFn,
+				)
+				if ok {
+					cur = comp
+					n = if n - 1 > 2 { n - 1 } else { 2 }
+					reduced = true
+					break
+				}
+			}
+			j += 1
+		}
+		if reduced || budgetHit {
+			continue
+		}
+
+		if n >= len {
+			break
+		}
+		n = if n * 2 < len { n * 2 } else { len }
+	}
+
+	// Step 3: Explicit 1-minimality proof sweep (verifies removing ANY single element fails to reproduce).
+	var provenOneMinimal = !budgetHit
+	if !budgetHit && cur.Len() > 0 {
+		var keepSweeping = true
+		for keepSweeping && !budgetHit {
+			keepSweeping = false
+			var idx: I64 = 0
+			for idx < cur.Len() && !budgetHit {
+				let withoutIdx = SliceComplement(cur, idx, idx + 1)
+				let ok = try TestCandidate(
+					withoutIdx,
+					targetFailId,
+					cfg.retries,
+					probeCap,
+					startMs,
+					durCap,
+					memo,
+					var probesUsed,
+					var budgetHit,
+					probeFn,
+				)
+				if ok {
+					cur = withoutIdx
+					keepSweeping = true
+					break
+				}
+				idx += 1
+			}
+		}
+		provenOneMinimal = !budgetHit
+	}
+
+	let elapsed = PlatNowMs() - startMs
+	let minJson = kernel.CanonicalJsonString(json.Value.Arr(cur))
+	.Ok(ShrinkResult{
+		targetFailureId: targetFailId
+		originalLen: traceItems.Len()
+		minimizedLen: cur.Len()
+		minimizedTrace: cur
+		minimizedJson: minJson
+		probesExecuted: probesUsed
+		isOneMinimal: provenOneMinimal
+		budgetExhausted: budgetHit
+		elapsedMs: if elapsed < 0 { 0 } else { elapsed }
+	})
+}
+
+fun TestCandidate(
+	candidate: List[json.Value],
+	targetFailId: String,
+	retries: I64,
+	probeCap: I64,
+	startMs: I64,
+	durCap: I64,
+	memo: Map[String, Bool],
+	var probesUsed: I64,
+	var budgetHit: Bool,
+	probeFn: (List[json.Value]) -> Result[ProbeResult, world.OakError],
+) -> Bool ! world.OakError {
+	let key = TraceDigest(candidate)
+	if let .Some(cached) = memo.Get(key) {
+		return .Ok(cached)
+	}
+	var t: I64 = 0
+	for t < retries {
+		if probesUsed >= probeCap || PlatNowMs() - startMs >= durCap {
+			budgetHit = true
+			return .Ok(false)
+		}
+		probesUsed += 1
+		let pr = try probeFn(candidate)
+		if !pr.failed || pr.failureId != targetFailId {
+			memo.Set(key, false)
+			return .Ok(false)
+		}
+		t += 1
+	}
+	memo.Set(key, true)
+	.Ok(true)
+}
+
+fun TraceDigest(items: List[json.Value]) -> String {
+	let canon = kernel.CanonicalJsonString(json.Value.Arr(items))
+	kernel.Sha256Hex(canon.Bytes())
+}
+
+fun CloneJsonList(items: List[json.Value]) -> List[json.Value] {
+	let out: List[json.Value] = List[json.Value].WithCapacity(items.Len())
+	for it in items {
+		out.Push(it)
+	}
+	out
+}
+
+struct ChunkRange {
+	start: I64
+	end: I64
+}
+
+fun ChunkBounds(len: I64, n: I64, idx: I64) -> ChunkRange {
+	let start = idx * len / n
+	let end = (idx + 1) * len / n
+	ChunkRange{ start: start; end: end }
+}
+
+fun SliceRange(items: List[json.Value], start: I64, end: I64) -> List[json.Value] {
+	let out: List[json.Value] = List[json.Value].WithCapacity(end - start)
+	var i = start
+	for i < end {
+		out.Push(items[i])
+		i += 1
+	}
+	out
+}
+
+fun SliceComplement(items: List[json.Value], skipStart: I64, skipEnd: I64) -> List[json.Value] {
+	let out: List[json.Value] = List[json.Value].WithCapacity(items.Len() - (skipEnd - skipStart))
+	var i: I64 = 0
+	for i < items.Len() {
+		if i < skipStart || i >= skipEnd {
+			out.Push(items[i])
+		}
+		i += 1
+	}
+	out
+}

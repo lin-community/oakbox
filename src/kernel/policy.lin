@@ -1,0 +1,348 @@
+//! Execution policy, provenance guardrails, and preference-ordered node routing (`oakbox.kernel`).
+
+import core.sort
+import std.strings
+
+/// Structured error categories returned by `oakbox.kernel`.
+pub enum KernelErrorKind {
+	InvalidInput
+	InvalidPath
+	SymlinkRejected
+	HardlinkRejected
+	LimitExceeded
+	CorruptJournal
+	DeviceMismatch
+	FenceViolation
+	LeaseConflict
+	InvalidState
+	IoError
+	JsonError
+}
+
+def KernelErrorKind {
+	/// Returns the canonical string name of this error kind.
+	pub fun Name(self) -> String {
+		match self {
+			.InvalidInput => "InvalidInput"
+			.InvalidPath => "InvalidPath"
+			.SymlinkRejected => "SymlinkRejected"
+			.HardlinkRejected => "HardlinkRejected"
+			.LimitExceeded => "LimitExceeded"
+			.CorruptJournal => "CorruptJournal"
+			.DeviceMismatch => "DeviceMismatch"
+			.FenceViolation => "FenceViolation"
+			.LeaseConflict => "LeaseConflict"
+			.InvalidState => "InvalidState"
+			.IoError => "IoError"
+			.JsonError => "JsonError"
+		}
+	}
+}
+
+def KernelErrorKind: Eq {
+	pub fun Eq(self, other: KernelErrorKind) -> Bool {
+		self.Name() == other.Name()
+	}
+}
+
+def KernelErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		self.Name()
+	}
+}
+
+/// Structured error returned by fallible `oakbox.kernel` operations.
+pub struct KernelError {
+	pub kind: KernelErrorKind
+	pub message: String
+}
+
+def KernelError {
+	/// Constructs a new `KernelError`.
+	pub fun New(kind: KernelErrorKind, message: String) -> KernelError {
+		KernelError{ kind: kind; message: message }
+	}
+}
+
+def KernelError: ToString {
+	pub fun ToString(self) -> String {
+		self.kind.Name() + ": " + self.message
+	}
+}
+
+/// All 13 execution step kinds supported by the `oakbox` routing kernel.
+pub enum StepKind {
+	Preflight
+	DevRun
+	Build
+	Test
+	XcTest
+	KmpLink
+	XcodeAsset
+	Sign
+	Archive
+	Release
+	Verify
+	Sweep
+	Boot
+}
+
+def StepKind {
+	/// Returns the canonical kebab-case identifier of this step kind.
+	pub fun Name(self) -> String {
+		match self {
+			.Preflight => "preflight"
+			.DevRun => "dev-run"
+			.Build => "build"
+			.Test => "test"
+			.XcTest => "xctest"
+			.KmpLink => "kmp-link"
+			.XcodeAsset => "xcode-asset"
+			.Sign => "sign"
+			.Archive => "archive"
+			.Release => "release"
+			.Verify => "verify"
+			.Sweep => "sweep"
+			.Boot => "boot"
+		}
+	}
+
+	/// Parses a canonical kebab-case step kind name.
+	pub fun Parse(s: String) -> ?StepKind {
+		match s.Trim().ToAsciiLower() {
+			"preflight" => .Some(.Preflight)
+			"dev-run" => .Some(.DevRun)
+			"build" => .Some(.Build)
+			"test" => .Some(.Test)
+			"xctest" => .Some(.XcTest)
+			"kmp-link" => .Some(.KmpLink)
+			"xcode-asset" => .Some(.XcodeAsset)
+			"sign" => .Some(.Sign)
+			"archive" => .Some(.Archive)
+			"release" => .Some(.Release)
+			"verify" => .Some(.Verify)
+			"sweep" => .Some(.Sweep)
+			"boot" => .Some(.Boot)
+			_ => .None
+		}
+	}
+
+	/// Returns `true` for the 5 immutable mandatory Apple-hardware steps:
+	/// `sign`, `archive`, `release`, `kmp-link`, `xcode-asset`.
+	pub fun IsMandatoryAppleHardware(self) -> Bool {
+		match self {
+			.Sign => true
+			.Archive => true
+			.Release => true
+			.KmpLink => true
+			.XcodeAsset => true
+			_ => false
+		}
+	}
+
+	/// Returns all 13 `StepKind` variants in canonical order.
+	pub fun All() -> List[StepKind] {
+		[
+			.Preflight, .DevRun, .Build, .Test, .XcTest, .KmpLink, .XcodeAsset, .Sign, .Archive,
+			.Release, .Verify, .Sweep, .Boot,
+		]
+	}
+}
+
+def StepKind: Eq {
+	pub fun Eq(self, other: StepKind) -> Bool {
+		self.Name() == other.Name()
+	}
+}
+
+def StepKind: ToString {
+	pub fun ToString(self) -> String {
+		self.Name()
+	}
+}
+
+/// Execution host provenance class.
+pub enum Provenance {
+	LinuxEmulated
+	LinuxKvm
+	AppleHardware
+	PhysicalDevice
+	HarmonyDevice
+	LocalHost
+}
+
+def Provenance {
+	/// Returns the canonical name of this provenance.
+	pub fun Name(self) -> String {
+		match self {
+			.LinuxEmulated => "linux-emulated"
+			.LinuxKvm => "linux-kvm"
+			.AppleHardware => "apple-hardware"
+			.PhysicalDevice => "physical-device"
+			.HarmonyDevice => "harmony-device"
+			.LocalHost => "local-host"
+		}
+	}
+
+	/// Parses a canonical provenance name.
+	pub fun Parse(s: String) -> ?Provenance {
+		match s.Trim().ToAsciiLower() {
+			"linux-emulated" => .Some(.LinuxEmulated)
+			"linux-kvm" => .Some(.LinuxKvm)
+			"apple-hardware" => .Some(.AppleHardware)
+			"physical-device" => .Some(.PhysicalDevice)
+			"harmony-device" => .Some(.HarmonyDevice)
+			"local-host" => .Some(.LocalHost)
+			_ => .None
+		}
+	}
+
+	/// Returns all 6 `Provenance` variants.
+	pub fun All() -> List[Provenance] {
+		[.LinuxEmulated, .LinuxKvm, .AppleHardware, .PhysicalDevice, .HarmonyDevice, .LocalHost]
+	}
+}
+
+def Provenance: Eq {
+	pub fun Eq(self, other: Provenance) -> Bool {
+		self.Name() == other.Name()
+	}
+}
+
+def Provenance: ToString {
+	pub fun ToString(self) -> String {
+		self.Name()
+	}
+}
+
+/// Candidate execution node advertised to the routing kernel.
+pub struct NodeDescriptor {
+	pub id: String
+	pub provenance: Provenance
+	pub available: Bool = true
+	pub priority: I64 = 0
+	pub labels: Map[String, String] = [:]
+}
+
+/// Preference-ordered routing policy with immutable mandatory Apple-hardware guardrails.
+pub struct RoutingPolicy {
+	pub deniedSteps: List[StepKind] = []
+	pub stepOverrides: Map[String, List[Provenance]] = [:]
+	pub preferenceOrder: List[Provenance] = [.AppleHardware, .LinuxKvm, .LocalHost, .PhysicalDevice, .HarmonyDevice, .LinuxEmulated]
+}
+
+def RoutingPolicy {
+	/// Returns the default routing policy with Apple-hardware guardrails enforced.
+	pub fun Default() -> RoutingPolicy {
+		RoutingPolicy{}
+	}
+}
+
+/// Typed routing outcome returned by `RouteStep`.
+pub enum RouteDecision {
+	Selected(NodeDescriptor)
+	Denied(String)
+	Unavailable(String)
+	ProvenanceRefused(String)
+}
+
+fun ContainsProvenance(list: List[Provenance], target: Provenance) -> Bool {
+	for p in list {
+		if p == target {
+			return true
+		}
+	}
+	false
+}
+
+fun EffectiveAllowedProvenances(policy: RoutingPolicy, step: StepKind) -> List[Provenance] {
+	if step.IsMandatoryAppleHardware() {
+		// Immutable guardrail: mandatory Apple steps ONLY allow AppleHardware even if
+		// an override is empty or specifies non-Apple provenances.
+		match policy.stepOverrides.Get(step.Name()) {
+			.Some(overrideList) => {
+				if overrideList.Len() == 0 {
+					return [.AppleHardware]
+				}
+				if ContainsProvenance(overrideList, .AppleHardware) {
+					return [.AppleHardware]
+				}
+				return []
+			}
+			.None => return [.AppleHardware]
+		}
+	}
+	match policy.stepOverrides.Get(step.Name()) {
+		.Some(overrideList) => {
+			if overrideList.Len() > 0 {
+				return overrideList
+			}
+			Provenance.All()
+		}
+		.None => Provenance.All()
+	}
+}
+
+fun ProvenanceRank(order: List[Provenance], prov: Provenance) -> I64 {
+	var i: I64 = 0
+	for i < order.Len() {
+		if order[i] == prov {
+			return i
+		}
+		i += 1
+	}
+	order.Len() + 100
+}
+
+/// Evaluates `policy` for `step` against `nodes` in preference order, returning
+/// `Selected(node)` or a typed refusal (`Denied`, `Unavailable`, `ProvenanceRefused`).
+pub fun RouteStep(policy: RoutingPolicy, step: StepKind, nodes: List[NodeDescriptor]) -> RouteDecision {
+	for denied in policy.deniedSteps {
+		if denied == step {
+			return .Denied("step '" + step.Name() + "' is explicitly denied by policy")
+		}
+	}
+	let allowed = EffectiveAllowedProvenances(policy, step)
+	if allowed.Len() == 0 {
+		return .ProvenanceRefused("step '" + step.Name() + "' requires immutable apple-hardware provenance")
+	}
+	var matchingProvCount: I64 = 0
+	var eligible: List[NodeDescriptor] = []
+	for node in nodes {
+		if ContainsProvenance(allowed, node.provenance) {
+			matchingProvCount += 1
+			if node.available {
+				eligible.Push(node)
+			}
+		}
+	}
+	if matchingProvCount == 0 {
+		if step.IsMandatoryAppleHardware() {
+			return .ProvenanceRefused("step '" + step.Name() + "' requires apple-hardware provenance; no matching node present")
+		}
+		return .ProvenanceRefused("no node satisfies allowed provenance for step '" + step.Name() + "'")
+	}
+	if eligible.Len() == 0 {
+		return .Unavailable("all provenance-compatible nodes for step '" + step.Name() + "' are currently unavailable")
+	}
+	sort.SortBy[List[NodeDescriptor], NodeDescriptor](var eligible) { a, b =>
+		let ra = ProvenanceRank(policy.preferenceOrder, a.provenance)
+		let rb = ProvenanceRank(policy.preferenceOrder, b.provenance)
+		if ra < rb {
+			.Less
+		} else if ra > rb {
+			.Greater
+		} else if a.priority > b.priority {
+			.Less
+		} else if a.priority < b.priority {
+			.Greater
+		} else if a.id < b.id {
+			.Less
+		} else if a.id > b.id {
+			.Greater
+		} else {
+			.Equal
+		}
+	}
+	.Selected(eligible[0])
+}

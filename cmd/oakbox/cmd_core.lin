@@ -1,0 +1,282 @@
+//! Core world, crash-plan, chaos fault engine, and motion replay CLI commands:
+//! `init-spec`, `snap`, `fork`, `restore`, `recover-staging`, `crash-plan`, `chaos`, `play`.
+
+import oakbox.drivers
+import oakbox.verify
+import oakbox.world
+import std.fs
+import std.json
+import std.strings
+
+fun CmdInitSpec(a: CliArgs) -> I64 {
+	let dir = if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		"."
+	}
+	let pinned = match verify.InitSpec(dir) {
+		.Ok(p) => p
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("spec_path", json.Value.Str(pinned.specPath))
+	out.Set("sha256", json.Value.Str(pinned.sha256))
+	out.Set("invariants", json.Value.Int(pinned.spec.invariants.Len()))
+	EmitOk(a.jsonMode, out, "initialized " + pinned.specPath + " (sha256=" + pinned.sha256 + ")")
+}
+
+fun CmdSnap(a: CliArgs) -> I64 {
+	let dir = if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		FlagStr(a, "dir", "")
+	}
+	if dir.Len() == 0 {
+		return EmitFail(a.jsonMode, 2, "InvalidInput", "usage: oakbox snap <dir> [--epoch-ms N] [--home DIR]", [:])
+	}
+	let epochMs = FlagInt(a, "epoch-ms", 0)
+	let store = match world.WorldStore.Open(a.homeDir) {
+		.Ok(s) => s
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let snap = match store.Snap(dir, epochMs) {
+		.Ok(s) => s
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("digest", json.Value.Str(snap.digest))
+	out.Set("epoch_ms", json.Value.Int(snap.epochMs))
+	out.Set("total_files", json.Value.Int(snap.totalFiles))
+	out.Set("total_bytes", json.Value.Int(snap.totalBytes))
+	out.Set("home_dir", json.Value.Str(a.homeDir))
+	EmitOk(
+		a.jsonMode,
+		out,
+		"snap " + snap.digest + " (" + snap.totalFiles.ToString() + " files, " + snap.totalBytes.ToString() + " bytes)",
+	)
+}
+
+fun CmdFork(a: CliArgs) -> I64 {
+	let digest = if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		FlagStr(a, "digest", "")
+	}
+	let label = if a.positionals.Len() > 1 {
+		a.positionals[1]
+	} else {
+		FlagStr(a, "label", "")
+	}
+	if digest.Len() == 0 || label.Len() == 0 {
+		return EmitFail(a.jsonMode, 2, "InvalidInput", "usage: oakbox fork <digest> <label> [--home DIR]", [:])
+	}
+	let store = match world.WorldStore.Open(a.homeDir) {
+		.Ok(s) => s
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let fk = match store.Fork(digest, label) {
+		.Ok(f) => f
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("label", json.Value.Str(fk.label))
+	out.Set("parent_digest", json.Value.Str(fk.parentDigest))
+	out.Set("work_dir", json.Value.Str(fk.workDir))
+	out.Set("total_files", json.Value.Int(fk.manifest.totalFiles))
+	EmitOk(a.jsonMode, out, "fork " + fk.label + " -> " + fk.workDir)
+}
+
+fun CmdRestore(a: CliArgs) -> I64 {
+	let digest = if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		FlagStr(a, "digest", "")
+	}
+	let target = if a.positionals.Len() > 1 {
+		a.positionals[1]
+	} else {
+		FlagStr(a, "target", "")
+	}
+	if digest.Len() == 0 || target.Len() == 0 {
+		return EmitFail(a.jsonMode, 2, "InvalidInput", "usage: oakbox restore <digest> <target-dir> [--home DIR]", [:])
+	}
+	let store = match world.WorldStore.Open(a.homeDir) {
+		.Ok(s) => s
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let snap = match store.Restore(digest, target) {
+		.Ok(s) => s
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("digest", json.Value.Str(snap.digest))
+	out.Set("target_dir", json.Value.Str(target))
+	out.Set("total_files", json.Value.Int(snap.totalFiles))
+	EmitOk(a.jsonMode, out, "restored " + snap.digest + " -> " + target)
+}
+
+fun CmdRecoverStaging(a: CliArgs) -> I64 {
+	let store = match world.WorldStore.Open(a.homeDir) {
+		.Ok(s) => s
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let cleaned = match store.RecoverStaging() {
+		.Ok(n) => n
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("cleaned", json.Value.Int(cleaned))
+	out.Set("home_dir", json.Value.Str(a.homeDir))
+	EmitOk(a.jsonMode, out, "recovered staging: cleaned " + cleaned.ToString() + " artifacts")
+}
+
+fun CmdCrashPlan(a: CliArgs) -> I64 {
+	let beforeArg = if a.positionals.Len() > 0 {
+		a.positionals[0]
+	} else {
+		FlagStr(a, "before", "")
+	}
+	let afterArg = if a.positionals.Len() > 1 {
+		a.positionals[1]
+	} else {
+		FlagStr(a, "after", "")
+	}
+	if beforeArg.Len() == 0 || afterArg.Len() == 0 {
+		return EmitFail(
+			a.jsonMode,
+			2,
+			"InvalidInput",
+			"usage: oakbox crash-plan <before-dir> <after-dir> [--seed N] [--max-cases N] [--materialize-index I --label L]",
+			[:],
+		)
+	}
+	let seed = FlagInt(a, "seed", 42) as U64
+	let maxCases = FlagInt(a, "max-cases", 64)
+	let store = match world.WorldStore.Open(a.homeDir) {
+		.Ok(s) => s
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let plan = match world.CrashPlan.Capture(store, beforeArg, afterArg, 0, 1000, seed, maxCases) {
+		.Ok(p) => p
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let casesArr: List[json.Value] = []
+	for c in plan.cases {
+		let co: Map[String, json.Value] = [:]
+		co.Set("index", json.Value.Int(c.index))
+		co.Set("kind", json.Value.Str(c.kind.Name()))
+		co.Set("target_path", json.Value.Str(c.targetPath))
+		co.Set("description", json.Value.Str(c.description))
+		casesArr.Push(json.Value.Obj(co))
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("before_digest", json.Value.Str(plan.beforeDigest))
+	out.Set("after_digest", json.Value.Str(plan.afterDigest))
+	out.Set("case_count", json.Value.Int(plan.cases.Len()))
+	out.Set("cases", json.Value.Arr(casesArr))
+
+	if let .Some(idxStr) = FlagOpt(a, "materialize-index") {
+		let idx = ParseIntSafe(idxStr, -1)
+		let label = FlagStr(a, "label", "crash-case-" + idx.ToString())
+		let fk = match plan.Materialize(store, idx, label) {
+			.Ok(f) => f
+			.Err(e) => return EmitOakErr(a.jsonMode, e)
+		}
+		out.Set("materialized_dir", json.Value.Str(fk.workDir))
+	}
+	EmitOk(a.jsonMode, out, "crash-plan generated " + plan.cases.Len().ToString() + " crash states")
+}
+
+fun CmdChaos(a: CliArgs) -> I64 {
+	let seed = FlagInt(a, "seed", 1) as U64
+	let actionStr = FlagStr(a, "action", "drop_after_commit").Trim().ToAsciiLower()
+	let method = FlagStr(a, "method", "POST")
+	let path = FlagStr(a, "path", "/")
+	let count = FlagInt(a, "count", 3)
+	let action = match actionStr {
+		"pass" => world.FaultAction.Pass
+		"drop_after_commit" | "drop-after-commit" => world.FaultAction.DropAfterCommit
+		"delay_ms" | "delay" => world.FaultAction.DelayMs(FlagInt(a, "delay-ms", 50))
+		"inject_status" => world.FaultAction.InjectStatus(FlagInt(a, "status", 503), #"{"error":"chaos"}"#)
+		"truncate_body" => world.FaultAction.TruncateBody(FlagInt(a, "max-bytes", 16))
+		"reset_tcp" => world.FaultAction.ResetTcp
+		"corrupt_json" => world.FaultAction.CorruptJson
+		"offline" => world.FaultAction.Offline
+		"reconnect" => world.FaultAction.Reconnect
+		"drop_probability" => world.FaultAction.DropProbability(ParseFloatSafe(FlagStr(a, "probability", "0.5"), 0.5))
+		_ => return EmitFail(a.jsonMode, 2, "InvalidInput", "unknown chaos action: " + actionStr, [:])
+	}
+	let clk = world.VirtualClock.Zero()
+	let rule = world.FaultRule{
+		id: "cli-chaos-1"
+		method: method
+		pathPrefix: path
+		targetSeq: FlagInt(a, "target-seq", 0)
+		probability: ParseFloatSafe(FlagStr(a, "probability", "1.0"), 1.0)
+		action: action
+	}
+	let engine = world.FaultEngine.New(seed, [rule], clk)
+	let evs: List[json.Value] = []
+	var i: I64 = 0
+	for i < count {
+		let dec = engine.Evaluate(method, path)
+		let eo: Map[String, json.Value] = [:]
+		eo.Set("seq", json.Value.Int(dec.seq))
+		eo.Set("action", json.Value.Str(dec.action.Describe()))
+		eo.Set("rule_id", json.Value.Str(dec.matchedRuleId))
+		evs.Push(json.Value.Obj(eo))
+		i += 1
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("seed", json.Value.Int(seed as I64))
+	out.Set("evaluations", json.Value.Int(evs.Len()))
+	out.Set("decisions", json.Value.Arr(evs))
+	EmitOk(a.jsonMode, out, "chaos evaluated " + evs.Len().ToString() + " requests (action=" + action.Describe() + ")")
+}
+
+fun CmdPlay(a: CliArgs) -> I64 {
+	let target = FlagStr(a, "target", "local-0")
+	let step = FlagInt(a, "step", 0)
+	let preset = FlagStr(a, "preset", "")
+	var rawJson = ""
+	if preset.Len() > 0 {
+		let prof = drivers.MotionProfile.Parse(preset)
+		rawJson = match drivers.BuildPresetMotionJson(prof, FlagInt(a, "frames", 4)) {
+			.Ok(j) => j
+			.Err(e) => return EmitOakErr(a.jsonMode, e)
+		}
+	} else if a.positionals.Len() > 0 {
+		rawJson = match fs.ReadText(a.positionals[0]) {
+			.Ok(s) => s
+			.Err(e) => return EmitFail(a.jsonMode, 2, "NotFound", "read motion file failed: " + e.ToString(), [:])
+		}
+	} else {
+		return EmitFail(
+			a.jsonMode,
+			2,
+			"InvalidInput",
+			"usage: oakbox play <motion.json> [--step N] [--target T] OR --preset <stillness|tilt|walk>",
+			[:],
+		)
+	}
+	let res = match drivers.PlayMotion(rawJson, step, target) {
+		.Ok(r) => r
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set("ok", json.Value.Bool(true))
+	out.Set("profile", json.Value.Str(res.profile.Name()))
+	out.Set("step", json.Value.Int(res.step))
+	out.Set("total_steps", json.Value.Int(res.totalSteps))
+	out.Set("target", json.Value.Str(res.target))
+	out.Set("ts_ms", json.Value.Int(res.frame.tsMs))
+	EmitOk(a.jsonMode, out, "play " + res.profile.Name() + " step " + res.step.ToString() + "/" +
+		res.totalSteps.ToString() + " -> " + res.target)
+}

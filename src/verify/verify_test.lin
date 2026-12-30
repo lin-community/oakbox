@@ -1,0 +1,389 @@
+@file:When(BuildTarget.IS_TEST)
+
+import image
+import oakbox.kernel
+import oakbox.world
+import std.fs
+import std.json
+import std.strings
+import std.testing
+
+fun TestMakePngBytes(t: ^testing.Test, w: I64, h: I64, fill: image.Color, altPixel: ?image.Color) -> List[U8] {
+	let img = image.Image.Filled(w, h, fill)
+	if let .Some(c) = altPixel {
+		img.SetPixel(0, 0, c)
+	}
+	match image.EncodePng(img) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("EncodePng failed: " + e)
+			[]
+		}
+	}
+}
+
+@Test
+fun TestDiffWorldsMultiFormatAndFailureId(t: ^testing.Test) {
+	let root = t.TempDir()
+	let wA = root + "/world_a"
+	let wB = root + "/world_b"
+	t.AssertOk(fs.EnsureDir(wA))
+	t.AssertOk(fs.EnsureDir(wB))
+
+	// 1. SQLite3: worldA has checkpointed 3-row DB; worldB has 2-row DB + committed WAL -> semantically EQUAL!
+	t.AssertOk(fs.WriteBytes(wA + "/app.sqlite", TestBuildSampleSqliteDb(true).AsSlice()))
+	t.AssertOk(fs.WriteBytes(wB + "/app.sqlite", TestBuildSampleSqliteDb(false).AsSlice()))
+	let r3 = TestEncodeRecord([.Null, .Text("gamma"), .Float(1.0), .Int(42000), .Blob([]), .Text("ok")])
+	let newP4 = TestBuildLeafPage(512, false, [30], [r3])
+	let wal = TestBuildWalBytes(512, false, 0x11223344u32, 0x55667788u32, [4], [5], [newP4], false)
+	t.AssertOk(fs.WriteBytes(wB + "/app.sqlite-wal", wal.AsSlice()))
+
+	// 2. JSON with RFC 6901 special chars (~ and /) - equal semantically even with different formatting.
+	t.AssertOk(fs.WriteText(wA + "/cfg.json", #"{"a/b":{"c~d":1},"k":"v"}"#))
+	t.AssertOk(fs.WriteText(wB + "/cfg.json", #"{\#n  "k": "v",\#n  "a/b": { "c~d": 1 }\#n}\#n"#))
+
+	// 3. TOML & YAML & XML vs Binary Plist & PNG - all semantically identical.
+	t.AssertOk(fs.WriteText(wA + "/settings.toml", #"mode = "strict"\#nretries = 3\#n"#))
+	t.AssertOk(fs.WriteText(wB + "/settings.toml", #"retries = 3\#nmode = "strict"\#n"#))
+	t.AssertOk(fs.WriteText(wA + "/policy.yaml", "enabled: true\nlimit: 10\n"))
+	t.AssertOk(fs.WriteText(wB + "/policy.yaml", "limit: 10\nenabled: true\n"))
+	t.AssertOk(fs.WriteBytes(wA + "/prefs.plist", TestBuildSampleBplist().AsSlice()))
+	t.AssertOk(fs.WriteBytes(wB + "/prefs.plist", TestBuildSampleBplist().AsSlice()))
+	let pngSame = TestMakePngBytes(t, 4, 4, image.Color.Rgb(10u8, 20u8, 30u8), .None)
+	t.AssertOk(fs.WriteBytes(wA + "/screen.png", pngSame.AsSlice()))
+	t.AssertOk(fs.WriteBytes(wB + "/screen.png", pngSame.AsSlice()))
+
+	let eqRes = t.AssertOk(DiffWorlds(wA, wB))
+	t.Assert(eqRes.identical, "semantically identical multi-format worlds must match")
+	t.Equal(eqRes.failureId, "")
+
+	// Introduce JSON diff with escaped pointer and PNG pixel diff.
+	t.AssertOk(fs.WriteText(wB + "/cfg.json", #"{"a/b":{"c~d":99},"k":"v"}"#))
+	let pngDiff = TestMakePngBytes(t, 4, 4, image.Color.Rgb(10u8, 20u8, 30u8), .Some(image.Color.Rgb(255u8, 0u8, 0u8)))
+	t.AssertOk(fs.WriteBytes(wB + "/screen.png", pngDiff.AsSlice()))
+
+	let d1 = t.AssertOk(DiffWorlds(wA, wB))
+	t.Assert(!d1.identical, "modified worlds must differ")
+	t.Assert(kernel.IsValidHex64(d1.failureId), "failure_id must be 64-char SHA-256 hex")
+	match d1.firstDifference {
+		.Some(fd) => {
+			t.Equal(fd.kind, .Json)
+			t.Equal(fd.path, "cfg.json")
+			t.Equal(fd.pointer, "/a~1b/c~0d")
+		}
+		.None => t.Fail("expected firstDifference")
+	}
+	// Verify deterministic failure_id across a separate copy directory.
+	let wB2 = root + "/world_b_clone"
+	t.AssertOk(CopyWorldIsolated(wB, wB2))
+	let d2 = t.AssertOk(DiffWorlds(wA, wB2))
+	t.Equal(d1.failureId, d2.failureId)
+
+	// Verify PNG diff ratio directly (1/16 = 0.0625).
+	let pd = t.AssertOk(DiffPngBytes(pngSame, pngDiff, 0.05))
+	t.Assert(!pd.identical, "0.0625 > 0.05 should fail")
+	t.Equal(pd.changedPixels, 1)
+	t.Equal(pd.totalPixels, 16)
+	let pdOk = t.AssertOk(DiffPngBytes(pngSame, pngDiff, 0.10))
+	t.Assert(pdOk.identical, "0.0625 <= 0.10 should pass")
+}
+
+@Test
+fun TestPinnedSpecInitAndAllTenInvariants(t: ^testing.Test) {
+	let root = t.TempDir()
+	// InitSpec creates starter spec + .sha256 and refuses overwrite.
+	let initDir = root + "/init_test"
+	let starter = t.AssertOk(InitSpec(initDir))
+	t.Assert(kernel.IsValidHex64(starter.sha256), "starter pin valid hex64")
+	t.Equal(t.AssertErr(InitSpec(initDir)).kind, .AlreadyExists)
+
+	// Mandatory pin check: fail-closed when missing or tampered.
+	let unpinnedPath = root + "/unpinned.oakspec"
+	t.AssertOk(fs.WriteText(unpinnedPath, #"{"version":"1","name":"x","invariants":[]}"#))
+	t.Equal(t.AssertErr(LoadPinnedSpec(unpinnedPath, .None)).kind, .VerifyFailed)
+	t.Equal(
+		t.AssertErr(LoadPinnedSpec(unpinnedPath, .Some("0000000000000000000000000000000000000000000000000000000000000000"))).kind,
+		.VerifyFailed,
+	)
+
+	// Build baseline & actual worlds exercising ALL 10 invariants!
+	let baseW = root + "/base_world"
+	let actW = root + "/act_world"
+	t.AssertOk(fs.EnsureDir(baseW))
+	t.AssertOk(fs.EnsureDir(actW))
+
+	let db3 = TestBuildSampleSqliteDb(true)
+	t.AssertOk(fs.WriteBytes(baseW + "/data.sqlite", db3.AsSlice()))
+	t.AssertOk(fs.WriteBytes(actW + "/data.sqlite", db3.AsSlice()))
+	t.AssertOk(fs.WriteText(baseW + "/state.json", #"{"status":"ready","count":3}"#))
+	t.AssertOk(fs.WriteText(actW + "/state.json", #"{"status":"ready","count":3}"#))
+	t.AssertOk(fs.WriteBytes(baseW + "/prefs.plist", TestBuildSampleBplist().AsSlice()))
+	t.AssertOk(fs.WriteBytes(actW + "/prefs.plist", TestBuildSampleBplist().AsSlice()))
+	let cassetteOk = #"{"exchanges":[{"method":"POST","path":"/pay","request_headers":{"Idempotency-Key":"k1"}},{"method":"POST","path":"/pay","request_headers":{"Idempotency-Key":"k2"}}]}"#
+	t.AssertOk(fs.WriteText(baseW + "/http_cassette.json", cassetteOk))
+	t.AssertOk(fs.WriteText(actW + "/http_cassette.json", cassetteOk))
+	let png1 = TestMakePngBytes(t, 4, 4, image.Color.Rgb(50u8, 60u8, 70u8), .None)
+	t.AssertOk(fs.WriteBytes(baseW + "/ui.png", png1.AsSlice()))
+	t.AssertOk(fs.WriteBytes(actW + "/ui.png", png1.AsSlice()))
+	let reqSha = kernel.Sha256Hex("hello".Bytes())
+	t.AssertOk(fs.WriteText(baseW + "/marker.txt", "hello"))
+	t.AssertOk(fs.WriteText(actW + "/marker.txt", "hello"))
+
+	let specText = "{\n" + #"  "version": "1",\#n"# + #"  "name": "all-ten",\#n"# + #"  "invariants": [\#n"# +
+		#"    {"id":"i1","kind":"sqlite_row_count","db":"data.sqlite","table":"items","equals":3},\#n"# +
+		#"    {"id":"i2","kind":"sqlite_query_assert","db":"data.sqlite","query":"SELECT SUM(qty) FROM items","equals":42001},\#n"# +
+		#"    {"id":"i3","kind":"sqlite_rows_preserved","db":"data.sqlite","table":"items"},\#n"# +
+		#"    {"id":"i4","kind":"json_field_equals","path":"state.json","pointer":"/status","expected":"ready"},\#n"# +
+		#"    {"id":"i5","kind":"prefs_preserved","path":"prefs.plist","keys":["active","count"]},\#n"# +
+		#"    {"id":"i6","kind":"http_at_most_once","path":"http_cassette.json","method":"POST","url_prefix":"/pay","idempotency_header":"idempotency-key","max_calls":1},\#n"# +
+		#"    {"id":"i7","kind":"world_converged"},\#n"# +
+		#"    {"id":"i8","kind":"file_exists","path":"marker.txt","sha256":""# + reqSha + "\"},\n" +
+		#"    {"id":"i9","kind":"file_absent","path":"forbidden.tmp"},\#n"# +
+		#"    {"id":"i10","kind":"png_max_diff_ratio","path":"ui.png","max_diff_ratio":0.05}\#n"# +
+		"  ]\n" + "}\n"
+	let specPath = root + "/all.oakspec"
+	let specSha = kernel.Sha256Hex(specText.Bytes())
+	t.AssertOk(fs.WriteText(specPath, specText))
+	t.AssertOk(fs.WriteText(specPath + ".sha256", specSha + "  all.oakspec\n"))
+
+	let pinned = t.AssertOk(LoadPinnedSpec(specPath, .None))
+	let passRep = t.AssertOk(EvaluateSpec(pinned, actW, .Some(baseW)))
+	t.Assert(passRep.passed, "all 10 invariants should pass")
+	t.Equal(passRep.passedCount, 10)
+	t.Equal(passRep.failedCount, 0)
+
+	// Break http_at_most_once (duplicate idempotency key) + file_absent + json_field_equals -> must fail with deterministic failureId.
+	let cassetteDup = #"{"exchanges":[{"method":"POST","path":"/pay","request_headers":{"Idempotency-Key":"k1"}},{"method":"POST","path":"/pay","request_headers":{"Idempotency-Key":"k1"}}]}"#
+	t.AssertOk(fs.WriteText(actW + "/http_cassette.json", cassetteDup))
+	t.AssertOk(fs.WriteText(actW + "/forbidden.tmp", "bad"))
+	t.AssertOk(fs.WriteText(actW + "/state.json", #"{"status":"broken","count":3}"#))
+	let failRep = t.AssertOk(EvaluateSpec(pinned, actW, .Some(baseW)))
+	t.Assert(!failRep.passed, "broken invariants should fail")
+	t.Assert(failRep.failedCount >= 4, "expected >=4 failures (json, http, world_converged, file_absent)")
+	t.Assert(kernel.IsValidHex64(failRep.failureId), "oracle failureId must be valid SHA-256")
+}
+
+@Test
+fun TestEquivDifferentialNative(t: ^testing.Test) {
+	let root = t.TempDir()
+	let baseW = root + "/base"
+	t.AssertOk(fs.EnsureDir(baseW))
+	t.AssertOk(fs.WriteText(baseW + "/state.json", #"{"v":0}"#))
+
+	// 1. Equivalent commands mutating $OAKBOX_WORLD using $OAKBOX_SEED.
+	let writeOk = CommandSpec{
+		program: "/bin/sh"
+		args: ["-c", #"printf '{"v":%s}' "$OAKBOX_SEED" > "$OAKBOX_WORLD/state.json""#]
+	}
+	let eqRes = t.AssertOk(RunEquiv(EquivConfig{
+		baseWorldDir: baseW
+		workRootDir: root + "/run_eq"
+		seed: 77
+		baselineCmd: writeOk
+		candidateCmd: writeOk
+	}))
+	t.Equal(eqRes.verdict, .Equivalent)
+	t.Equal(eqRes.baselineReceipt.exitCode, 0)
+	// Base world must remain completely untouched (isolated writable copies)!
+	t.Equal(t.AssertOk(fs.ReadText(baseW + "/state.json")), #"{"v":0}"#)
+
+	// 2. Baseline nonzero -> InvalidBaseline.
+	let failCmd = CommandSpec{ program: "/bin/sh"; args: ["-c", "exit 2"] }
+	let invRes = t.AssertOk(RunEquiv(EquivConfig{
+		baseWorldDir: baseW
+		workRootDir: root + "/run_inv"
+		seed: 77
+		baselineCmd: failCmd
+		candidateCmd: writeOk
+	}))
+	t.Equal(invRes.verdict, .InvalidBaseline)
+
+	// 3. Candidate nonzero -> Diff.
+	let candFail = t.AssertOk(RunEquiv(EquivConfig{
+		baseWorldDir: baseW
+		workRootDir: root + "/run_cfail"
+		seed: 77
+		baselineCmd: writeOk
+		candidateCmd: failCmd
+	}))
+	t.Equal(candFail.verdict, .Diff)
+	t.Assert(kernel.IsValidHex64(candFail.failureId), "candidate nonzero has failure_id")
+
+	// 4. Semantic world divergence -> Diff with pointer.
+	let writeDiff = CommandSpec{
+		program: "/bin/sh"
+		args: ["-c", #"printf '{"v":999}' > "$OAKBOX_WORLD/state.json""#]
+	}
+	let diffRes = t.AssertOk(RunEquiv(EquivConfig{
+		baseWorldDir: baseW
+		workRootDir: root + "/run_diff"
+		seed: 77
+		baselineCmd: writeOk
+		candidateCmd: writeDiff
+	}))
+	t.Equal(diffRes.verdict, .Diff)
+	t.Assert(kernel.IsValidHex64(diffRes.failureId), "semantic diff has failure_id")
+}
+
+@Test
+fun TestShrinkDdminOneMinimalRetriesAndSubprocess(t: ^testing.Test) {
+	// 1. In-process ddmin over 20-element trace where only pair {id:4, id:15} triggers failure.
+	let trace: List[json.Value] = []
+	var i: I64 = 0
+	for i < 20 {
+		let obj: Map[String, json.Value] = [:]
+		obj.Set("id", json.Value.Int(i))
+		trace.Push(json.Value.Obj(obj))
+		i += 1
+	}
+	let bugFid = kernel.Sha256Hex("bug-pair-4-15".Bytes())
+	let res = t.AssertOk(ShrinkTraceWithOracle(trace, ShrinkConfig{ retries: 3; maxProbes: 500 }) { cand =>
+		var has4 = false
+		var has15 = false
+		for item in cand {
+			let id = item.GetInt("id") ?? -1
+			if id == 4 {
+				has4 = true
+			}
+			if id == 15 {
+				has15 = true
+			}
+		}
+		if has4 && has15 {
+			.Ok(ProbeResult{ failed: true; failureId: bugFid })
+		} else {
+			.Ok(ProbeResult{ failed: false })
+		}
+	})
+	t.Assert(res.isOneMinimal, "result must be proven 1-minimal")
+	t.Equal(res.minimizedLen, 2)
+	t.Equal(res.minimizedTrace[0].GetInt("id") ?? -1, 4)
+	t.Equal(res.minimizedTrace[1].GetInt("id") ?? -1, 15)
+	t.Equal(res.targetFailureId, bugFid)
+
+	// Reject out-of-range retries.
+	t.Equal(
+		t.AssertErr(ShrinkTraceWithOracle(trace, ShrinkConfig{ retries: 0 }) { _ =>
+			.Ok(ProbeResult{ failed: false })
+		}).kind,
+		.InvalidInput,
+	)
+	t.Equal(
+		t.AssertErr(ShrinkTraceWithOracle(trace, ShrinkConfig{ retries: 11 }) { _ =>
+			.Ok(ProbeResult{ failed: false })
+		}).kind,
+		.InvalidInput,
+	)
+
+	// Flaky failure_id rejected across retries=2.
+	let callBox: List[I64] = [0]
+	let flakyErr = t.AssertErr(ShrinkTraceWithOracle(trace, ShrinkConfig{ retries: 2 }) { _ =>
+		let n = callBox[0] + 1
+		callBox.Set(0, n)
+		.Ok(ProbeResult{
+			failed: true
+			failureId: kernel.Sha256Hex(("flaky-" + n.ToString()).Bytes())
+		})
+	})
+	t.Equal(flakyErr.kind, .VerifyFailed)
+
+	// 2. Real subprocess ShrinkTrace verifying OAKBOX_TRACE + stdin piping!
+	let root = t.TempDir()
+	let traceFile = root + "/trace.json"
+	t.AssertOk(fs.WriteText(traceFile, #"["a","b","BOOM","c","d"]"#))
+	let subRes = t.AssertOk(ShrinkTrace(ShrinkConfig{
+		workRootDir: root + "/work"
+		tracePath: traceFile
+		retries: 2
+		command: CommandSpec{
+			program: "/bin/sh"
+			args: [
+				"-c",
+				#"inp=$(cat); f=$(cat "$OAKBOX_TRACE"); if [ "$inp" != "$f" ]; then exit 9; fi; case "$inp" in *BOOM*) echo boom >&2; exit 1;; esac; exit 0"#,
+			]
+		}
+	}))
+	t.Assert(subRes.isOneMinimal, "subprocess shrink must prove 1-minimality")
+	t.Equal(subRes.minimizedLen, 1)
+	t.Equal(subRes.minimizedJson, #"["BOOM"]"#)
+}
+
+@Test
+fun TestBisectExactRangeAndInconclusive(t: ^testing.Test) {
+	let root = t.TempDir()
+	let specPath = root + "/bisect.oakspec"
+	let specText = #"{"version":"1","name":"b","invariants":[{"id":"ok","kind":"file_exists","path":"ok.txt"}]}"#
+	let specSha = kernel.Sha256Hex(specText.Bytes())
+	t.AssertOk(fs.WriteText(specPath, specText))
+	t.AssertOk(fs.WriteText(specPath + ".sha256", specSha + "\n"))
+	let spec = t.AssertOk(LoadPinnedSpec(specPath, .None))
+
+	let cpSha = kernel.Sha256Hex("checkpoint-0".Bytes())
+	let revsJson = StringBuilder.WithCapacity(512)
+	revsJson.Append(#"{"checkpoint_sha256":""# + cpSha + #"","spec_sha256":""# + specSha + #"","revisions":["#)
+	var r: I64 = 0
+	for r < 8 {
+		if r > 0 {
+			revsJson.Append(",")
+		}
+		let wDir = root + "/rev_" + r.ToString()
+		t.AssertOk(fs.EnsureDir(wDir))
+		if r < 5 {
+			t.AssertOk(fs.WriteText(wDir + "/ok.txt", "good"))
+		}
+		let artSha = kernel.Sha256Hex(("art-" + r.ToString()).Bytes())
+		revsJson.Append(#"{"id":"r"# + r.ToString() + #"","artifact_sha256":""# + artSha + #"","world":""# + wDir + "\"}")
+		r += 1
+	}
+	revsJson.Append("]}")
+	let histPath = root + "/history.json"
+	let histStr = revsJson.Build()
+	let histSha = kernel.Sha256Hex(histStr.Bytes())
+	t.AssertOk(fs.WriteText(histPath, histStr))
+	t.AssertOk(fs.WriteText(histPath + ".sha256", histSha + "\n"))
+
+	let hist = t.AssertOk(LoadPinnedHistory(histPath, .None))
+	// 1. Exact verdict via real world directories (r4 passes, r5 fails).
+	let exactRes = t.AssertOk(BisectHistory(hist, spec, .None))
+	t.Equal(exactRes.verdict, .Exact)
+	t.Equal(exactRes.lastGoodIndex, 4)
+	t.Equal(exactRes.firstBadIndex, 5)
+	t.Assert(kernel.IsValidHex64(exactRes.failureId), "exact verdict includes failureId")
+
+	// 2. Range verdict when intermediate revisions r3..r4 are inconclusive.
+	let fid = kernel.Sha256Hex("regression-x".Bytes())
+	let rangeRes = t.AssertOk(BisectHistoryWithEval(hist, spec) { rev =>
+		if rev.id == "r0" || rev.id == "r1" || rev.id == "r2" {
+			.Ok(.Pass)
+		} else if rev.id == "r3" || rev.id == "r4" {
+			.Ok(.Inconclusive("build skipped"))
+		} else {
+			.Ok(.Fail(fid))
+		}
+	})
+	t.Equal(rangeRes.verdict, .Range)
+	t.Equal(rangeRes.lastGoodIndex, 2)
+	t.Equal(rangeRes.firstBadIndex, 5)
+	t.Equal(rangeRes.suspectRevisions.Len(), 3)
+
+	// 3. Inconclusive verdict when boundary recheck flips (flaky r5).
+	let flips: List[I64] = [0]
+	let incRes = t.AssertOk(BisectHistoryWithEval(hist, spec) { rev =>
+		if rev.id == "r7" {
+			return .Ok(.Fail(fid))
+		}
+		if rev.id == "r5" {
+			let c = flips[0] + 1
+			flips.Set(0, c)
+			if c == 1 {
+				return .Ok(.Fail(fid))
+			}
+			return .Ok(.Pass)
+		}
+		if rev.id == "r6" {
+			return .Ok(.Fail(fid))
+		}
+		.Ok(.Pass)
+	})
+	t.Equal(incRes.verdict, .Inconclusive)
+}

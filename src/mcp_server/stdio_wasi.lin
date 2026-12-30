@@ -1,0 +1,8 @@
+@file:When(!BuildTarget.HAS_PROCESS)
+
+import mcp
+import oakbox.world
+
+fun PlatServeStdio(_server: mcp.McpServer) -> Unit ! world.OakError {
+	.Err(world.OakError.New(.Unsupported, "oakbox mcp stdio requires BuildTarget.HAS_PROCESS"))
+}

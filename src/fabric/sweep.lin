@@ -1,0 +1,298 @@
+//! Visual & accessibility matrix sweep (`devices × postures × appearances × locales`),
+//! PNG diff / non-blank check via `lin-community/image`, accessibility JSON audit, and
+//! self-contained offline HTML report (`oakbox.fabric`, zero CDN).
+
+import image
+import oakbox.world
+import std.json
+import std.strings
+
+/// Single cell coordinate in a visual/accessibility matrix sweep.
+pub struct SweepCell {
+	pub device: String
+	pub posture: String
+	pub appearance: String
+	pub locale: String
+}
+
+def SweepCell {
+	/// Returns the deterministic identifier `<device>/<posture>/<appearance>/<locale>`.
+	pub fun Key(self) -> String {
+		self.device + "/" + self.posture + "/" + self.appearance + "/" + self.locale
+	}
+}
+
+/// Summary of comparing two PNG byte buffers via `lin-community/image`.
+pub struct PngCheckSummary {
+	pub width: I64
+	pub height: I64
+	pub nonBlank: Bool
+	pub distinctSamples: I64
+	pub changedPixels: I64
+	pub totalPixels: I64
+	pub changedRatio: F64
+}
+
+/// Single accessibility audit finding emitted by `AuditAccessibilityJson`.
+pub struct A11yFinding {
+	pub nodePath: String
+	pub role: String
+	pub issue: String
+}
+
+/// Result of evaluating a single sweep cell.
+pub struct SweepCellResult {
+	pub cell: SweepCell
+	pub ok: Bool
+	pub png: PngCheckSummary
+	pub a11yFindings: List[A11yFinding]
+	pub note: String = ""
+}
+
+/// Full visual/accessibility sweep report across the expanded matrix.
+pub struct SweepReport {
+	pub name: String
+	pub generatedAtMs: I64
+	pub totalCells: I64
+	pub passedCells: I64
+	pub failedCells: I64
+	pub results: List[SweepCellResult]
+}
+
+/// Expands `devices × postures × appearances × locales` into deterministic matrix coordinates.
+pub fun ExpandSweepMatrix(spec: FabricSweepSpec) -> List[SweepCell] {
+	let out: List[SweepCell] = []
+	for d in spec.devices {
+		for p in spec.postures {
+			for a in spec.appearances {
+				for l in spec.locales {
+					out.Push(SweepCell{
+						device: d
+						posture: p
+						appearance: a
+						locale: l
+					})
+				}
+			}
+		}
+	}
+	out
+}
+
+/// Decodes a PNG and checks that it is non-blank (contains more than one unique RGBA color).
+pub fun CheckPngNonBlank(pngBytes: List[U8]) -> PngCheckSummary ! world.OakError {
+	let img = match image.DecodePng(pngBytes) {
+		.Ok(im) => im
+		.Err(e) => return .Err(world.OakError.New(.InvalidInput, "PNG decode failed: " + e))
+	}
+	let total = img.width * img.height
+	if total <= 0 || img.pixels.Len() < total * 4 {
+		return .Ok(PngCheckSummary{
+			width: img.width
+			height: img.height
+			nonBlank: false
+			distinctSamples: 0
+			changedPixels: 0
+			totalPixels: total
+			changedRatio: 0.0
+		})
+	}
+	let r0 = img.pixels[0]
+	let g0 = img.pixels[1]
+	let b0 = img.pixels[2]
+	let a0 = img.pixels[3]
+	var distinct: I64 = 1
+	var i: I64 = 1
+	for i < total {
+		let off = i * 4
+		if img.pixels[off] != r0 || img.pixels[off + 1] != g0 || img.pixels[off + 2] != b0 ||
+				img.pixels[off + 3] != a0 {
+			distinct += 1
+			if distinct >= 16 {
+				break
+			}
+		}
+		i += 1
+	}
+	.Ok(PngCheckSummary{
+		width: img.width
+		height: img.height
+		nonBlank: distinct > 1
+		distinctSamples: distinct
+		changedPixels: 0
+		totalPixels: total
+		changedRatio: 0.0
+	})
+}
+
+/// Diffs two PNG byte buffers pixel-by-pixel via `lin-community/image`.
+pub fun ComparePngBuffers(baselinePng: List[U8], actualPng: List[U8]) -> PngCheckSummary ! world.OakError {
+	let baseImg = match image.DecodePng(baselinePng) {
+		.Ok(im) => im
+		.Err(e) => return .Err(world.OakError.New(.InvalidInput, "baseline PNG decode failed: " + e))
+	}
+	let actImg = match image.DecodePng(actualPng) {
+		.Ok(im) => im
+		.Err(e) => return .Err(world.OakError.New(.InvalidInput, "actual PNG decode failed: " + e))
+	}
+	let nonBlankSummary = try CheckPngNonBlank(actualPng)
+	if baseImg.width != actImg.width || baseImg.height != actImg.height {
+		return .Ok(PngCheckSummary{
+			width: actImg.width
+			height: actImg.height
+			nonBlank: nonBlankSummary.nonBlank
+			distinctSamples: nonBlankSummary.distinctSamples
+			changedPixels: actImg.width * actImg.height
+			totalPixels: actImg.width * actImg.height
+			changedRatio: 1.0
+		})
+	}
+	let total = actImg.width * actImg.height
+	var changed: I64 = 0
+	var i: I64 = 0
+	for i < total {
+		let off = i * 4
+		if baseImg.pixels[off] != actImg.pixels[off] ||
+				baseImg.pixels[off + 1] != actImg.pixels[off + 1] ||
+				baseImg.pixels[off + 2] != actImg.pixels[off + 2] ||
+				baseImg.pixels[off + 3] != actImg.pixels[off + 3] {
+			changed += 1
+		}
+		i += 1
+	}
+	let ratio = if total > 0 {
+		changed as F64 / total as F64
+	} else {
+		0.0
+	}
+	.Ok(PngCheckSummary{
+		width: actImg.width
+		height: actImg.height
+		nonBlank: nonBlankSummary.nonBlank
+		distinctSamples: nonBlankSummary.distinctSamples
+		changedPixels: changed
+		totalPixels: total
+		changedRatio: ratio
+	})
+}
+
+/// Audits an accessibility JSON tree for interactive controls missing labels or zero bounds.
+pub fun AuditAccessibilityJson(a11yJson: String) -> List[A11yFinding] ! world.OakError {
+	let trimmed = a11yJson.Trim()
+	if trimmed.Len() == 0 {
+		return .Ok([])
+	}
+	let root = match json.Parse(trimmed) {
+		.Ok(v) => v
+		.Err(e) => return .Err(world.OakError.New(.JsonError, "a11y JSON parse failed: " + e.ToString()))
+	}
+	let findings: List[A11yFinding] = []
+	AuditA11yNode(root, "$", findings)
+	.Ok(findings)
+}
+
+fun AuditA11yNode(node: json.Value, path: String, findings: List[A11yFinding]) {
+	let role = (node.GetStr("role") ?? "").Trim().ToAsciiLower()
+	let label = (node.GetStr("label") ?? "").Trim()
+	let interactive = role == "button" || role == "link" || role == "checkbox" || role == "textbox" ||
+		role == "switch" || role == "tab"
+	if interactive && label.Len() == 0 {
+		findings.Push(A11yFinding{ nodePath: path; role: role; issue: "missing accessible label" })
+	}
+	match node.GetInt("width") {
+		.Some(w) => {
+			if interactive && w <= 0 {
+				findings.Push(A11yFinding{ nodePath: path; role: role; issue: "zero or negative width" })
+			}
+		}
+		.None => {}
+	}
+	match node.GetInt("height") {
+		.Some(h) => {
+			if interactive && h <= 0 {
+				findings.Push(A11yFinding{ nodePath: path; role: role; issue: "zero or negative height" })
+			}
+		}
+		.None => {}
+	}
+	match node.GetArr("children") {
+		.Some(kids) => {
+			var idx: I64 = 0
+			for child in kids {
+				AuditA11yNode(child, path + ".children[" + idx.ToString() + "]", findings)
+				idx += 1
+			}
+		}
+		.None => {}
+	}
+}
+
+/// Evaluates a visual & accessibility sweep report from captured cell artifacts.
+pub fun EvaluateSweep(name: String, generatedAtMs: I64, results: List[SweepCellResult]) -> SweepReport {
+	var passed: I64 = 0
+	var failed: I64 = 0
+	for r in results {
+		if r.ok {
+			passed += 1
+		} else {
+			failed += 1
+		}
+	}
+	SweepReport{
+		name: name
+		generatedAtMs: generatedAtMs
+		totalCells: results.Len()
+		passedCells: passed
+		failedCells: failed
+		results: results
+	}
+}
+
+/// Renders a **self-contained offline HTML visual sweep report** (zero CDN, zero external links).
+pub fun RenderSweepHtml(report: SweepReport) -> String {
+	let sb = StringBuilder.WithCapacity(2048)
+	sb.Append("""
+		<!doctype html>
+		<html lang="en">
+		<head>
+		<meta charset="utf-8">
+
+		""")
+	sb.Append("<title>oakbox visual sweep: " + EscapeHtml(report.name) + "</title>\n")
+	sb.Append("<style>\n")
+	sb.Append("body{font-family:system-ui,-apple-system,sans-serif;margin:24px;background:#0f172a;color:#e2e8f0;}\n")
+	sb.Append("h1{font-size:20px;margin:0 0 8px 0;}\n")
+	sb.Append(".meta{color:#94a3b8;font-size:13px;margin-bottom:16px;}\n")
+	sb.Append("table{width:100%;border-collapse:collapse;background:#1e293b;border-radius:8px;overflow:hidden;}\n")
+	sb.Append("th,td{padding:10px 12px;border-bottom:1px solid #334155;text-align:left;font-size:13px;}\n")
+	sb.Append("th{background:#0f172a;color:#cbd5e1;}\n")
+	sb.Append(".ok{color:#34d399;font-weight:600;}\n.fail{color:#f87171;font-weight:600;}\n")
+	sb.Append("</style>\n</head>\n<body>\n")
+	sb.Append("<h1>oakbox Sweep Report: " + EscapeHtml(report.name) + "</h1>\n")
+	sb.Append(#"<div class="meta">Total: "# + report.totalCells.ToString() + " | Passed: " +
+		report.passedCells.ToString() + " | Failed: " + report.failedCells.ToString() +
+		" | Timestamp(ms): " + report.generatedAtMs.ToString() + "</div>\n")
+	sb.Append("<table><thead><tr><th>Cell</th><th>Status</th><th>Size</th><th>Non-Blank</th><th>Diff Ratio</th><th>A11y Issues</th><th>Note</th></tr></thead><tbody>\n")
+	for r in report.results {
+		let cls = if r.ok { "ok" } else { "fail" }
+		let label = if r.ok { "PASS" } else { "FAIL" }
+		let blankStr = if r.png.nonBlank { "yes" } else { "no" }
+		sb.Append("<tr><td>" + EscapeHtml(r.cell.Key()) + "</td>")
+		sb.Append("<td class=\"" + cls + "\">" + label + "</td>")
+		sb.Append("<td>" + r.png.width.ToString() + "x" + r.png.height.ToString() + "</td>")
+		sb.Append("<td>" + blankStr + "</td>")
+		sb.Append("<td>" + r.png.changedRatio.ToString() + "</td>")
+		sb.Append("<td>" + r.a11yFindings.Len().ToString() + "</td>")
+		sb.Append("<td>" + EscapeHtml(r.note) + "</td></tr>\n")
+	}
+	sb.Append("</tbody></table>\n</body>\n</html>\n")
+	sb.Build()
+}
+
+fun EscapeHtml(s: String) -> String {
+	s.Replace("&", "&amp;")
+		.Replace("<", "&lt;")
+		.Replace(">", "&gt;")
+		.Replace("\"", "&quot;")
+		.Replace("'", "&#39;")
+}

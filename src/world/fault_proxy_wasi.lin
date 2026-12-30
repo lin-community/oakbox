@@ -1,0 +1,55 @@
+//! Non-threaded / `wasm32-wasi` fallback backend for `fault_proxy.lin`.
+//! Returns typed `OakErrorKind.Unsupported` when live TCP sockets/threads are unavailable.
+
+@file:When(!BuildTarget.HAS_THREADS)
+
+struct ProxyHandle {
+	port: U16 = 0u16
+}
+
+struct RelayHandle {
+	port: U16 = 0u16
+}
+
+struct ReplayHandle {
+	port: U16 = 0u16
+}
+
+fun PlatProxyPort(h: ProxyHandle) -> U16 {
+	h.port
+}
+
+fun PlatProxyAddr(_h: ProxyHandle) -> String {
+	"127.0.0.1:0"
+}
+
+fun PlatStopProxy(var _h: ProxyHandle) {}
+
+fun PlatRelayPort(h: RelayHandle) -> U16 {
+	h.port
+}
+
+fun PlatStopRelay(var _h: RelayHandle) {}
+
+fun PlatReplayPort(h: ReplayHandle) -> U16 {
+	h.port
+}
+
+fun PlatStopReplay(var _h: ReplayHandle) {}
+
+fun PlatStartProxy(cfg: ProxyConfig, _engine: FaultEngine, _recorder: ?CassetteRecorder) -> ProxyHandle ! OakError {
+	_ = try ValidateLoopbackHost(cfg.listenHost)
+	_ = try ValidateLoopbackTarget(cfg.upstreamHost, cfg.upstreamPort)
+	.Err(OakError.New(.Unsupported, "FaultProxy requires threaded networking (BuildTarget.HAS_THREADS)"))
+}
+
+fun PlatStartTcp(cfg: TcpRelayConfig, _engine: FaultEngine) -> RelayHandle ! OakError {
+	_ = try ValidateLoopbackHost(cfg.listenHost)
+	_ = try ValidateLoopbackTarget(cfg.upstreamHost, cfg.upstreamPort)
+	.Err(OakError.New(.Unsupported, "StartTcp requires threaded networking (BuildTarget.HAS_THREADS)"))
+}
+
+fun PlatStartReplay(cfg: ReplayConfig, _matcher: CassetteMatcher) -> ReplayHandle ! OakError {
+	_ = try ValidateLoopbackHost(cfg.listenHost)
+	.Err(OakError.New(.Unsupported, "StartReplay requires threaded networking (BuildTarget.HAS_THREADS)"))
+}

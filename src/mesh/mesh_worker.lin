@@ -1,0 +1,145 @@
+//! Public outbound-polling mesh worker client API (`oakbox.mesh`, zero inbound ports).
+
+import oakbox.world
+
+/// Configuration for an outbound-polling mesh worker client.
+pub struct MeshWorkerConfig {
+	pub brokerOrigin: String
+	pub nodeId: String
+	pub bearerToken: String
+	pub loopbackOnly: Bool = true
+	pub ioTimeoutMs: I64 = 5000
+}
+
+/// Captured HTTP response returned by `MeshWorkerClient` calls.
+pub struct WorkerHttpReply {
+	pub status: I64
+	pub etag: String
+	pub contentType: String
+	pub body: List[U8]
+}
+
+/// Outbound-only HTTP/1.1 polling client (opens zero inbound listening sockets).
+pub struct MeshWorkerClient {
+	pub config: MeshWorkerConfig
+	host: String
+	port: U16
+}
+
+def MeshWorkerClient {
+	/// Constructs a validated `MeshWorkerClient` targeting `cfg.brokerOrigin`.
+	pub fun New(cfg: MeshWorkerConfig) -> MeshWorkerClient ! world.OakError {
+		let hp = try ValidateBrokerOrigin(cfg.brokerOrigin, cfg.loopbackOnly)
+		if cfg.nodeId.Trim().Len() == 0 {
+			return .Err(world.OakError.New(.InvalidInput, "worker nodeId cannot be empty"))
+		}
+		.Ok(MeshWorkerClient{ config: cfg; host: hp.0; port: hp.1 })
+	}
+
+	/// Redeems a one-time join code against `POST /api/join` (no inbound port required).
+	pub fun JoinWithCode(self, joinCode: String, workerToken: String) -> WorkerHttpReply ! world.OakError {
+		let body = #"{"code":""# + EscJson(joinCode) + #"","node_id":""# + EscJson(self.config.nodeId) +
+			#"","worker_token":""# + EscJson(workerToken) + "\"}"
+		PlatWorkerRequest(
+			self.host,
+			self.port,
+			"POST",
+			"/api/join",
+			"",
+			"",
+			"application/json",
+			body.Bytes(),
+			self.config.ioTimeoutMs,
+		)
+	}
+
+	/// Polls `POST /api/worker/lease` for the next available job.
+	pub fun PollNextJob(self) -> WorkerHttpReply ! world.OakError {
+		let body = #"{"node_id":""# + EscJson(self.config.nodeId) + "\"}"
+		PlatWorkerRequest(
+			self.host,
+			self.port,
+			"POST",
+			"/api/worker/lease",
+			self.config.bearerToken,
+			"",
+			"application/json",
+			body.Bytes(),
+			self.config.ioTimeoutMs,
+		)
+	}
+
+	/// Reports completion or failure of a leased job to `POST /api/worker/complete`.
+	pub fun SubmitResult(self, result: MeshJobResult) -> WorkerHttpReply ! world.OakError {
+		let body = EncodeJobResult(result)
+		PlatWorkerRequest(
+			self.host,
+			self.port,
+			"POST",
+			"/api/worker/complete",
+			self.config.bearerToken,
+			"",
+			"application/json",
+			body.Bytes(),
+			self.config.ioTimeoutMs,
+		)
+	}
+
+	/// Uploads frame bytes to `POST /api/worker/frame` and returns the broker's RFC 9110 `ETag`.
+	pub fun UploadFrame(self, contentType: String, data: Slice[U8]) -> WorkerHttpReply ! world.OakError {
+		PlatWorkerRequest(
+			self.host,
+			self.port,
+			"POST",
+			"/api/worker/frame",
+			self.config.bearerToken,
+			"",
+			contentType,
+			data,
+			self.config.ioTimeoutMs,
+		)
+	}
+
+	/// Issues an authenticated conditional `GET` or `HEAD /api/worker/frame` with optional `If-None-Match`.
+	pub fun FetchFrame(self, headOnly: Bool, ifNoneMatch: String) -> WorkerHttpReply ! world.OakError {
+		let method = if headOnly { "HEAD" } else { "GET" }
+		PlatWorkerRequest(
+			self.host,
+			self.port,
+			method,
+			"/api/worker/frame",
+			self.config.bearerToken,
+			ifNoneMatch,
+			"",
+			"".Bytes(),
+			self.config.ioTimeoutMs,
+		)
+	}
+
+	/// Issues an authenticated raw HTTP request to `path` on the configured broker.
+	pub fun RawRequest(
+		self,
+		method: String,
+		path: String,
+		bearerToken: String,
+		ifNoneMatch: String,
+		contentType: String,
+		body: Slice[U8],
+	) -> WorkerHttpReply ! world.OakError {
+		PlatWorkerRequest(
+			self.host,
+			self.port,
+			method,
+			path,
+			bearerToken,
+			ifNoneMatch,
+			contentType,
+			body,
+			self.config.ioTimeoutMs,
+		)
+	}
+}
+
+fun EscJson(s: String) -> String {
+	s.Replace("\\", #"\\"#).Replace("\"", #"\""#)
+}

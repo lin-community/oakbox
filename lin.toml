@@ -1,0 +1,23 @@
+[package]
+name = "oakbox"
+version = "0.1.0"
+lin = ">=0.22.0-rc.2"
+entry = "src"
+description = "100% Pure-Lin deterministic verification sandbox library (simbox parity): kernel routing/lease/grant/manifest, BLAKE3+SHA-256 world snapshots, multi-world atomic cuts, SQLite WAL crash plans, HTTP/TCP fault proxy, cassette replay, and QMP RR ledger."
+description_zh = "100% 纯 Lin 实现的确定性验证沙盒库（完整对标 simbox）：内核路由/租约/授权/清单、BLAKE3+SHA-256 世界快照、多世界原子切分、SQLite WAL 崩溃计划、HTTP/TCP 故障代理、磁带录制回放与 QMP RR 账本。"
+license = "Apache-2.0"
+
+[[bin]]
+name = "oakbox"
+entry = "cmd/oakbox"
+
+[dependencies]
+"lin-community/blake3" = ">=0.1.5"
+"lin-community/mcp" = ">=0.1.6"
+smart_http = { pkg = "lin-community/smart-http", version = ">=0.2.2" }
+"lin-community/image" = ">=0.2.6"
+"lin-community/toml" = ">=0.2.3"
+"lin-community/yaml" = ">=0.2.3"
+"lin-community/xml" = ">=0.1.5"
+"lin-community/tar" = ">=0.2.3"
+"lin-community/gzip" = ">=0.3.4"

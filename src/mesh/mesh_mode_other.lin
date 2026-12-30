@@ -1,0 +1,3 @@
+@file:When(!(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS && BuildTarget.OS != .Windows))
+
+fun RestrictMeshMode0600(_path: String) {}

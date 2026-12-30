@@ -1,0 +1,317 @@
+//! Wire schemas, JSON codecs, and SSRF/origin validation for `oakbox.mesh` (M8).
+
+import oakbox.kernel
+import oakbox.world
+import std.json
+import std.strings
+
+/// Minimum allowed length for broker Bearer tokens when `devEphemeral` is `false`.
+pub const MIN_BROKER_TOKEN_LEN: I64 = 24
+
+/// Maximum default bounded job queue capacity.
+pub const DEFAULT_MAX_JOB_QUEUE: I64 = 256
+
+/// Default lease TTL for mesh jobs in milliseconds (60 seconds).
+pub const DEFAULT_JOB_LEASE_TTL_MS: I64 = 60_000
+
+/// Job lifecycle status within the mesh broker.
+pub enum MeshJobState {
+	Queued
+	Leased
+	Completed
+	Failed
+}
+
+def MeshJobState {
+	/// Returns the canonical lowercase status string.
+	pub fun Name(self) -> String {
+		match self {
+			.Queued => "queued"
+			.Leased => "leased"
+			.Completed => "completed"
+			.Failed => "failed"
+		}
+	}
+
+	/// Parses a canonical status string.
+	pub fun Parse(s: String) -> ?MeshJobState {
+		match s.Trim().ToAsciiLower() {
+			"queued" => .Some(.Queued)
+			"leased" => .Some(.Leased)
+			"completed" => .Some(.Completed)
+			"failed" => .Some(.Failed)
+			_ => .None
+		}
+	}
+}
+
+def MeshJobState: Eq {
+	pub fun Eq(self, other: MeshJobState) -> Bool {
+		self.Name() == other.Name()
+	}
+}
+
+/// Wire request to enqueue a remote execution job on the mesh broker.
+pub struct MeshJobRequest {
+	pub jobId: String
+	pub step: String
+	pub target: String
+	pub payloadJson: String = "{}"
+}
+
+/// Wire result reported by a worker upon completing or failing a leased job.
+pub struct MeshJobResult {
+	pub jobId: String
+	pub nodeId: String
+	pub leaseGeneration: I64
+	pub ok: Bool
+	pub outputJson: String = "{}"
+	pub errorMessage: String = ""
+}
+
+/// Broker-internal tracked job record.
+pub struct MeshJobRecord {
+	pub request: MeshJobRequest
+	pub state: MeshJobState
+	pub leasedBy: String = ""
+	pub leaseGeneration: I64 = 0
+	pub leaseExpiresAtMs: I64 = 0
+	pub result: ?MeshJobResult = .None
+}
+
+/// Digest-only persisted node registration record (`0600` store; zero plaintext tokens).
+pub struct MeshNodeRecord {
+	pub nodeId: String
+	pub tokenDigestHex: String
+	pub provenance: String
+	pub registeredAtMs: I64
+	pub lastSeenAtMs: I64
+}
+
+/// One-time join code metadata (stores ONLY digest of the join code).
+pub struct MeshJoinCodeRecord {
+	pub codeId: String
+	pub codeDigestHex: String
+	pub provenance: String
+	pub expiresAtMs: I64
+	pub used: Bool = false
+}
+
+/// Current authenticated frame snapshot served via conditional `GET`/`HEAD /api/worker/frame`.
+pub struct MeshFrameSnapshot {
+	pub contentType: String = "application/octet-stream"
+	pub etag: String = ""
+	pub updatedAtMs: I64 = 0
+	pub data: List[U8] = []
+}
+
+/// Computes a strong quoted RFC 9110 `ETag` from raw frame bytes using BLAKE3.
+pub fun ComputeFrameEtag(data: Slice[U8]) -> String {
+	"\"" + kernel.Blake3Hex(data) + "\""
+}
+
+/// Evaluates an RFC 9110 `If-None-Match` header against a strong quoted `etag`.
+pub fun EtagMatchesIfNoneMatch(ifNoneMatch: String, etag: String) -> Bool {
+	let raw = ifNoneMatch.Trim()
+	if raw.Len() == 0 || etag.Len() == 0 {
+		return false
+	}
+	if raw == "*" {
+		return true
+	}
+	for part in raw.Split(",") {
+		let cand = part.Trim()
+		if cand == etag {
+			return true
+		}
+		if cand.StartsWith("W/") && String.FromBytes(cand.Bytes()[2..cand.Len()]).Trim() == etag {
+			return true
+		}
+	}
+	false
+}
+
+/// Validates a broker origin URL against SSRF rules: only `http://` or `https://`,
+/// and enforces loopback hosts (`127.0.0.1`, `localhost`, `::1`) when `loopbackOnly` is `true`.
+pub fun ValidateBrokerOrigin(origin: String, loopbackOnly: Bool) -> struct(String, U16) ! world.OakError {
+	let trimmed = origin.Trim()
+	let isHttp = trimmed.StartsWith("http://")
+	let isHttps = trimmed.StartsWith("https://")
+	if !isHttp && !isHttps {
+		return .Err(world.OakError.New(.SsrfBlocked, "broker origin must use http:// or https://"))
+	}
+	let schemeLen = if isHttp { 7 } else { 8 }
+	let rest = String.FromBytes(trimmed.Bytes()[schemeLen..trimmed.Len()])
+	let hostPort = match rest.IndexOf("/") {
+		.Some(idx) => String.FromBytes(rest.Bytes()[0..idx])
+		.None => rest
+	}
+	if hostPort.Len() == 0 || hostPort.Contains("@") {
+		return .Err(world.OakError.New(.SsrfBlocked, "invalid broker origin authority"))
+	}
+	var host = hostPort
+	var port: U16 = if isHttps { 443u16 } else { 80u16 }
+	if hostPort.StartsWith("[") {
+		let closeIdx = match hostPort.IndexOf("]") {
+			.Some(i) => i
+			.None => return .Err(world.OakError.New(.SsrfBlocked, "unclosed IPv6 literal in origin"))
+		}
+		host = String.FromBytes(hostPort.Bytes()[1..closeIdx])
+		if closeIdx + 1 < hostPort.Len() {
+			if hostPort.ByteAt(closeIdx + 1) != b':' {
+				return .Err(world.OakError.New(.SsrfBlocked, "malformed IPv6 host:port"))
+			}
+			let portStr = String.FromBytes(hostPort.Bytes()[closeIdx + 2..hostPort.Len()])
+			port = try ParsePort(portStr)
+		}
+	} else {
+		match hostPort.LastIndexOf(":") {
+			.Some(colon) => {
+				host = String.FromBytes(hostPort.Bytes()[0..colon])
+				let portStr = String.FromBytes(hostPort.Bytes()[colon + 1..hostPort.Len()])
+				port = try ParsePort(portStr)
+			}
+			.None => {}
+		}
+	}
+	if loopbackOnly {
+		_ = try world.ValidateLoopbackTarget(host, port)
+	}
+	if host.Trim().Len() == 0 {
+		return .Err(world.OakError.New(.SsrfBlocked, "empty host in broker origin"))
+	}
+	.Ok(.(host.Trim().ToAsciiLower(), port))
+}
+
+/// Validates a broker Bearer token fail-closed (minimum 24 bytes, non-repetitive/non-trivial).
+pub fun ValidateBrokerToken(token: String) -> Unit ! world.OakError {
+	let t = token.Trim()
+	if t.Len() < MIN_BROKER_TOKEN_LEN {
+		return .Err(world.OakError.New(
+			.InvalidInput,
+			"broker bearer token must be at least " + MIN_BROKER_TOKEN_LEN.ToString() +
+				" bytes (or set devEphemeral=true)",
+		))
+	}
+	let first = t.ByteAt(0)
+	var allSame = true
+	var i: I64 = 1
+	for i < t.Len() {
+		if t.ByteAt(i) != first {
+			allSame = false
+			break
+		}
+		i += 1
+	}
+	if allSame {
+		return .Err(world.OakError.New(.InvalidInput, "broker bearer token is trivially weak"))
+	}
+	let lower = t.ToAsciiLower()
+	if lower.Contains("changeme") || lower.Contains("password") || lower.Contains("12345678") {
+		return .Err(world.OakError.New(.InvalidInput, "broker bearer token rejected as weak/placeholder"))
+	}
+	.Ok(.())
+}
+
+/// Encodes `MeshJobRequest` into canonical JSON.
+pub fun EncodeJobRequest(req: MeshJobRequest) -> String {
+	let obj: Map[String, json.Value] = [:]
+	obj.Set("job_id", json.Value.Str(req.jobId))
+	obj.Set("step", json.Value.Str(req.step))
+	obj.Set("target", json.Value.Str(req.target))
+	obj.Set("payload_json", json.Value.Str(req.payloadJson))
+	kernel.CanonicalJsonString(json.Value.Obj(obj))
+}
+
+/// Decodes `MeshJobRequest` from JSON.
+pub fun DecodeJobRequest(raw: String) -> MeshJobRequest ! world.OakError {
+	let v = match json.Parse(raw) {
+		.Ok(val) => val
+		.Err(e) => return .Err(world.OakError.New(.JsonError, "MeshJobRequest JSON error: " + e.ToString()))
+	}
+	let jobId = (v.GetStr("job_id") ?? "").Trim()
+	let step = (v.GetStr("step") ?? "").Trim()
+	let target = (v.GetStr("target") ?? "").Trim()
+	let payload = v.GetStr("payload_json") ?? "{}"
+	if jobId.Len() == 0 || step.Len() == 0 || target.Len() == 0 {
+		return .Err(world.OakError.New(.InvalidInput, "MeshJobRequest requires job_id, step, and target"))
+	}
+	.Ok(MeshJobRequest{
+		jobId: jobId
+		step: step
+		target: target
+		payloadJson: payload
+	})
+}
+
+/// Encodes `MeshJobResult` into canonical JSON.
+pub fun EncodeJobResult(res: MeshJobResult) -> String {
+	let obj: Map[String, json.Value] = [:]
+	obj.Set("job_id", json.Value.Str(res.jobId))
+	obj.Set("node_id", json.Value.Str(res.nodeId))
+	obj.Set("lease_generation", json.Value.Int(res.leaseGeneration))
+	obj.Set("ok", json.Value.Bool(res.ok))
+	obj.Set("output_json", json.Value.Str(res.outputJson))
+	obj.Set("error_message", json.Value.Str(res.errorMessage))
+	kernel.CanonicalJsonString(json.Value.Obj(obj))
+}
+
+/// Decodes `MeshJobResult` from JSON.
+pub fun DecodeJobResult(raw: String) -> MeshJobResult ! world.OakError {
+	let v = match json.Parse(raw) {
+		.Ok(val) => val
+		.Err(e) => return .Err(world.OakError.New(.JsonError, "MeshJobResult JSON error: " + e.ToString()))
+	}
+	let jobId = (v.GetStr("job_id") ?? "").Trim()
+	let nodeId = (v.GetStr("node_id") ?? "").Trim()
+	let gen = v.GetInt("lease_generation") ?? 0
+	let ok = v.GetBool("ok") ?? false
+	let outJson = v.GetStr("output_json") ?? "{}"
+	let errMsg = v.GetStr("error_message") ?? ""
+	if jobId.Len() == 0 || nodeId.Len() == 0 {
+		return .Err(world.OakError.New(.InvalidInput, "MeshJobResult requires job_id and node_id"))
+	}
+	.Ok(MeshJobResult{
+		jobId: jobId
+		nodeId: nodeId
+		leaseGeneration: gen
+		ok: ok
+		outputJson: outJson
+		errorMessage: errMsg
+	})
+}
+
+/// Encodes a `MeshJobRecord` into JSON.
+pub fun EncodeJobRecord(rec: MeshJobRecord) -> String {
+	let obj: Map[String, json.Value] = [:]
+	obj.Set("job_id", json.Value.Str(rec.request.jobId))
+	obj.Set("step", json.Value.Str(rec.request.step))
+	obj.Set("target", json.Value.Str(rec.request.target))
+	obj.Set("payload_json", json.Value.Str(rec.request.payloadJson))
+	obj.Set("state", json.Value.Str(rec.state.Name()))
+	obj.Set("leased_by", json.Value.Str(rec.leasedBy))
+	obj.Set("lease_generation", json.Value.Int(rec.leaseGeneration))
+	obj.Set("lease_expires_at_ms", json.Value.Int(rec.leaseExpiresAtMs))
+	kernel.CanonicalJsonString(json.Value.Obj(obj))
+}
+
+fun ParsePort(s: String) -> U16 ! world.OakError {
+	let t = s.Trim()
+	if t.Len() == 0 || t.Len() > 5 {
+		return .Err(world.OakError.New(.SsrfBlocked, "invalid port: " + s))
+	}
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < t.Len() {
+		let b = t.ByteAt(i)
+		if b < b'0' || b > b'9' {
+			return .Err(world.OakError.New(.SsrfBlocked, "non-digit port: " + s))
+		}
+		acc = acc * 10 + (b - b'0') as I64
+		i += 1
+	}
+	if acc <= 0 || acc > 65535 {
+		return .Err(world.OakError.New(.SsrfBlocked, "port out of range: " + s))
+	}
+	.Ok(acc as U16)
+}

@@ -1,0 +1,162 @@
+//! Native child-process runner for `equiv.lin` and `shrink.lin` (`oakbox.verify`).
+//! Direct `argv` execution via `std.process.Command` (zero shell expansion), injecting
+//! `OAKBOX_WORLD`, `OAKBOX_SEED`, optional `OAKBOX_TRACE`, and optional piped stdin.
+
+@file:When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS)
+
+import oakbox.kernel
+import oakbox.world
+import std.process
+import std.time
+
+fun PlatNowMs() -> I64 {
+	time.NowNanos() / 1_000_000
+}
+
+fun PlatRunCommand(
+	role: String,
+	spec: CommandSpec,
+	worldDir: String,
+	seed: I64,
+	tracePath: ?String,
+	stdinData: ?String,
+) -> CommandReceipt ! world.OakError {
+	let startMs = PlatNowMs()
+	var cmd = process.Command.New(spec.program)
+	cmd.Args(spec.args.AsSlice())
+	if let .Some(dir) = spec.cwd {
+		cmd.CurrentDir(dir)
+	}
+	for k, v in spec.env {
+		cmd.Env(k, v)
+	}
+	cmd.Env("OAKBOX_WORLD", worldDir)
+	cmd.Env("OAKBOX_SEED", seed.ToString())
+	if let .Some(tp) = tracePath {
+		cmd.Env("OAKBOX_TRACE", tp)
+	}
+
+	if let .Some(inStr) = stdinData {
+		cmd.Stdin(.Piped)
+		cmd.Stdout(.Piped)
+		cmd.Stderr(.Piped)
+		var child = match cmd.Spawn() {
+			.Ok(c) => c
+			.Err(e) => return .Err(world.OakError.New(.IoError, role + ": spawn '" + spec.program + "' failed: " + e.ToString()))
+		}
+		defer {
+			child.Close()
+		}
+		let outPipe = child.TakeStdout()
+		let errPipe = child.TakeStderr()
+		let tOut = match outPipe {
+			.Some(p) => Option[Task[String]].Some(spawn DrainStdoutPipe(p))
+			.None => Option[Task[String]].None
+		}
+		let tErr = match errPipe {
+			.Some(p) => Option[Task[String]].Some(spawn DrainStderrPipe(p))
+			.None => Option[Task[String]].None
+		}
+		if let .Some(sinHandle) = child.TakeStdin() {
+			var sin = sinHandle
+			let payload = inStr.Bytes()
+			var written: I64 = 0
+			for written < payload.Len() {
+				match sin.Write(payload[written..payload.Len()]) {
+					.Ok(n) => {
+						if n <= 0 {
+							break
+						}
+						written += n
+					}
+					.Err(_) => break
+				}
+			}
+			sin.Close()
+		}
+		let stdoutStr = match tOut {
+			.Some(t) => t.Join()
+			.None => ""
+		}
+		let stderrStr = match tErr {
+			.Some(t) => t.Join()
+			.None => ""
+		}
+		let exitCode = match child.Wait() {
+			.Ok(code) => code
+			.Err(e) => return .Err(world.OakError.New(.IoError, role + ": wait failed: " + e.ToString()))
+		}
+		let elapsed = PlatNowMs() - startMs
+		return .Ok(CommandReceipt{
+			role: role
+			program: spec.program
+			args: spec.args
+			worldDir: worldDir
+			seed: seed
+			exitCode: exitCode
+			stdoutSha256: kernel.Sha256Hex(stdoutStr.Bytes())
+			stderrSha256: kernel.Sha256Hex(stderrStr.Bytes())
+			stdout: stdoutStr
+			stderr: stderrStr
+			durationMs: if elapsed < 0 { 0 } else { elapsed }
+		})
+	}
+
+	cmd.Stdin(.Null)
+	let out = match cmd.Output() {
+		.Ok(o) => o
+		.Err(e) => return .Err(world.OakError.New(.IoError, role + ": exec '" + spec.program + "' failed: " + e.ToString()))
+	}
+	let elapsed = PlatNowMs() - startMs
+	.Ok(CommandReceipt{
+		role: role
+		program: spec.program
+		args: spec.args
+		worldDir: worldDir
+		seed: seed
+		exitCode: out.status
+		stdoutSha256: kernel.Sha256Hex(out.stdout.Bytes())
+		stderrSha256: kernel.Sha256Hex(out.stderr.Bytes())
+		stdout: out.stdout
+		stderr: out.stderr
+		durationMs: if elapsed < 0 { 0 } else { elapsed }
+	})
+}
+
+fun DrainStdoutPipe(handle: process.ChildStdout) -> String {
+	var p = handle
+	defer {
+		p.Close()
+	}
+	let buf: List[U8] = []
+	for true {
+		match p.Read(buf, 8192) {
+			.Ok(n) => {
+				if n <= 0 {
+					break
+				}
+			}
+			.Err(_) => break
+		}
+	}
+	String.FromBytes(buf.AsSlice())
+}
+
+fun DrainStderrPipe(handle: process.ChildStderr) -> String {
+	var p = handle
+	defer {
+		p.Close()
+	}
+	let buf: List[U8] = []
+	for true {
+		match p.Read(buf, 8192) {
+			.Ok(n) => {
+				if n <= 0 {
+					break
+				}
+			}
+			.Err(_) => break
+		}
+	}
+	String.FromBytes(buf.AsSlice())
+}

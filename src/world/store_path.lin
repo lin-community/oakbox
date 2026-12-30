@@ -1,0 +1,163 @@
+//! Path validation, symlink-chain verification, and canonical `.oakworld` manifest
+//! helpers for `WorldStore` (`oakbox.world`).
+
+import core.sort
+import oakbox.kernel
+import std.fs
+import std.json
+import std.strings
+
+/// Validates a fork label or safe identifier (`[A-Za-z0-9._-]`, 1..=64, no `..`).
+pub fun ValidateLabel(label: String) -> Unit ! OakError {
+	let n = label.Len()
+	if n < 1 || n > 64 {
+		return .Err(OakError.New(.InvalidInput, "label must be 1..=64 bytes"))
+	}
+	if label == "." || label == ".." || label.Contains("..") {
+		return .Err(OakError.New(.InvalidPath, "label must not contain '..'"))
+	}
+	var i: I64 = 0
+	for i < n {
+		let b = label.ByteAt(i)
+		let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') ||
+			b == b'.' || b == b'_' || b == b'-'
+		if !ok {
+			return .Err(OakError.New(.InvalidPath, "label contains invalid character: " + label))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Validates a sandbox-relative file path fail-closed (no empty, NUL/control, absolute, drive, `..`, `.`).
+pub fun ValidateRelPath(relPath: String, maxLen: I64) -> String ! OakError {
+	let n = relPath.Len()
+	if n == 0 {
+		return .Err(OakError.New(.InvalidPath, "relative path cannot be empty"))
+	}
+	if n > maxLen {
+		return .Err(OakError.New(.LimitExceeded, "relative path exceeds maxPathLen"))
+	}
+	let first = relPath.ByteAt(0)
+	if first == b'/' || first == b'\\' {
+		return .Err(OakError.New(.InvalidPath, "absolute path rejected: " + relPath))
+	}
+	if n >= 2 && relPath.ByteAt(1) == b':' {
+		return .Err(OakError.New(.InvalidPath, "drive-prefixed path rejected: " + relPath))
+	}
+	var i: I64 = 0
+	for i < n {
+		let b = relPath.ByteAt(i)
+		if b == 0u8 || b < 0x20u8 || b == 0x7Fu8 {
+			return .Err(OakError.New(.InvalidPath, "control/NUL byte rejected in path"))
+		}
+		if b == b'\\' {
+			return .Err(OakError.New(.InvalidPath, "backslash rejected in relative path: " + relPath))
+		}
+		i += 1
+	}
+	let parts = relPath.Split("/")
+	for seg in parts {
+		if seg.Len() == 0 || seg == "." || seg == ".." {
+			return .Err(OakError.New(.InvalidPath, "invalid path segment in: " + relPath))
+		}
+	}
+	.Ok(relPath)
+}
+
+fun SortFileEntries(files: List[WorldFileEntry]) -> List[WorldFileEntry] {
+	var out: List[WorldFileEntry] = List[WorldFileEntry].WithCapacity(files.Len())
+	for f in files {
+		out.Push(f)
+	}
+	sort.SortBy[List[WorldFileEntry], WorldFileEntry](var out) { a, b =>
+		if a.path < b.path {
+			.Less
+		} else if a.path > b.path {
+			.Greater
+		} else {
+			.Equal
+		}
+	}
+	out
+}
+
+fun TrimTrailingSlash(p: String) -> String {
+	var end = p.Len()
+	for end > 1 && p.ByteAt(end - 1) == b'/' {
+		end -= 1
+	}
+	if end == p.Len() {
+		return p
+	}
+	String.FromBytes(p.Bytes()[0..end])
+}
+
+fun JoinPath(base: String, child: String) -> String {
+	let cleanBase = TrimTrailingSlash(base)
+	if cleanBase == "/" {
+		return "/" + child
+	}
+	cleanBase + "/" + child
+}
+
+fun ParentDirOfRel(relPath: String) -> String {
+	match relPath.LastIndexOf("/") {
+		.Some(idx) => String.FromBytes(relPath.Bytes()[0..idx])
+		.None => ""
+	}
+}
+
+/// Verifies via `Lstat` that `rootDir` and every existing component along `relPath` is not a symlink.
+pub fun CheckNoSymlinkChain(rootDir: String, relPath: String) -> Unit ! OakError {
+	match fs.Lstat(rootDir) {
+		.Ok(meta) => {
+			if meta.isSymlink {
+				return .Err(OakError.New(.SymlinkRejected, "root directory is a symlink: " + rootDir))
+			}
+		}
+		.Err(_) => {}
+	}
+	if relPath.Len() == 0 {
+		return .Ok(.())
+	}
+	let parts = relPath.Split("/")
+	var cur = TrimTrailingSlash(rootDir)
+	for seg in parts {
+		cur = JoinPath(cur, seg)
+		match fs.Lstat(cur) {
+			.Ok(meta) => {
+				if meta.isSymlink {
+					return .Err(OakError.New(.SymlinkRejected, "symlink rejected in path: " + relPath))
+				}
+			}
+			.Err(_) => break
+		}
+	}
+	.Ok(.())
+}
+
+fun CanonicalManifestBody(epochMs: I64, files: List[WorldFileEntry]) -> String {
+	let sorted = SortFileEntries(files)
+	let obj: Map[String, json.Value] = [:]
+	obj.Set("format", json.Value.Str("oakworld/v1"))
+	obj.Set("epoch_ms", json.Value.Int(epochMs))
+	let arr: List[json.Value] = List[json.Value].WithCapacity(sorted.Len())
+	for f in sorted {
+		let fo: Map[String, json.Value] = [:]
+		fo.Set("path", json.Value.Str(f.path))
+		fo.Set("mode", json.Value.Int(f.mode))
+		fo.Set("size", json.Value.Int(f.size))
+		fo.Set("sha256", json.Value.Str(f.sha256))
+		fo.Set("blake3", json.Value.Str(f.blake3))
+		arr.Push(json.Value.Obj(fo))
+	}
+	obj.Set("files", json.Value.Arr(arr))
+	kernel.CanonicalJsonString(json.Value.Obj(obj))
+}
+
+/// Computes the deterministic BLAKE3 digest of a sealed `.oakworld` manifest.
+pub fun ComputeWorldDigest(epochMs: I64, files: List[WorldFileEntry]) -> String {
+	let body = CanonicalManifestBody(epochMs, files)
+	kernel.Blake3Hex(body.Bytes())
+}

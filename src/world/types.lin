@@ -1,0 +1,224 @@
+//! Core error, trace event, and `.oaktrace` NDJSON codecs for `oakbox.world`.
+
+import core.sort
+import oakbox.kernel
+import std.json
+import std.strings
+
+/// Current `oakbox` library semantic version.
+pub const VERSION: String = "0.1.0"
+
+/// Structured error categories returned across `oakbox.world`.
+pub enum OakErrorKind {
+	InvalidInput
+	InvalidPath
+	SymlinkRejected
+	LimitExceeded
+	NotFound
+	AlreadyExists
+	IoError
+	JsonError
+	NetworkError
+	SsrfBlocked
+	FaultError
+	VerifyFailed
+	StaleClock
+	ClockFrozen
+	OpaqueRefused
+	Unsupported
+	Internal
+}
+
+def OakErrorKind {
+	/// Returns the canonical name of this error kind.
+	pub fun Name(self) -> String {
+		match self {
+			.InvalidInput => "InvalidInput"
+			.InvalidPath => "InvalidPath"
+			.SymlinkRejected => "SymlinkRejected"
+			.LimitExceeded => "LimitExceeded"
+			.NotFound => "NotFound"
+			.AlreadyExists => "AlreadyExists"
+			.IoError => "IoError"
+			.JsonError => "JsonError"
+			.NetworkError => "NetworkError"
+			.SsrfBlocked => "SsrfBlocked"
+			.FaultError => "FaultError"
+			.VerifyFailed => "VerifyFailed"
+			.StaleClock => "StaleClock"
+			.ClockFrozen => "ClockFrozen"
+			.OpaqueRefused => "OpaqueRefused"
+			.Unsupported => "Unsupported"
+			.Internal => "Internal"
+		}
+	}
+}
+
+def OakErrorKind: Eq {
+	pub fun Eq(self, other: OakErrorKind) -> Bool {
+		self.Name() == other.Name()
+	}
+}
+
+def OakErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		self.Name()
+	}
+}
+
+/// Structured error returned by all fallible `oakbox.world` operations.
+pub struct OakError {
+	pub kind: OakErrorKind
+	pub message: String
+}
+
+def OakError {
+	/// Creates a new `OakError`.
+	pub fun New(kind: OakErrorKind, message: String) -> OakError {
+		OakError{ kind: kind; message: message }
+	}
+
+	/// Maps a `kernel.KernelError` into an `OakError`.
+	pub fun FromKernel(err: kernel.KernelError) -> OakError {
+		let mapped = match err.kind {
+			.InvalidInput => OakErrorKind.InvalidInput
+			.InvalidPath => OakErrorKind.InvalidPath
+			.SymlinkRejected => OakErrorKind.SymlinkRejected
+			.HardlinkRejected => OakErrorKind.InvalidPath
+			.LimitExceeded => OakErrorKind.LimitExceeded
+			.IoError => OakErrorKind.IoError
+			.JsonError => OakErrorKind.JsonError
+			_ => OakErrorKind.Internal
+		}
+		OakError.New(mapped, err.message)
+	}
+}
+
+def OakError: ToString {
+	pub fun ToString(self) -> String {
+		self.kind.Name() + ": " + self.message
+	}
+}
+
+/// Deterministic event record serialized in `.oaktrace` NDJSON files.
+pub struct TraceEvent {
+	pub seq: I64
+	pub tsMs: I64
+	pub kind: String
+	pub target: String
+	pub detail: String = ""
+	pub ruleId: String = ""
+	pub metadata: Map[String, String] = [:]
+}
+
+def TraceEvent {
+	/// Encodes this trace event into a canonical single-line JSON object.
+	pub fun EncodeLine(self) -> String {
+		EncodeTraceEvent(self)
+	}
+}
+
+/// Encodes a `TraceEvent` into a deterministic single-line JSON object.
+pub fun EncodeTraceEvent(ev: TraceEvent) -> String {
+	let obj: Map[String, json.Value] = [:]
+	obj.Set("seq", json.Value.Int(ev.seq))
+	obj.Set("ts_ms", json.Value.Int(ev.tsMs))
+	obj.Set("kind", json.Value.Str(ev.kind))
+	obj.Set("target", json.Value.Str(ev.target))
+	obj.Set("detail", json.Value.Str(ev.detail))
+	obj.Set("rule_id", json.Value.Str(ev.ruleId))
+	let metaObj: Map[String, json.Value] = [:]
+	for k, v in ev.metadata {
+		metaObj.Set(k, json.Value.Str(v))
+	}
+	obj.Set("metadata", json.Value.Obj(metaObj))
+	kernel.CanonicalJsonString(json.Value.Obj(obj))
+}
+
+/// Decodes a single `.oaktrace` JSON line into a `TraceEvent`.
+pub fun DecodeTraceEvent(line: String) -> TraceEvent ! OakError {
+	let trimmed = line.Trim()
+	if trimmed.Len() == 0 {
+		return .Err(OakError.New(.InvalidInput, "oaktrace: empty event line"))
+	}
+	let val = match json.Parse(trimmed) {
+		.Ok(v) => v
+		.Err(e) => return .Err(OakError.New(.JsonError, "oaktrace: invalid JSON line: " + e.ToString()))
+	}
+	let seq = match val.GetInt("seq") {
+		.Some(n) => n
+		.None => return .Err(OakError.New(.JsonError, "oaktrace: missing integer field 'seq'"))
+	}
+	let tsMs = match val.GetInt("ts_ms") {
+		.Some(n) => n
+		.None => return .Err(OakError.New(.JsonError, "oaktrace: missing integer field 'ts_ms'"))
+	}
+	let kind = match val.GetStr("kind") {
+		.Some(s) => s
+		.None => return .Err(OakError.New(.JsonError, "oaktrace: missing string field 'kind'"))
+	}
+	let target = match val.GetStr("target") {
+		.Some(s) => s
+		.None => return .Err(OakError.New(.JsonError, "oaktrace: missing string field 'target'"))
+	}
+	let detail = val.GetStr("detail") ?? ""
+	let ruleId = val.GetStr("rule_id") ?? ""
+	let metadata: Map[String, String] = [:]
+	match val.GetObj("metadata") {
+		.Some(m) => {
+			for k, mv in m {
+				match mv.AsStr() {
+					.Some(sv) => metadata.Set(k, sv)
+					.None => metadata.Set(k, mv.Stringify())
+				}
+			}
+		}
+		.None => {}
+	}
+	.Ok(TraceEvent{
+		seq: seq
+		tsMs: tsMs
+		kind: kind
+		target: target
+		detail: detail
+		ruleId: ruleId
+		metadata: metadata
+	})
+}
+
+/// Encodes a list of `TraceEvent`s into `.oaktrace` NDJSON (LF-terminated lines).
+pub fun EncodeTrace(events: List[TraceEvent]) -> String {
+	if events.Len() == 0 {
+		return ""
+	}
+	let sb = StringBuilder.WithCapacity(events.Len() * 128)
+	for ev in events {
+		sb.Append(EncodeTraceEvent(ev))
+		sb.AppendByte(b'\n')
+	}
+	sb.Build()
+}
+
+/// Decodes `.oaktrace` NDJSON text into `List[TraceEvent]`, skipping blank lines.
+pub fun DecodeTrace(content: String) -> List[TraceEvent] ! OakError {
+	let out: List[TraceEvent] = []
+	let lines = content.Split("\n")
+	var lineNo: I64 = 0
+	for rawLine in lines {
+		lineNo += 1
+		let trimmed = rawLine.Trim()
+		if trimmed.Len() == 0 {
+			continue
+		}
+		match DecodeTraceEvent(trimmed) {
+			.Ok(ev) => out.Push(ev)
+			.Err(e) => return .Err(OakError.New(e.kind, "line " + lineNo.ToString() + ": " + e.message))
+		}
+	}
+	.Ok(out)
+}
+
+/// Sorts a `List[String]` lexicographically in place.
+pub fun SortStrings(var items: List[String]) {
+	sort.Sort[List[String], String](var items)
+}

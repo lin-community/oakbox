@@ -1,0 +1,24 @@
+//! Non-threaded / `wasm32-wasi` fallback backend for `mesh_server.lin`.
+
+@file:When(!BuildTarget.HAS_THREADS)
+
+import oakbox.world
+
+struct BrokerHandle {
+	port: U16 = 0u16
+}
+
+fun PlatBrokerPort(h: BrokerHandle) -> U16 {
+	h.port
+}
+
+fun PlatStopBroker(var _h: BrokerHandle) {}
+
+fun PlatStartBroker(cfg: MeshBrokerConfig, _state: MeshBrokerState) -> BrokerHandle ! world.OakError {
+	_ = try world.ValidateLoopbackTarget(cfg.listenHost, if cfg.listenPort == 0u16 {
+		1u16
+	} else {
+		cfg.listenPort
+	})
+	.Err(world.OakError.New(.Unsupported, "MeshBroker requires threaded networking (BuildTarget.HAS_THREADS)"))
+}

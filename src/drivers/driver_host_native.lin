@@ -1,0 +1,73 @@
+//! Native direct-argv host execution backend (`std.process`).
+
+@file:When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS)
+
+import oakbox.world
+import std.fs
+import std.os
+import std.process
+import std.strings
+
+fun PlatHostOsName() -> String {
+	if BuildTarget.OS == .MacOS {
+		"macos"
+	} else if BuildTarget.OS == .Linux {
+		"linux"
+	} else if BuildTarget.OS == .Windows {
+		"windows"
+	} else {
+		"other"
+	}
+}
+
+fun PlatProbeBinary(binary: String) -> ?String {
+	if binary.Contains("/") {
+		if fs.Exists(binary) {
+			return .Some(binary)
+		}
+		return .None
+	}
+	let pathEnv = os.LookupEnv("PATH") ?? ""
+	if pathEnv.Len() == 0 {
+		return .None
+	}
+	let sep = if BuildTarget.OS == .Windows { ";" } else { ":" }
+	let dirs = pathEnv.Split(sep)
+	for dir in dirs {
+		let clean = dir.Trim()
+		if clean.Len() == 0 {
+			continue
+		}
+		let cand = if clean.EndsWith("/") {
+			clean + binary
+		} else {
+			clean + "/" + binary
+		}
+		if fs.Exists(cand) {
+			match fs.Lstat(cand) {
+				.Ok(meta) => {
+					if !meta.isDir {
+						return .Some(cand)
+					}
+				}
+				.Err(_) => {}
+			}
+		}
+	}
+	.None
+}
+
+fun PlatRunCommand(program: String, args: List[String], cwd: String) -> HostCommandOutput ! world.OakError {
+	var cmd = process.Command.New(program)
+	for a in args {
+		cmd.Arg(a)
+	}
+	if cwd.Len() > 0 {
+		cmd.CurrentDir(cwd)
+	}
+	let out = match cmd.Output() {
+		.Ok(o) => o
+		.Err(e) => return .Err(world.OakError.New(.IoError, "exec '" + program + "' failed: " + e.ToString()))
+	}
+	.Ok(HostCommandOutput{ status: out.status; stdout: out.stdout; stderr: out.stderr })
+}

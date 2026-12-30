@@ -1,0 +1,20 @@
+//! Non-process / `wasm32-wasi` fallback backend for `equiv.lin` (`oakbox.verify`).
+
+@file:When(!(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS))
+
+import oakbox.world
+
+fun PlatNowMs() -> I64 {
+	0
+}
+
+fun PlatRunCommand(
+	role: String,
+	_spec: CommandSpec,
+	_worldDir: String,
+	_seed: I64,
+	_tracePath: ?String,
+	_stdinData: ?String,
+) -> CommandReceipt ! world.OakError {
+	.Err(world.OakError.New(.Unsupported, role + ": process execution requires BuildTarget.HAS_PROCESS && HAS_THREADS"))
+}

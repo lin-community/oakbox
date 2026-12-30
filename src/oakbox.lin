@@ -1,0 +1,400 @@
+//! `oakbox` (橡盒): 100% Pure-Lin deterministic verification sandbox library (`simbox` parity).
+//!
+//! ## Strict Acyclic Package DAG (Zero FFI)
+//! - `oakbox.kernel`: 13-step routing policy + immutable Apple-hardware guardrails, append-only
+//!   CRC32+SHA-256 `FileJournal` device leases with revision/generation fencing, digest-only
+//!   constant-time capability `GrantStore`, and safe archive preflight + canonical dual hashing.
+//! - `oakbox.world`: `OakError`, `.oaktrace` codec, `VirtualClock` (with atomic CAS), `Redactor`
+//!   (with opaque/binary classifier), `<digest>.oakworld` `WorldStore`, `MultiWorld` atomic cuts,
+//!   SplitMix64 SQLite WAL `CrashPlan`, `FaultEngine` (4,096 ring + cursor-gap), `CassetteRecorder`
+//!   / `CassetteMatcher`, loopback HTTP/TCP `FaultProxy` / `TcpRelay` / `ReplayServer`, and
+//!   QMP JSON + `icount` RR `IcountLedger`.
+//! - `oakbox.verify`: pure-Lin SQLite3 + WAL reader & query evaluator, XML & `bplist00` plist,
+//!   unified semantic `DiffWorlds` / `DiffPngBytes`, SHA-256-pinned `.oakspec` oracle (10 invariants),
+//!   differential `RunEquiv`, 1-minimal `ddmin` `ShrinkTrace`, and monotone `BisectHistory`.
+//! - `oakbox.drivers`: unified `SandboxDriver` (`local`, `android`, `mac-native`, `harmony`, `qemu-vm`),
+//!   `ProbeHostDrivers`, `DriverRoute`, and `PlayMotion`.
+//! - `oakbox.fabric`: `oakbox.toml` v1 parser & `FabricInit`, `FabricNodes`/`Route`/`Plan`/`Up`/`Status`/`Down`,
+//!   `WorkflowList`/`Run`, `ArtifactStore`, `EvaluateSweep`/`RenderSweepHtml`, `.oakstate` archives,
+//!   and `simlock`/`maestro`/`agent-device` interop helpers.
+//! - `oakbox.mesh`: fail-closed `smart-http` `MeshBroker`, outbound-polling `MeshWorkerClient`,
+//!   digest-only `0600` node store, one-time join codes, and RFC 9110 `ETag` / `304 Not Modified`.
+//! - `oakbox.mcp_server`: 19-tool Pure-Lin MCP stdio server (`simbox mcp` parity) on `lin-community/mcp`.
+
+// --- oakbox.kernel ---
+pub import oakbox.kernel {
+	ArchiveBudget
+	ArchiveEntryPreflight
+	Blake3Hex
+	CanonicalJsonString
+	DEFAULT_MAX_ARCHIVE_ENTRIES
+	DEFAULT_MAX_ARCHIVE_FILE_BYTES
+	DEFAULT_MAX_ARCHIVE_PATH_LEN
+	DEFAULT_MAX_ARCHIVE_TOTAL_BYTES
+	DeviceRuntimeState
+	Digest32ToHex
+	DualDigest
+	FileJournal
+	GrantRecord
+	GrantScope
+	GrantStore
+	GrantVerification
+	HashCanonicalJson
+	HashCanonicalJsonString
+	HashDual
+	HashGrantToken
+	IsValidArchiveSegment
+	IsValidHex64
+	JournalEntry
+	KernelError
+	KernelErrorKind
+	LeaseRecord
+	LeaseState
+	NodeDescriptor
+	PreflightArchiveEntries
+	Provenance
+	RouteDecision
+	RouteStep
+	RoutingPolicy
+	Sha256Hex
+	StepKind
+	ValidateArchivePath
+}
+
+// --- oakbox.world ---
+pub import oakbox.world {
+	BuildHttpResponseBytes
+	BuildQmpCapabilitiesCmd
+	BuildQmpQueryStatusCmd
+	BuildQmpRegisterSampleCmd
+	BuildQmpStandbyCmd
+	BuildQmpWakeCmd
+	CassetteExchange
+	CassetteMatcher
+	CassetteRecorder
+	CheckNoSymlinkChain
+	ClassifyPayload
+	ComputeWorldDigest
+	CorruptJsonBytes
+	CrashCase
+	CrashCaseKind
+	CrashFileOp
+	CrashPlan
+	Cut
+	DEFAULT_MAX_WORLD_ENTRIES
+	DEFAULT_MAX_WORLD_FILE_BYTES
+	DEFAULT_MAX_WORLD_PATH_LEN
+	DEFAULT_MAX_WORLD_TOTAL_BYTES
+	DecodeCassetteJson
+	DecodeTrace
+	DecodeTraceEvent
+	DigestRegisterSample
+	EncodeCassetteJson
+	EncodeTrace
+	EncodeTraceEvent
+	EncodeTraceRedacted
+	EventRingSlice
+	FAULT_RING_CAPACITY
+	FaultAction
+	FaultDecision
+	FaultEngine
+	FaultProxy
+	FaultRule
+	HttpReasonPhrase
+	IcountLedger
+	IcountStep
+	MAX_CASSETTE_BYTES
+	MAX_CASSETTE_EXCHANGES
+	MAX_CRASH_CASES
+	MAX_MULTI_PARTICIPANTS
+	MIN_MULTI_PARTICIPANTS
+	MultiGeneration
+	MultiParticipant
+	MultiWorld
+	OakError
+	OakErrorKind
+	ParseQmpResponse
+	ParticipantSnap
+	PayloadClass
+	ProxyConfig
+	QmpResponse
+	RawHttpRequest
+	RawHttpResponse
+	Redactor
+	ReplayConfig
+	ReplayPlan
+	ReplayServer
+	RrOutcome
+	SQLITE_WAL_FRAME_HEADER_BYTES
+	SQLITE_WAL_HEADER_BYTES
+	SplitMix64
+	StartProxy
+	StartReplay
+	StartTcp
+	StripQueryString
+	TcpRelay
+	TcpRelayConfig
+	TraceEvent
+	TruncateBodyBytes
+	VERSION
+	ValidateLabel
+	ValidateLoopbackHost
+	ValidateLoopbackTarget
+	ValidateRelPath
+	VirtualClock
+	WorldFileEntry
+	WorldFork
+	WorldLimits
+	WorldSnapshot
+	WorldStore
+}
+
+// --- oakbox.verify ---
+pub import oakbox.verify {
+	BisectHistory
+	BisectHistoryWithEval
+	BisectProbe
+	BisectResult
+	BisectVerdict
+	BuildRowKey
+	CommandReceipt
+	CommandSpec
+	CompareSqliteValues
+	ComputeDiffFailureId
+	CopyWorldIsolated
+	DEFAULT_SPEC_FILENAME
+	DiffJsonValues
+	DiffKind
+	DiffOptions
+	DiffPngBytes
+	DiffSqlite
+	DiffWorldDirs
+	DiffWorlds
+	EquivConfig
+	EquivResult
+	EquivVerdict
+	EvaluateSpec
+	ExtractHexPin
+	FirstDifference
+	HistoryFile
+	HistoryRevision
+	InitSpec
+	InvariantKind
+	InvariantResult
+	InvariantSpec
+	IsBinaryPlist
+	IsSqliteMagic
+	LoadPinnedHistory
+	LoadPinnedSpec
+	OakSpec
+	OracleReport
+	ParseBinaryPlist
+	ParseHistoryJson
+	ParseOakSpecText
+	ParsePlist
+	ParseSqliteWal
+	ParseXmlPlist
+	PinnedSpec
+	PngDiffResult
+	ProbeResult
+	ReadSqliteBytes
+	ReadSqliteFile
+	ReadSqliteVarint
+	ResolveJsonPointer
+	RevisionEval
+	RunEquiv
+	SHRINK_DEFAULT_MAX_DURATION_MS
+	SHRINK_MAX_PROBES
+	SHRINK_MAX_RETRIES
+	ShrinkConfig
+	ShrinkResult
+	ShrinkTrace
+	ShrinkTraceWithOracle
+	SQLITE_WAL_FORMAT_VERSION
+	SQLITE_WAL_MAGIC_BE
+	SQLITE_WAL_MAGIC_LE
+	SqliteColumn
+	SqliteDatabase
+	SqliteDiffEntry
+	SqliteDiffResult
+	SqliteQueryEval
+	SqliteQueryResult
+	SqliteQueryScalar
+	SqliteRow
+	SqliteTable
+	SqliteValue
+	SqliteValueDisplay
+	SqliteValueToJson
+	SqliteValuesEqual
+	SqliteVarint
+	SqliteWalChecksum
+	SqliteWalOverlay
+	TomlToJson
+	WalChecksum
+	WorldDiffResult
+}
+
+// --- oakbox.drivers ---
+pub import oakbox.drivers {
+	BuildAdbAppTarExportArgv
+	BuildAdbDevicesArgv
+	BuildAdbEmuKillArgv
+	BuildAdbForceStopArgv
+	BuildAdbPullArgv
+	BuildAdbPushArgv
+	BuildAdbSnapshotArgv
+	BuildHdcFileRecvArgv
+	BuildHdcFileSendArgv
+	BuildHdcForceStopArgv
+	BuildHdcListTargetsArgv
+	BuildPresetMotionJson
+	BuildQemuLaunchArgv
+	BuildSimctlGetAppContainerArgv
+	BuildSimctlListArgv
+	BuildSimctlShutdownArgv
+	BuildSimctlTerminateArgv
+	DriverCapabilities
+	DriverKind
+	DriverLeaseHandle
+	DriverProbe
+	DriverProbeResult
+	DriverRoute
+	DriverRouteDecision
+	DriverSnapshotRef
+	HostCommandOutput
+	HostOsName
+	LocalCapture
+	LocalFork
+	LocalRestore
+	MobileCapture
+	MobileRestore
+	MobileTargetInfo
+	MotionFrame
+	MotionProfile
+	MotionRecording
+	MotionStepResult
+	NewAndroidDriver
+	NewHarmonyDriver
+	NewLocalDriver
+	NewMacNativeDriver
+	ParseAdbDevicesOutput
+	ParseHdcTargetsOutput
+	ParseMotionRecording
+	PlayMotion
+	ProbeBinaryOnPath
+	ProbeHostDrivers
+	ProbesToNodes
+	QemuBinaryForArch
+	QemuVmDriver
+	RunHostCommand
+	SandboxDriver
+	ValidateSafeArgv
+	ValidateSafeToken
+	Vec3
+	VmAccelMode
+	VmCapture
+	VmLaunchConfig
+	VmRestore
+}
+
+// --- oakbox.fabric ---
+pub import oakbox.fabric {
+	A11yFinding
+	ArtifactMeta
+	ArtifactStore
+	ArtifactVerifyResult
+	AuditAccessibilityJson
+	BuildAgentDeviceArgv
+	CaptureOakState
+	CheckPngNonBlank
+	ComparePngBuffers
+	DiffOakState
+	EvaluateSweep
+	ExpandSweepMatrix
+	FABRIC_SCHEMA_VERSION
+	FabricDeviceSpec
+	FabricDown
+	FabricInit
+	FabricNodeSpec
+	FabricNodeStatus
+	FabricNodes
+	FabricPlan
+	FabricPlanResult
+	FabricPlanStep
+	FabricPolicy
+	FabricProject
+	FabricRoute
+	FabricRuntime
+	FabricSpec
+	FabricStatus
+	FabricSweepSpec
+	FabricUp
+	FabricWorkflowSpec
+	FabricWorkflowStep
+	InspectOakState
+	LoadFabricSpec
+	MaestroFlow
+	MaestroRunResult
+	MaestroStep
+	OakStateDiff
+	OakStateFileEntry
+	OakStateManifest
+	ParseFabricSpec
+	PngCheckSummary
+	RenderFabricInitToml
+	RenderSweepHtml
+	RestoreOakState
+	RunMaestroSubset
+	SimlockEntry
+	SimlockManager
+	SweepCell
+	SweepCellResult
+	SweepReport
+	ValidateMaestroYaml
+	WorkflowList
+	WorkflowRun
+	WorkflowRunResult
+	WorkflowStepOutcome
+}
+
+// --- oakbox.mesh ---
+pub import oakbox.mesh {
+	ComputeFrameEtag
+	DEFAULT_JOB_LEASE_TTL_MS
+	DEFAULT_MAX_JOB_QUEUE
+	DecodeJobRequest
+	DecodeJobResult
+	EncodeJobRecord
+	EncodeJobRequest
+	EncodeJobResult
+	EtagMatchesIfNoneMatch
+	MIN_BROKER_TOKEN_LEN
+	MeshBroker
+	MeshBrokerConfig
+	MeshBrokerState
+	MeshFrameSnapshot
+	MeshJobRecord
+	MeshJobRequest
+	MeshJobResult
+	MeshJobState
+	MeshJoinCodeRecord
+	MeshNodeRecord
+	MeshWorkerClient
+	MeshWorkerConfig
+	StartMeshBroker
+	ValidateBrokerOrigin
+	ValidateBrokerToken
+	WorkerHttpReply
+}
+
+// --- oakbox.mcp_server ---
+pub import oakbox.mcp_server {
+	MCP_MAX_LINE_BYTES
+	MCP_TOOL_NAMES
+	NewOakboxMcpHandle
+	NewOakboxMcpServer
+	OakboxMcpConfig
+	OakboxMcpHandle
+	OakboxMcpSession
+	ServeOakboxMcpStdio
+}

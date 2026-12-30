@@ -1,0 +1,128 @@
+# oakbox（橡盒）
+
+**100% 纯 Lin（`[pure]`）确定性验证沙盒库、完整 CLI 与 19 工具 MCP 服务器**（完整对标 `simbox`）—— 零 C FFI、零外部运行时依赖、零 CDN 外链。
+
+`oakbox` 为 AI 编程 Agent 与 CI 流水线提供内容寻址世界快照、确定性虚拟时钟、仅限回环的故障注入代理、多格式语义 Diff（含纯 Lin 二进制 SQLite3 + WAL 读取）、SHA-256 锁定不变量预言机、1-极小 `ddmin` 轨迹最小化、单调历史二分定位、跨平台沙盒驱动、声明式 `oakbox.toml` 编排与纯出站轮询 Mesh。
+
+## 架构概览（严格无环包依赖 DAG，零 FFI）
+
+| 子包 | 核心能力 |
+| --- | --- |
+| `oakbox.kernel` | 13 种 `StepKind` 路由策略与不可变 Apple 硬件护栏、CRC32+SHA-256 追加式 `FileJournal` 设备租约（revision/generation 围栏）、常量时间仅摘要 `GrantStore`、安全归档预检与规范 JSON 双哈希（`BLAKE3` + `SHA-256`）。 |
+| `oakbox.world` | `OakError`、`.oaktrace` NDJSON 编解码、`VirtualClock`（含原子 CAS `AdvanceIfExpected`）、`Redactor` 敏感信息脱敏与不透明载荷分类、`<digest>.oakworld` `WorldStore`、`MultiWorld` 多参与者原子切分、SplitMix64 SQLite WAL `CrashPlan`、`FaultEngine`（4,096 环形缓冲与游标断层检测）、`CassetteRecorder` / `CassetteMatcher`、回环 HTTP/TCP `FaultProxy` / `TcpRelay` / `ReplayServer`，以及 QMP JSON + `icount` RR `IcountLedger`。 |
+| `oakbox.verify` | 纯 Lin SQLite3 + WAL 读取器与只读查询求值器、XML 与 `bplist00` Plist 解析、统一语义 `DiffWorlds` / `DiffPngBytes`、SHA-256 锁定 `.oakspec` 预言机（10 类不变量）、差分等价验证 `RunEquiv`、1-极小 `ddmin` `ShrinkTrace`、单调历史二分 `BisectHistory`。 |
+| `oakbox.drivers` | 统一 `SandboxDriver` 契约（`local`、`android`、`mac-native`、`harmony`、`qemu-vm`）、宿主机工具链探测 `ProbeHostDrivers`、内核委托 `DriverRoute` 与 `PlayMotion` 传感器回放。 |
+| `oakbox.fabric` | `oakbox.toml` v1 解析与 `FabricInit`、`FabricNodes`/`Route`/`Plan`/`Up`/`Status`/`Down`、`WorkflowList`/`Run`、双哈希 `ArtifactStore`、`EvaluateSweep` + 零 CDN `RenderSweepHtml`、防篡改 `.oakstate` 夹具包，以及 `simlock`/`maestro`/`agent-device` 互操作助手。 |
+| `oakbox.mesh` | 默认拒绝（fail-closed）`smart-http` `MeshBroker`、零入站端口出站轮询 `MeshWorkerClient`、`0600` 仅摘要节点存储、一次性 join code，以及 RFC 9110 `ETag` / `304 Not Modified` 帧同步。 |
+| `oakbox.mcp_server` | 基于 `lin-community/mcp` 的行分隔 JSON-RPC 2.0 MCP stdio 服务器（1 MiB 最大行长），暴露全部 19 个工具，统一返回 `content` + `structuredContent` + `isError` 并自动经 `Redactor` 脱敏。 |
+
+## CLI 快速上手
+
+编译独立纯 Lin 二进制：
+
+```bash
+lin build --opt speed -o oakbox ./cmd/oakbox
+```
+
+运行内置端到端演示与宿主机环境自检：
+
+```bash
+./oakbox demo --json
+./oakbox doctor --json
+```
+
+常用命令示例：
+
+```bash
+# 1. 封存不可变内容寻址世界快照并创建可写分叉
+./oakbox snap ./app-state --epoch-ms 1000 --json
+./oakbox fork <64位十六进制摘要> experiment-1 --json
+
+# 2. 多格式语义 Diff（SQLite3+WAL、JSON、TOML、YAML、Plist、PNG、HTTP）
+./oakbox diff ./baseline ./candidate --json
+
+# 3. 初始化并校验 SHA-256 锁定的 .oakspec 不变量规范
+./oakbox init-spec . --json
+./oakbox verify ./oakbox.oakspec ./candidate --baseline ./baseline --json
+
+# 4. 差分等价验证、1-极小 ddmin 轨迹收缩、单调历史二分
+./oakbox equiv --base-world ./base --work-dir ./work \
+  --baseline-program ./old-app --candidate-program ./new-app --json
+./oakbox shrink --base-world ./base --work-dir ./work \
+  --trace ./trace.json --program ./repro-runner --retries 2 --json
+./oakbox bisect ./history.json ./oakbox.oakspec --baseline ./base --json
+
+# 5. 声明式 oakbox.toml 编排、.oakstate 夹具与零 CDN 扫描报告
+./oakbox fabric init . --name my-app --json
+./oakbox fabric plan verify --json
+./oakbox workflow run verify --json
+./oakbox sweep oakbox.toml --html-out sweep-report.html --json
+./oakbox state capture ./fixture ./fixture.oakstate --json
+./oakbox state inspect ./fixture.oakstate --json
+```
+
+所有命令统一遵守退出码约定：`0` 通过，`1` 语义差异/不变量失败/二分非精确/租约围栏错误，`2` 参数无效或执行错误。附加 `--json` 时向 `stdout` 输出紧凑规范 JSON，向 `stderr` 输出简洁人类摘要。
+
+## MCP 服务器配置（`oakbox mcp`）
+
+在支持 MCP 的客户端（Claude Code、Cursor、Codex、Antigravity 等）中添加如下 JSON 配置：
+
+```json
+{
+  "mcpServers": {
+    "oakbox": {
+      "command": "oakbox",
+      "args": ["mcp", "--home", ".oakbox"]
+    }
+  }
+}
+```
+
+### 全部 19 个 MCP 工具一览
+
+| 分类 | 工具名 | 功能说明 |
+| --- | --- | --- |
+| 发现 | `oakbox_discover` | 返回版本、19 个工具列表、宿主机探测、虚拟时钟与代理/回放状态 |
+| 世界与故障 | `world_snap` | 将目录封存为 `<digest>.oakworld`（`BLAKE3` + `SHA-256`） |
+| 世界与故障 | `world_fork` | 从不可变快照创建隔离可写分叉 |
+| 世界与故障 | `fault_arm` | 启动仅限回环的 HTTP/1.1 `FaultProxy`（SplitMix64 规则 + 磁带录制） |
+| 世界与故障 | `clock_advance` | 推进/设置/冻结虚拟时钟，支持 `expected_ms` 原子 CAS 拒绝过期推进 |
+| 世界与故障 | `fault_events` | 按游标读取 4,096 环形事件（含断层检测）并可选导出磁带 |
+| 世界与故障 | `fault_replay` | 启动本地离线 HTTP/1.1 磁带回放服务 |
+| 世界与故障 | `fault_stop` | 停止当前故障代理与回放服务并可选持久化磁带 |
+| 验证 | `oakbox_diff` | 跨 SQLite3+WAL/JSON/TOML/YAML/Plist/PNG/HTTP 统一语义 Diff |
+| 验证 | `oakbox_verify` | 执行 SHA-256 锁定 `.oakspec`（10 类不变量） |
+| 验证 | `oakbox_equiv` | 基线与候选实现的隔离差分等价验证 |
+| 验证 | `oakbox_shrink` | 带重试稳定性校验的 1-极小 `ddmin` 轨迹最小化 |
+| 验证 | `oakbox_bisect` | 带边界复验的单调 `history.json` 二分定位 |
+| 驱动 | `driver_route` | 路由 `StepKind` 并强制执行 Apple 硬件不可变护栏 |
+| 驱动 | `driver_devices` | 探测宿主机工具链，附带来源、许可与限制说明 |
+| 驱动 | `driver_capture` | 在 `FileJournal` 围栏租约下捕获驱动快照 |
+| 驱动 | `driver_restore` | 在离线恢复租约（stopped + cleared）下还原快照 |
+| 驱动 | `driver_teardown` | 使用 revision + generation 围栏释放设备租约 |
+| 驱动 | `driver_reconcile` | 清理过期租约与冷却期状态 |
+
+## 诚实驱动能力矩阵与运行限制
+
+| 驱动 | 宿主机工具链 | 来源（Provenance） | 快照 / 恢复 / 分叉 | 说明与限制 |
+| --- | --- | --- | --- | --- |
+| `local` | 内置纯 Lin（`WorldStore`） | `local-host` | 完整支持（原生 + `wasm32-wasi`） | 始终可用，无需外部工具 |
+| `android` | `adb`、`emulator` | `linux-emulated` / `physical-device` | 直接 `argv` 调用（无 shell 拼接） | 需本机 `PATH` 具备 Android SDK 与运行中模拟器/设备 |
+| `mac-native` | `xcrun simctl`、`xcodebuild` | `apple-hardware` | 直接 `argv` 调用（无 shell 拼接） | **仅限 genuine Apple 硬件上的 macOS**（见下方许可声明） |
+| `harmony` | `hdc` | `harmony-device` | 直接 `argv` 调用（无 shell 拼接） | 需本机 `PATH` 具备 HarmonyOS SDK `hdc` |
+| `qemu-vm` | `qemu-system-x86_64` / `aarch64` | `linux-kvm` / `linux-emulated` | QMP JSON + `icount` RR 账本 | 确定性指令计数回放需 TCG `icount` 与单 vCPU |
+
+### Apple 硬件与软件许可提醒
+
+依据 Apple macOS 与 Xcode 软件许可协议，macOS / iOS 模拟器、构建签名与发布工作流仅可在 Apple 品牌硬件上运行。`oakbox.kernel` 在内核路由层实施**不可变护栏**：`sign`、`archive`、`release`、`kmp-link`、`xcode-asset` 5 个步骤始终强制要求 `Provenance.AppleHardware`，在非 Apple 节点上即使策略覆盖也会以 `RouteDecision.ProvenanceRefused` 拒绝执行。
+
+## 安全与纯净度保障
+
+- **100% 纯 Lin（`[pure]`）**：零 `std.ffi`、零 `@Extern`、零 `@Link`，完整通过 `wasm32-wasi` 检查与 `x86_64-linux --no-libc` 交叉编译。
+- **回环 SSRF 白名单**：`FaultProxy`、`TcpRelay`、`ReplayServer` 与默认 `MeshBroker` 仅允许 `127.0.0.1`、`localhost`、`::1`。
+- **自动敏感脱敏**：`Redactor` 自动清洗 HTTP 磁带、`.oakstate` 归档、MCP 工具输出与 CLI `--json` 输出中的凭据字段。
+- **Fail-Closed 完整性校验**：`.oakspec` 与 `history.json` 强制校验 SHA-256 指纹；`FileJournal` 采用 CRC32+SHA-256 哈希链且损坏时不截断磁盘日志；`GrantStore` 与 `MeshBroker` 仅存储 32 字节 SHA-256 摘要并执行常量时间比对。
+
+## 许可证
+
+Apache-2.0

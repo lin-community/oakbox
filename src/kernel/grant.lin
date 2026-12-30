@@ -1,0 +1,142 @@
+//! Digest-only capability grants with constant-time digest verification, exact scope matching,
+//! `[issuedAtMs, expiresAtMs)` validity windows, and revocation (`oakbox.kernel`).
+
+import std.crypto
+import std.strings
+
+/// Exact authorization scope bound to a capability grant.
+pub struct GrantScope {
+	pub role: String
+	pub project: String
+	pub target: String
+}
+
+def GrantScope: Eq {
+	pub fun Eq(self, other: GrantScope) -> Bool {
+		self.role == other.role && self.project == other.project && self.target == other.target
+	}
+}
+
+/// Stored grant metadata containing ONLY the 32-byte SHA-256 digest of the capability token.
+pub struct GrantRecord {
+	pub grantId: String
+	pub tokenDigest: Array[U8, 32]
+	pub scope: GrantScope
+	pub issuedAtMs: I64
+	pub expiresAtMs: I64
+}
+
+/// Result of verifying a presented capability token against `GrantStore`.
+pub enum GrantVerification {
+	Allowed(GrantRecord)
+	InvalidToken
+	ScopeMismatch
+	NotYetValid
+	Expired
+	Revoked
+}
+
+/// Computes the 32-byte SHA-256 digest of a plaintext capability token.
+pub fun HashGrantToken(rawToken: String) -> Array[U8, 32] {
+	crypto.Sha256(rawToken.Bytes())
+}
+
+/// Digest-only capability grant registry. Plaintext tokens are never persisted or retained.
+pub struct GrantStore {
+	records: List[GrantRecord]
+	revoked: Map[String, Bool]
+}
+
+def GrantStore {
+	/// Creates an empty `GrantStore`.
+	pub fun New() -> GrantStore {
+		GrantStore{ records: []; revoked: [:] }
+	}
+
+	/// Registers a capability grant by hashing `rawToken` into a 32-byte digest.
+	/// Plaintext `rawToken` is discarded after hashing and never stored.
+	pub fun Issue(
+		var self,
+		grantId: String,
+		rawToken: String,
+		scope: GrantScope,
+		issuedAtMs: I64,
+		expiresAtMs: I64,
+	) -> GrantRecord ! KernelError {
+		if grantId.Trim().Len() == 0 {
+			return .Err(KernelError.New(.InvalidInput, "grantId cannot be empty"))
+		}
+		if rawToken.Len() < 8 {
+			return .Err(KernelError.New(.InvalidInput, "capability token must be at least 8 bytes"))
+		}
+		if scope.role.Trim().Len() == 0 || scope.project.Trim().Len() == 0 || scope.target.Trim().Len() == 0 {
+			return .Err(KernelError.New(.InvalidInput, "grant scope (role, project, target) must be non-empty"))
+		}
+		if expiresAtMs <= issuedAtMs {
+			return .Err(KernelError.New(.InvalidInput, "grant expiresAtMs must be strictly greater than issuedAtMs"))
+		}
+		for existing in self.records {
+			if existing.grantId == grantId {
+				return .Err(KernelError.New(.InvalidInput, "duplicate grantId: " + grantId))
+			}
+		}
+		let digest = HashGrantToken(rawToken)
+		let rec = GrantRecord{
+			grantId: grantId
+			tokenDigest: digest
+			scope: scope
+			issuedAtMs: issuedAtMs
+			expiresAtMs: expiresAtMs
+		}
+		self.records.Push(rec)
+		.Ok(rec)
+	}
+
+	/// Revokes `grantId` so future verifications return `GrantVerification.Revoked`.
+	pub fun Revoke(var self, grantId: String) {
+		self.revoked.Set(grantId, true)
+	}
+
+	/// Returns `true` if `grantId` has been revoked.
+	pub fun IsRevoked(self, grantId: String) -> Bool {
+		self.revoked.Get(grantId) ?? false
+	}
+
+	/// Returns the number of registered grant records.
+	pub fun Len(self) -> I64 {
+		self.records.Len()
+	}
+
+	/// Verifies `rawToken` using constant-time 32-byte digest comparison, checking revocation,
+	/// exact `(role, project, target)` scope match, and `[issuedAtMs, expiresAtMs)` validity.
+	pub fun Verify(self, rawToken: String, requiredScope: GrantScope, nowMs: I64) -> GrantVerification {
+		if rawToken.Len() == 0 {
+			return .InvalidToken
+		}
+		let cand = HashGrantToken(rawToken)
+		var matched: ?GrantRecord = .None
+		// Scan all records with constant-time digest comparison to avoid short-circuit timing leaks.
+		for rec in self.records {
+			if crypto.ConstantTimeEq(rec.tokenDigest.AsSlice(), cand.AsSlice()) {
+				matched = .Some(rec)
+			}
+		}
+		let rec = match matched {
+			.Some(r) => r
+			.None => return .InvalidToken
+		}
+		if self.IsRevoked(rec.grantId) {
+			return .Revoked
+		}
+		if rec.scope != requiredScope {
+			return .ScopeMismatch
+		}
+		if nowMs < rec.issuedAtMs {
+			return .NotYetValid
+		}
+		if nowMs >= rec.expiresAtMs {
+			return .Expired
+		}
+		.Allowed(rec)
+	}
+}

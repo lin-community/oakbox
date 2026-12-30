@@ -1,0 +1,453 @@
+//! Unified `SandboxDriver` contract, host toolchain probing (`DriverProbe`),
+//! kernel-delegated routing (`DriverRoute`), and lease-fenced lifecycle helpers (`oakbox.drivers`).
+
+import oakbox.kernel
+import oakbox.world
+import std.strings
+
+/// Supported sandbox driver backends.
+pub enum DriverKind {
+	Local
+	Android
+	MacNative
+	Harmony
+	QemuVm
+}
+
+def DriverKind {
+	/// Returns the canonical kebab-case identifier of this driver kind.
+	pub fun Name(self) -> String {
+		match self {
+			.Local => "local"
+			.Android => "android"
+			.MacNative => "mac-native"
+			.Harmony => "harmony"
+			.QemuVm => "qemu-vm"
+		}
+	}
+
+	/// Parses a canonical driver name.
+	pub fun Parse(s: String) -> ?DriverKind {
+		match s.Trim().ToAsciiLower() {
+			"local" => .Some(.Local)
+			"android" => .Some(.Android)
+			"mac-native" | "ios-sim" | "macos" => .Some(.MacNative)
+			"harmony" | "ohos" => .Some(.Harmony)
+			"qemu" | "qemu-vm" | "vm" => .Some(.QemuVm)
+			_ => .None
+		}
+	}
+
+	/// Returns the default `kernel.Provenance` associated with this driver kind.
+	pub fun DefaultProvenance(self) -> kernel.Provenance {
+		match self {
+			.Local => .LocalHost
+			.Android => .LinuxEmulated
+			.MacNative => .AppleHardware
+			.Harmony => .HarmonyDevice
+			.QemuVm => .LinuxKvm
+		}
+	}
+
+	/// Returns all supported driver kinds in canonical order.
+	pub fun All() -> List[DriverKind] {
+		[.Local, .Android, .MacNative, .Harmony, .QemuVm]
+	}
+}
+
+def DriverKind: Eq {
+	pub fun Eq(self, other: DriverKind) -> Bool {
+		self.Name() == other.Name()
+	}
+}
+
+def DriverKind: ToString {
+	pub fun ToString(self) -> String {
+		self.Name()
+	}
+}
+
+/// Capabilities declared by a probed or instantiated sandbox driver.
+pub struct DriverCapabilities {
+	pub supportsSnapshot: Bool = false
+	pub supportsRestore: Bool = false
+	pub supportsFork: Bool = false
+	pub supportsMotion: Bool = false
+	pub supportsQmp: Bool = false
+	pub supportsOfflineRestore: Bool = false
+}
+
+/// Host probe record for a single external tool or driver backend.
+pub struct DriverProbeResult {
+	pub tool: String
+	pub driverKind: DriverKind
+	pub available: Bool
+	pub resolvedPath: String
+	pub provenance: kernel.Provenance
+	pub versionHint: String
+	pub licensingNotice: String
+	pub limitsNotice: String
+	pub hostOs: String
+}
+
+/// Reference to a captured driver snapshot bound to a device and world digest.
+pub struct DriverSnapshotRef {
+	pub driver: DriverKind
+	pub deviceId: String
+	pub snapshotId: String
+	pub worldDigest: String
+	pub epochMs: I64
+	pub bytes: I64
+	pub metadata: Map[String, String] = [:]
+}
+
+/// Lease token binding a driver session to an `oakbox.kernel.FileJournal`.
+pub struct DriverLeaseHandle {
+	pub deviceId: String
+	pub holder: String
+	pub revision: I64
+	pub generation: I64
+	pub state: kernel.LeaseState
+}
+
+/// Result of routing a `kernel.StepKind` across probed/registered nodes.
+pub struct DriverRouteDecision {
+	pub step: kernel.StepKind
+	pub decision: kernel.RouteDecision
+	pub selectedDriver: ?DriverKind
+}
+
+/// Unified `SandboxDriver` contract for `local`, `android`, `mac-native`, `harmony`, and `qemu-vm`.
+pub struct SandboxDriver {
+	pub kind: DriverKind
+	pub deviceId: String
+	pub provenance: kernel.Provenance
+	pub available: Bool
+	pub capabilities: DriverCapabilities
+	pub licensingNotice: String
+	pub limitsNotice: String
+	pub workspaceDir: String
+	pub store: ?world.WorldStore = .None
+	pub activeTarget: String = ""
+}
+
+def SandboxDriver {
+	/// Acquires a running lease in `journal` for this driver's immutable `deviceId`.
+	pub fun AcquireLease(
+		self,
+		var journal: kernel.FileJournal,
+		holder: String,
+		runtime: kernel.DeviceRuntimeState,
+		nowMs: I64,
+		ttlMs: I64,
+	) -> DriverLeaseHandle ! world.OakError {
+		let rec = match journal.Acquire(holder, runtime, nowMs, ttlMs) {
+			.Ok(r) => r
+			.Err(e) => return .Err(world.OakError.FromKernel(e))
+		}
+		.Ok(DriverLeaseHandle{
+			deviceId: rec.deviceId
+			holder: rec.holder
+			revision: rec.revision
+			generation: rec.generation
+			state: rec.state
+		})
+	}
+
+	/// Captures a snapshot under an active fenced `FileJournal` lease.
+	pub fun Capture(
+		self,
+		var journal: kernel.FileJournal,
+		lease: DriverLeaseHandle,
+		sourceDir: String,
+		epochMs: I64,
+	) -> DriverSnapshotRef ! world.OakError {
+		try VerifyLeaseMatches(self.deviceId, journal, lease, false)
+		match self.kind {
+			.Local => LocalCapture(self, sourceDir, epochMs)
+			.Android => MobileCapture(self, sourceDir, epochMs)
+			.MacNative => MobileCapture(self, sourceDir, epochMs)
+			.Harmony => MobileCapture(self, sourceDir, epochMs)
+			.QemuVm => VmCapture(self, sourceDir, epochMs)
+		}
+	}
+
+	/// Restores a snapshot under a fenced `FileJournal` offline-restore lease (stopped + cleared).
+	pub fun Restore(
+		self,
+		var journal: kernel.FileJournal,
+		holder: String,
+		runtime: kernel.DeviceRuntimeState,
+		snap: DriverSnapshotRef,
+		targetDir: String,
+		nowMs: I64,
+		ttlMs: I64,
+	) -> DriverLeaseHandle ! world.OakError {
+		if snap.deviceId != self.deviceId {
+			return .Err(world.OakError.New(.InvalidInput, "snapshot deviceId mismatch: " + snap.deviceId))
+		}
+		let rec = match journal.AcquireOfflineRestore(holder, runtime, nowMs, ttlMs) {
+			.Ok(r) => r
+			.Err(e) => return .Err(world.OakError.FromKernel(e))
+		}
+		let res = match self.kind {
+			.Local => LocalRestore(self, snap, targetDir)
+			.Android => MobileRestore(self, snap, targetDir)
+			.MacNative => MobileRestore(self, snap, targetDir)
+			.Harmony => MobileRestore(self, snap, targetDir)
+			.QemuVm => VmRestore(self, snap, targetDir)
+		}
+		_ = try res
+		.Ok(DriverLeaseHandle{
+			deviceId: rec.deviceId
+			holder: rec.holder
+			revision: rec.revision
+			generation: rec.generation
+			state: rec.state
+		})
+	}
+
+	/// Tears down the leased session and releases the lease with revision + generation fencing.
+	pub fun Teardown(
+		self,
+		var journal: kernel.FileJournal,
+		lease: DriverLeaseHandle,
+		nowMs: I64,
+	) -> kernel.LeaseRecord ! world.OakError {
+		let rel = match journal.Release(lease.holder, lease.revision, lease.generation, nowMs) {
+			.Ok(r) => r
+			.Err(e) => return .Err(world.OakError.FromKernel(e))
+		}
+		.Ok(rel)
+	}
+
+	/// Reconciles expired active/offline leases or elapsed cooldowns in `journal`.
+	pub fun Reconcile(self, var journal: kernel.FileJournal, nowMs: I64) -> kernel.LeaseRecord ! world.OakError {
+		match journal.Reconcile(nowMs) {
+			.Ok(r) => .Ok(r)
+			.Err(e) => .Err(world.OakError.FromKernel(e))
+		}
+	}
+}
+
+fun VerifyLeaseMatches(
+	expectedDeviceId: String,
+	journal: kernel.FileJournal,
+	lease: DriverLeaseHandle,
+	allowOffline: Bool,
+) -> Unit ! world.OakError {
+	if lease.deviceId != expectedDeviceId || journal.deviceId != expectedDeviceId {
+		return .Err(world.OakError.New(.InvalidInput, "driver lease deviceId mismatch"))
+	}
+	let cur = journal.Current()
+	if cur.revision != lease.revision || cur.generation != lease.generation || cur.holder != lease.holder {
+		return .Err(world.OakError.New(.FaultError, "driver lease fence mismatch"))
+	}
+	if allowOffline {
+		if cur.state != .Active && cur.state != .OfflineRestore {
+			return .Err(world.OakError.New(.FaultError, "driver lease is not active"))
+		}
+	} else if cur.state != .Active {
+		return .Err(world.OakError.New(.FaultError, "driver Capture requires Active lease"))
+	}
+	.Ok(.())
+}
+
+/// Probes host availability for `adb`, `emulator`, `xcrun simctl`, `xcodebuild`, `hdc`,
+/// `qemu-system-x86_64`, `qemu-system-aarch64`, and `sqlite3`, attaching provenance,
+/// licensing notices, and operational limits.
+pub fun ProbeHostDrivers() -> List[DriverProbeResult] {
+	let os = HostOsName()
+	let out: List[DriverProbeResult] = []
+	let specs = BuildProbeSpecs(os)
+	for s in specs {
+		let pathOpt = ProbeBinaryOnPath(s.binary)
+		var avail = pathOpt != .None
+		let resolved = pathOpt ?? ""
+		if s.requiresMacOs && os != "macos" {
+			avail = false
+		}
+		out.Push(DriverProbeResult{
+			tool: s.tool
+			driverKind: s.kind
+			available: avail
+			resolvedPath: resolved
+			provenance: s.provenance
+			versionHint: s.versionHint
+			licensingNotice: s.licensing
+			limitsNotice: s.limits
+			hostOs: os
+		})
+	}
+	out
+}
+
+/// Alias for `ProbeHostDrivers` matching `simbox` naming.
+pub fun DriverProbe() -> List[DriverProbeResult] {
+	ProbeHostDrivers()
+}
+
+/// Routes `step` against `nodes` using `oakbox.kernel.RouteStep`, enforcing immutable
+/// mandatory Apple-hardware guardrails and mapping the chosen provenance to a `DriverKind`.
+pub fun DriverRoute(
+	policy: kernel.RoutingPolicy,
+	step: kernel.StepKind,
+	nodes: List[kernel.NodeDescriptor],
+) -> DriverRouteDecision {
+	let decision = kernel.RouteStep(policy, step, nodes)
+	let selectedDriver: ?DriverKind = match decision {
+		.Selected(node) => {
+			match node.labels.Get("driver") {
+				.Some(dName) => DriverKind.Parse(dName)
+				.None => .Some(DefaultDriverForProvenance(node.provenance))
+			}
+		}
+		_ => .None
+	}
+	DriverRouteDecision{ step: step; decision: decision; selectedDriver: selectedDriver }
+}
+
+fun DefaultDriverForProvenance(prov: kernel.Provenance) -> DriverKind {
+	match prov {
+		.LocalHost => .Local
+		.AppleHardware => .MacNative
+		.LinuxKvm => .QemuVm
+		.LinuxEmulated => .Android
+		.PhysicalDevice => .Android
+		.HarmonyDevice => .Harmony
+	}
+}
+
+struct ProbeSpec {
+	tool: String
+	binary: String
+	kind: DriverKind
+	provenance: kernel.Provenance
+	versionHint: String
+	licensing: String
+	limits: String
+	requiresMacOs: Bool
+}
+
+fun BuildProbeSpecs(os: String) -> List[ProbeSpec] {
+	let macProv = if os == "macos" {
+		kernel.Provenance.AppleHardware
+	} else {
+		kernel.Provenance.LinuxEmulated
+	}
+	let qemuProv = if os == "linux" {
+		kernel.Provenance.LinuxKvm
+	} else {
+		kernel.Provenance.LinuxEmulated
+	}
+	[
+		ProbeSpec{
+			tool: "adb"
+			binary: "adb"
+			kind: .Android
+			provenance: DriverKind.Android.DefaultProvenance()
+			versionHint: "Android Platform-Tools"
+			licensing: "Apache-2.0 (Android SDK Platform-Tools)"
+			limits: "Requires USB debugging or running emulator; app data pull/push requires debuggable or root build."
+			requiresMacOs: false
+		},
+		ProbeSpec{
+			tool: "emulator"
+			binary: "emulator"
+			kind: .Android
+			provenance: .LinuxEmulated
+			versionHint: "Android Emulator"
+			licensing: "Android SDK License Agreement (proprietary binary redistribution prohibited)"
+			limits: "Quick Boot snapshots require matching AVD disk/ABI; hardware acceleration requires KVM/HVF."
+			requiresMacOs: false
+		},
+		ProbeSpec{
+			tool: "xcrun simctl"
+			binary: "xcrun"
+			kind: .MacNative
+			provenance: macProv
+			versionHint: "Xcode Command Line Tools"
+			licensing: "Apple Xcode and Apple SDKs Agreement (genuine Apple hardware required)"
+			limits: "macOS host only; mandatory for sign, archive, release, kmp-link, and xcode-asset steps."
+			requiresMacOs: true
+		},
+		ProbeSpec{
+			tool: "xcodebuild"
+			binary: "xcodebuild"
+			kind: .MacNative
+			provenance: macProv
+			versionHint: "Xcode Build System"
+			licensing: "Apple Xcode and Apple SDKs Agreement (genuine Apple hardware required)"
+			limits: "macOS host only; cannot be replaced by Linux emulation for Apple signing or archives."
+			requiresMacOs: true
+		},
+		ProbeSpec{
+			tool: "hdc"
+			binary: "hdc"
+			kind: .Harmony
+			provenance: .HarmonyDevice
+			versionHint: "HarmonyOS Device Connector"
+			licensing: "Apache-2.0 (OpenHarmony developtools_hdc)"
+			limits: "Requires HarmonyOS/OpenHarmony emulator or device with developer mode enabled."
+			requiresMacOs: false
+		},
+		ProbeSpec{
+			tool: "qemu-system-x86_64"
+			binary: "qemu-system-x86_64"
+			kind: .QemuVm
+			provenance: qemuProv
+			versionHint: "QEMU x86_64"
+			licensing: "GPL-2.0-or-later (QEMU)"
+			limits: "Deterministic icount replay uses TCG software emulation (single vCPU; mutually exclusive with KVM/HVF)."
+			requiresMacOs: false
+		},
+		ProbeSpec{
+			tool: "qemu-system-aarch64"
+			binary: "qemu-system-aarch64"
+			kind: .QemuVm
+			provenance: qemuProv
+			versionHint: "QEMU aarch64"
+			licensing: "GPL-2.0-or-later (QEMU)"
+			limits: "Deterministic icount replay uses TCG; HVF/KVM accelerate non-RR execution."
+			requiresMacOs: false
+		},
+		ProbeSpec{
+			tool: "sqlite3"
+			binary: "sqlite3"
+			kind: .Local
+			provenance: .LocalHost
+			versionHint: "SQLite CLI"
+			licensing: "Public Domain (SQLite)"
+			limits: "Optional fallback only; oakbox pure-Lin verifier does not require sqlite3 binary."
+			requiresMacOs: false
+		},
+	]
+}
+
+/// Converts probed driver records into `kernel.NodeDescriptor` candidates for routing.
+pub fun ProbesToNodes(probes: List[DriverProbeResult]) -> List[kernel.NodeDescriptor] {
+	let nodes: List[kernel.NodeDescriptor] = []
+	nodes.Push(kernel.NodeDescriptor{
+		id: "local-host-0"
+		provenance: .LocalHost
+		available: true
+		priority: 10
+		labels: ["driver": "local"]
+	})
+	for p in probes {
+		if p.tool == "sqlite3" {
+			continue
+		}
+		let labels: Map[String, String] = [:]
+		labels.Set("driver", p.driverKind.Name())
+		labels.Set("tool", p.tool)
+		nodes.Push(kernel.NodeDescriptor{
+			id: p.tool.Replace(" ", "-") + "-" + p.hostOs
+			provenance: p.provenance
+			available: p.available
+			priority: if p.available { 50 } else { 0 }
+			labels: labels
+		})
+	}
+	nodes
+}

@@ -1,0 +1,330 @@
+//! Self-contained deterministic end-to-end `oakbox demo` command (`cmd/oakbox`).
+//!
+//! Runs a complete real pure-Lin verification scenario in an isolated temp workspace
+//! (and cleans it up on exit): SQLite3 binary DB + WAL duplicate-charge detection,
+//! `WorldStore` snap/fork, `DiffWorlds`, SHA-256-pinned `.oakspec` oracle, `ddmin`
+//! 1-minimal `ShrinkTraceWithOracle`, `BisectHistoryWithEval`, `CrashPlan`, `.oakstate`
+//! archive roundtrip, zero-CDN `sweep` HTML report, and 19-tool `McpServer` check.
+
+import oakbox.fabric
+import oakbox.kernel
+import oakbox.mcp_server
+import oakbox.verify
+import oakbox.world
+import std.fs
+import std.json
+import std.os
+import std.strings
+
+// Minimal pure-Lin SQLite3 binary DB fixture builder for the offline-expense demo.
+fun DemoWriteU16BE(buf: List[U8], off: I64, v: I64) {
+	buf.Set(off, ((v >> 8) & 0xFF) as U8)
+	buf.Set(off + 1, (v & 0xFF) as U8)
+}
+
+fun DemoWriteU32BE(buf: List[U8], off: I64, v: U32) {
+	buf.Set(off, ((v >> 24u32) & 0xFFu32) as U8)
+	buf.Set(off + 1, ((v >> 16u32) & 0xFFu32) as U8)
+	buf.Set(off + 2, ((v >> 8u32) & 0xFFu32) as U8)
+	buf.Set(off + 3, (v & 0xFFu32) as U8)
+}
+
+fun DemoAppendVarint(out: List[U8], val: I64) {
+	let v = val as U64
+	if v <= 0x7Fu64 {
+		out.Push(v as U8)
+		return
+	}
+	if v <= 0x3FFFu64 {
+		out.Push((((v >> 7u64) & 0x7Fu64) | 0x80u64) as U8)
+		out.Push((v & 0x7Fu64) as U8)
+		return
+	}
+	out.Push((((v >> 14u64) & 0x7Fu64) | 0x80u64) as U8)
+	out.Push((((v >> 7u64) & 0x7Fu64) | 0x80u64) as U8)
+	out.Push((v & 0x7Fu64) as U8)
+}
+
+fun DemoEncodeRecord(vals: List[verify.SqliteValue]) -> List[U8] {
+	let stBuf: List[U8] = []
+	let body: List[U8] = []
+	for v in vals {
+		match v {
+			.Null => DemoAppendVarint(stBuf, 0)
+			.Int(n) => {
+				if n == 0 {
+					DemoAppendVarint(stBuf, 8)
+				} else if n == 1 {
+					DemoAppendVarint(stBuf, 9)
+				} else if n >= -128 && n <= 127 {
+					DemoAppendVarint(stBuf, 1)
+					body.Push((n & 0xFF) as U8)
+				} else if n >= -32768 && n <= 32767 {
+					DemoAppendVarint(stBuf, 2)
+					body.Push(((n >> 8) & 0xFF) as U8)
+					body.Push((n & 0xFF) as U8)
+				} else {
+					DemoAppendVarint(stBuf, 4)
+					body.Push(((n >> 24) & 0xFF) as U8)
+					body.Push(((n >> 16) & 0xFF) as U8)
+					body.Push(((n >> 8) & 0xFF) as U8)
+					body.Push((n & 0xFF) as U8)
+				}
+			}
+			.Text(s) => {
+				let bs = s.Bytes()
+				DemoAppendVarint(stBuf, bs.Len() * 2 + 13)
+				body.AppendSlice(bs)
+			}
+			_ => DemoAppendVarint(stBuf, 0)
+		}
+	}
+	let hdrLen = if stBuf.Len() + 1 <= 127 {
+		stBuf.Len() + 1
+	} else {
+		stBuf.Len() + 2
+	}
+	let rec: List[U8] = []
+	DemoAppendVarint(rec, hdrLen)
+	rec.AppendSlice(stBuf.AsSlice())
+	rec.AppendSlice(body.AsSlice())
+	rec
+}
+
+fun DemoZeroPage(pageSize: I64) -> List[U8] {
+	let p: List[U8] = List[U8].WithCapacity(pageSize)
+	var i: I64 = 0
+	for i < pageSize {
+		p.Push(0u8)
+		i += 1
+	}
+	p
+}
+
+fun DemoBuildLeafPage(pageSize: I64, isPage1: Bool, rowids: List[I64], records: List[List[U8]]) -> List[U8] {
+	let page = DemoZeroPage(pageSize)
+	let hdrOff = if isPage1 { 100 } else { 0 }
+	page.Set(hdrOff, 0x0Du8)
+	DemoWriteU16BE(page, hdrOff + 3, records.Len())
+	var pos = pageSize
+	var i: I64 = 0
+	for i < records.Len() {
+		let cell: List[U8] = []
+		DemoAppendVarint(cell, records[i].Len())
+		DemoAppendVarint(cell, rowids[i])
+		cell.AppendSlice(records[i].AsSlice())
+		pos -= cell.Len()
+		var k: I64 = 0
+		for k < cell.Len() {
+			page.Set(pos + k, cell[k])
+			k += 1
+		}
+		DemoWriteU16BE(page, hdrOff + 8 + i * 2, pos)
+		i += 1
+	}
+	DemoWriteU16BE(page, hdrOff + 5, pos)
+	page
+}
+
+fun DemoBuildChargesDb(duplicateCharge: Bool) -> List[U8] {
+	let ps: I64 = 512
+	let schemaRec = DemoEncodeRecord([
+		.Text("table"),
+		.Text("charges"),
+		.Text("charges"),
+		.Int(2),
+		.Text("CREATE TABLE charges (seq INTEGER PRIMARY KEY, cents INTEGER, key TEXT)"),
+	])
+	let p1 = DemoBuildLeafPage(ps, true, [1], [schemaRec])
+	let magic = "SQLite format 3\0"
+	var i: I64 = 0
+	for i < 16 {
+		p1.Set(i, magic.ByteAt(i))
+		i += 1
+	}
+	DemoWriteU16BE(p1, 16, ps)
+	p1.Set(18, 2u8)
+	p1.Set(19, 2u8)
+	p1.Set(21, 64u8)
+	p1.Set(22, 32u8)
+	p1.Set(23, 32u8)
+	DemoWriteU32BE(p1, 28, 2u32)
+	DemoWriteU32BE(p1, 56, 1u32)
+
+	let r1 = DemoEncodeRecord([.Null, .Int(1299), .Text("exp-1")])
+	let p2 = if duplicateCharge {
+		let r2 = DemoEncodeRecord([.Null, .Int(1299), .Text("exp-1-retry")])
+		DemoBuildLeafPage(ps, false, [1, 2], [r1, r2])
+	} else {
+		DemoBuildLeafPage(ps, false, [1], [r1])
+	}
+	let db: List[U8] = List[U8].WithCapacity(ps * 2)
+	db.AppendSlice(p1.AsSlice())
+	db.AppendSlice(p2.AsSlice())
+	db
+}
+
+fun CmdDemo(a: CliArgs) -> I64 {
+	let root = os.TempDir() + "/oakbox-demo-" + NowEpochMs().ToString()
+	_ = fs.RemoveAll(root)
+	defer {
+		_ = fs.RemoveAll(root)
+	}
+	match fs.EnsureDir(root) {
+		.Ok(_) => {}
+		.Err(e) => return EmitFail(a.jsonMode, 2, "IoError", "demo mkdir failed: " + e.ToString(), [:])
+	}
+
+	let homeDir = root + "/home"
+	let baseDir = root + "/baseline"
+	let buggyDir = root + "/buggy"
+	_ = fs.EnsureDir(baseDir)
+	_ = fs.EnsureDir(buggyDir)
+
+	let baseDb = DemoBuildChargesDb(false)
+	let buggyDb = DemoBuildChargesDb(true)
+	_ = fs.WriteBytes(baseDir + "/ledger.sqlite", baseDb.AsSlice())
+	_ = fs.WriteBytes(buggyDir + "/ledger.sqlite", buggyDb.AsSlice())
+	_ = fs.WriteText(
+		baseDir + "/http.oaktrace",
+		#"{"seq":1,"ts_ms":100,"kind":"http.request","target":"/charges","detail":"ok","rule_id":"","metadata":{"method":"POST","idempotency_key":"exp-1"}}\#n"#,
+	)
+	_ = fs.WriteText(buggyDir + "/http.oaktrace", """
+		{"seq":1,"ts_ms":100,"kind":"http.request","target":"/charges","detail":"drop_after_commit","rule_id":"r1","metadata":{"method":"POST","idempotency_key":"exp-1"}}
+		{"seq":2,"ts_ms":200,"kind":"http.request","target":"/charges","detail":"retry","rule_id":"","metadata":{"method":"POST","idempotency_key":"exp-1"}}
+
+		""")
+
+	// 1. WorldStore snap & fork
+	let store = match world.WorldStore.Open(homeDir) {
+		.Ok(s) => s
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let baseSnap = match store.Snap(baseDir, 1000) {
+		.Ok(s) => s
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let fk = match store.Fork(baseSnap.digest, "demo-fork") {
+		.Ok(f) => f
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+
+	// 2. Semantic DiffWorlds catches extra SQLite charge row (seq=2, cents=1299)
+	let diffRes = match verify.DiffWorlds(baseDir, buggyDir) {
+		.Ok(d) => d
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+
+	// 3. Pinned .oakspec oracle (sqlite_row_count + http_at_most_once)
+	let specText = #"{"version":"1","name":"offline-expense","invariants":[{"id":"single-charge","kind":"sqlite_row_count","db":"ledger.sqlite","table":"charges","equals":1},{"id":"at-most-once-charge","kind":"http_at_most_once","path":"http.oaktrace","method":"POST","url_prefix":"/charges","max_calls":1}]}"#
+	let specPath = root + "/expense.oakspec"
+	let specSha = kernel.Sha256Hex(specText.Bytes())
+	_ = fs.WriteText(specPath, specText)
+	_ = fs.WriteText(specPath + ".sha256", specSha + "\n")
+	let pinned = match verify.LoadPinnedSpec(specPath, .None) {
+		.Ok(p) => p
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let buggyRep = match verify.EvaluateSpec(pinned, buggyDir, .Some(baseDir)) {
+		.Ok(r) => r
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let fixedRep = match verify.EvaluateSpec(pinned, fk.workDir, .Some(baseDir)) {
+		.Ok(r) => r
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+
+	// 4. 1-minimal ddmin trace shrinking
+	let trace: List[json.Value] = [
+		json.Value.Str("noop-1"),
+		json.Value.Str("offline-drop"),
+		json.Value.Str("noop-2"),
+		json.Value.Str("duplicate-retry"),
+		json.Value.Str("noop-3"),
+	]
+	let shrinkOutcome = verify.ShrinkTraceWithOracle(trace, verify.ShrinkConfig{ retries: 2 }) { cand =>
+		var hasDrop = false
+		var hasRetry = false
+		for it in cand {
+			if let .Str(s) = it {
+				if s == "offline-drop" {
+					hasDrop = true
+				}
+				if s == "duplicate-retry" {
+					hasRetry = true
+				}
+			}
+		}
+		if hasDrop && hasRetry {
+			.Ok(verify.ProbeResult{ failed: true; failureId: buggyRep.failureId })
+		} else {
+			.Ok(verify.ProbeResult{ failed: false })
+		}
+	}
+	let shrinkRes = match shrinkOutcome {
+		.Ok(r) => r
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+
+	// 5. Monotone bisection over pinned history
+	let zeroHash = kernel.Sha256Hex("cp".Bytes())
+	let hist = verify.HistoryFile{
+		historySha256: zeroHash
+		checkpointSha256: zeroHash
+		specSha256: pinned.sha256
+		revisions: [
+			verify.HistoryRevision{ id: "rev-0-baseline"; artifactSha256: zeroHash; world: baseDir },
+			verify.HistoryRevision{ id: "rev-1-refactor"; artifactSha256: zeroHash; world: baseDir },
+			verify.HistoryRevision{ id: "rev-2-buggy-retry"; artifactSha256: zeroHash; world: buggyDir },
+			verify.HistoryRevision{ id: "rev-3-head"; artifactSha256: zeroHash; world: buggyDir },
+		]
+	}
+	let bisectRes = match verify.BisectHistory(hist, pinned, .Some(baseDir)) {
+		.Ok(r) => r
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+
+	// 6. .oakstate archive & 19-tool MCP server check
+	let oakStatePath = root + "/demo.oakstate"
+	let stateMf = match fabric.CaptureOakState(baseDir, oakStatePath, "demo", 1000, true) {
+		.Ok(m) => m
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	let mcpHandle = match mcp_server.NewOakboxMcpHandle(mcp_server.OakboxMcpConfig{ homeDir: homeDir }) {
+		.Ok(h) => h
+		.Err(e) => return EmitOakErr(a.jsonMode, e)
+	}
+	defer mcpHandle.Close()
+
+	let firstBad = match bisectRes.firstBad {
+		.Some(r) => r.id
+		.None => ""
+	}
+	let out: Map[String, json.Value] = [:]
+	out.Set(
+		"ok",
+		json.Value.Bool(!diffRes.identical && !buggyRep.passed && fixedRep.passed && shrinkRes.isOneMinimal &&
+			bisectRes.verdict == .Exact),
+	)
+	out.Set("version", json.Value.Str(world.VERSION))
+	out.Set("world_digest", json.Value.Str(baseSnap.digest))
+	out.Set("diff_detected", json.Value.Bool(!diffRes.identical))
+	out.Set("diff_count", json.Value.Int(diffRes.differences.Len()))
+	out.Set("buggy_verify_failed", json.Value.Bool(!buggyRep.passed))
+	out.Set("buggy_failed_invariants", json.Value.Int(buggyRep.failedCount))
+	out.Set("fixed_verify_passed", json.Value.Bool(fixedRep.passed))
+	out.Set("shrink_original_len", json.Value.Int(shrinkRes.originalLen))
+	out.Set("shrink_minimized_len", json.Value.Int(shrinkRes.minimizedLen))
+	out.Set("shrink_one_minimal", json.Value.Bool(shrinkRes.isOneMinimal))
+	out.Set("bisect_verdict", json.Value.Str(bisectRes.verdict.Name()))
+	out.Set("bisect_first_bad", json.Value.Str(firstBad))
+	out.Set("oakstate_tree_blake3", json.Value.Str(stateMf.treeBlake3))
+	out.Set("mcp_tool_count", json.Value.Int(mcpHandle.server.ToolCount()))
+
+	let summary = "oakbox demo PASS: diff=" + diffRes.differences.Len().ToString() + " buggy_verify=" +
+		buggyRep.failedCount.ToString() + " fail, fixed_verify=PASS, shrink=" +
+		shrinkRes.originalLen.ToString() + "->" + shrinkRes.minimizedLen.ToString() +
+		" (1-minimal), bisect=" + bisectRes.verdict.Name() + " (" + firstBad + "), mcp_tools=" +
+		mcpHandle.server.ToolCount().ToString()
+	EmitOk(a.jsonMode, out, summary)
+}

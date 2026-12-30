@@ -1,0 +1,10 @@
+@file:When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS && BuildTarget.OS != .Windows)
+
+import std.process
+
+fun RestrictMeshMode0600(path: String) {
+	var cmd = process.Command.New("chmod")
+	_ = cmd.Arg("0600")
+	_ = cmd.Arg(path)
+	_ = cmd.Output()
+}

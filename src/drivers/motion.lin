@@ -1,0 +1,242 @@
+//! Motion recording parser and deterministic stillness/tilt/walk sensor replay (`oakbox.drivers`).
+
+import oakbox.world
+import std.json
+import std.strings
+
+/// Preset/classified sensor motion profile.
+pub enum MotionProfile {
+	Stillness
+	Tilt
+	Walk
+	Custom
+}
+
+def MotionProfile {
+	/// Returns the canonical profile name.
+	pub fun Name(self) -> String {
+		match self {
+			.Stillness => "stillness"
+			.Tilt => "tilt"
+			.Walk => "walk"
+			.Custom => "custom"
+		}
+	}
+
+	/// Parses a canonical profile name.
+	pub fun Parse(s: String) -> MotionProfile {
+		match s.Trim().ToAsciiLower() {
+			"stillness" | "still" | "idle" => .Stillness
+			"tilt" | "rotate" => .Tilt
+			"walk" | "walking" | "stride" => .Walk
+			_ => .Custom
+		}
+	}
+}
+
+def MotionProfile: Eq {
+	pub fun Eq(self, other: MotionProfile) -> Bool {
+		self.Name() == other.Name()
+	}
+}
+
+/// 3-axis vector sample (accelerometer m/s^2 or gyroscope rad/s).
+pub struct Vec3 {
+	pub x: F64
+	pub y: F64
+	pub z: F64
+}
+
+/// Single deterministic sensor frame inside a motion recording.
+pub struct MotionFrame {
+	pub step: I64
+	pub tsMs: I64
+	pub accel: Vec3
+	pub gyro: Vec3
+}
+
+/// Parsed motion recording JSON document.
+pub struct MotionRecording {
+	pub name: String
+	pub profile: MotionProfile
+	pub sampleRateHz: I64
+	pub frames: List[MotionFrame]
+}
+
+/// Result returned by `PlayMotion(recordingJson, step, target)`.
+pub struct MotionStepResult {
+	pub target: String
+	pub profile: MotionProfile
+	pub step: I64
+	pub totalSteps: I64
+	pub frame: MotionFrame
+	pub accelMagnitude: F64
+	pub argv: List[String]
+}
+
+/// Parses a JSON motion recording (`{ "name": ..., "profile": ..., "sample_rate_hz": ..., "frames": [...] }`).
+pub fun ParseMotionRecording(recordingJson: String) -> MotionRecording ! world.OakError {
+	let trimmed = recordingJson.Trim()
+	if trimmed.Len() == 0 {
+		return .Err(world.OakError.New(.InvalidInput, "motion recording JSON cannot be empty"))
+	}
+	let val = match json.Parse(trimmed) {
+		.Ok(v) => v
+		.Err(e) => return .Err(world.OakError.New(.JsonError, "motion JSON parse failed: " + e.ToString()))
+	}
+	let name = val.GetStr("name") ?? "unnamed"
+	let profile = MotionProfile.Parse(val.GetStr("profile") ?? "custom")
+	let rate = val.GetInt("sample_rate_hz") ?? 50
+	if rate <= 0 || rate > 1000 {
+		return .Err(world.OakError.New(.InvalidInput, "motion sample_rate_hz must be 1..=1000"))
+	}
+	let rawFrames = match val.GetArr("frames") {
+		.Some(arr) => arr
+		.None => return .Err(world.OakError.New(.JsonError, "motion recording missing 'frames' array"))
+	}
+	if rawFrames.Len() == 0 {
+		return .Err(world.OakError.New(.InvalidInput, "motion recording must contain at least one frame"))
+	}
+	let frames: List[MotionFrame] = []
+	var idx: I64 = 0
+	for rf in rawFrames {
+		let stepNum = rf.GetInt("step") ?? idx
+		let tsMs = rf.GetInt("ts_ms") ?? idx * (1000 / rate)
+		let ax = ReadNumOr(rf, "ax", 0.0)
+		let ay = ReadNumOr(rf, "ay", 0.0)
+		let az = ReadNumOr(rf, "az", 9.81)
+		let gx = ReadNumOr(rf, "gx", 0.0)
+		let gy = ReadNumOr(rf, "gy", 0.0)
+		let gz = ReadNumOr(rf, "gz", 0.0)
+		frames.Push(MotionFrame{
+			step: stepNum
+			tsMs: tsMs
+			accel: Vec3{ x: ax; y: ay; z: az }
+			gyro: Vec3{ x: gx; y: gy; z: gz }
+		})
+		idx += 1
+	}
+	.Ok(MotionRecording{
+		name: name
+		profile: profile
+		sampleRateHz: rate
+		frames: frames
+	})
+}
+
+/// Evaluates `step` of `recordingJson` for `target` and constructs safe direct-argv
+/// sensor replay arguments (no shell injection).
+pub fun PlayMotion(recordingJson: String, step: I64, target: String) -> MotionStepResult ! world.OakError {
+	try ValidateSafeToken(target, "motion target")
+	let rec = try ParseMotionRecording(recordingJson)
+	if step < 0 || step >= rec.frames.Len() {
+		return .Err(world.OakError.New(
+			.InvalidInput,
+			"motion step " + step.ToString() + " out of range 0.." + rec.frames.Len().ToString(),
+		))
+	}
+	let frame = rec.frames[step]
+	let magSq = frame.accel.x * frame.accel.x + frame.accel.y * frame.accel.y + frame.accel.z * frame.accel.z
+	let mag = SqrtApprox(magSq)
+	let accelVal = FmtNum(frame.accel.x) + ":" + FmtNum(frame.accel.y) + ":" + FmtNum(frame.accel.z)
+	let argv = ["-s", target, "emu", "sensor", "set", "acceleration", accelVal]
+	.Ok(MotionStepResult{
+		target: target
+		profile: rec.profile
+		step: step
+		totalSteps: rec.frames.Len()
+		frame: frame
+		accelMagnitude: mag
+		argv: argv
+	})
+}
+
+/// Generates a deterministic synthetic JSON recording for `profile` (`stillness`, `tilt`, or `walk`).
+pub fun BuildPresetMotionJson(profile: MotionProfile, frameCount: I64) -> String ! world.OakError {
+	if frameCount <= 0 || frameCount > 1000 {
+		return .Err(world.OakError.New(.InvalidInput, "frameCount must be 1..=1000"))
+	}
+	let arr: List[json.Value] = []
+	var i: I64 = 0
+	for i < frameCount {
+		let obj: Map[String, json.Value] = [:]
+		obj.Set("step", json.Value.Int(i))
+		obj.Set("ts_ms", json.Value.Int(i * 20))
+		match profile {
+			.Stillness => {
+				obj.Set("ax", json.Value.Float(0.0))
+				obj.Set("ay", json.Value.Float(0.0))
+				obj.Set("az", json.Value.Float(9.81))
+				obj.Set("gx", json.Value.Float(0.0))
+				obj.Set("gy", json.Value.Float(0.0))
+				obj.Set("gz", json.Value.Float(0.0))
+			}
+			.Tilt => {
+				let frac = i as F64 / frameCount as F64
+				obj.Set("ax", json.Value.Float(frac * 5.0))
+				obj.Set("ay", json.Value.Float(0.0))
+				obj.Set("az", json.Value.Float(9.81 - frac * 1.4))
+				obj.Set("gx", json.Value.Float(0.0))
+				obj.Set("gy", json.Value.Float(0.35))
+				obj.Set("gz", json.Value.Float(0.0))
+			}
+			.Walk => {
+				let phase = if i % 2 == 0 { 1.0 } else { -1.0 }
+				obj.Set("ax", json.Value.Float(phase * 1.8))
+				obj.Set("ay", json.Value.Float(phase * 2.4))
+				obj.Set("az", json.Value.Float(9.81 + phase * 3.1))
+				obj.Set("gx", json.Value.Float(phase * 0.6))
+				obj.Set("gy", json.Value.Float(0.1))
+				obj.Set("gz", json.Value.Float(phase * 0.2))
+			}
+			.Custom => {
+				obj.Set("ax", json.Value.Float(0.0))
+				obj.Set("ay", json.Value.Float(0.0))
+				obj.Set("az", json.Value.Float(9.81))
+				obj.Set("gx", json.Value.Float(0.0))
+				obj.Set("gy", json.Value.Float(0.0))
+				obj.Set("gz", json.Value.Float(0.0))
+			}
+		}
+		arr.Push(json.Value.Obj(obj))
+		i += 1
+	}
+	let root: Map[String, json.Value] = [:]
+	root.Set("name", json.Value.Str("preset-" + profile.Name()))
+	root.Set("profile", json.Value.Str(profile.Name()))
+	root.Set("sample_rate_hz", json.Value.Int(50))
+	root.Set("frames", json.Value.Arr(arr))
+	.Ok(json.Value.Obj(root).Stringify())
+}
+
+fun ReadNumOr(obj: json.Value, key: String, fallback: F64) -> F64 {
+	match obj.GetFloat(key) {
+		.Some(v) => v
+		.None => {
+			match obj.GetInt(key) {
+				.Some(iv) => iv as F64
+				.None => fallback
+			}
+		}
+	}
+}
+
+fun FmtNum(v: F64) -> String {
+	v.ToString()
+}
+
+fun SqrtApprox(x: F64) -> F64 {
+	if x <= 0.0 {
+		return 0.0
+	}
+	var g = x
+	if g < 1.0 {
+		g = 1.0
+	}
+	var i: I64 = 0
+	for i < 20 {
+		g = 0.5 * (g + x / g)
+		i += 1
+	}
+	g
+}

@@ -1,0 +1,511 @@
+//! Native threaded loopback implementation of `FaultProxy`, `StartTcp`, and `StartReplay`.
+
+@file:When(BuildTarget.HAS_THREADS)
+
+import core.atomic
+import std.net
+import std.sync
+import std.time
+
+struct ProxyHandle {
+	listener: net.TcpListener
+	boundHost: String
+	boundPort: U16
+	stopped: ^atomic.Bool
+	wg: sync.WaitGroup
+}
+
+struct RelayHandle {
+	listener: net.TcpListener
+	boundPort: U16
+	stopped: ^atomic.Bool
+	wg: sync.WaitGroup
+}
+
+struct ReplayHandle {
+	listener: net.TcpListener
+	boundPort: U16
+	stopped: ^atomic.Bool
+	wg: sync.WaitGroup
+}
+
+fun PlatProxyPort(h: ProxyHandle) -> U16 {
+	h.boundPort
+}
+
+fun PlatProxyAddr(h: ProxyHandle) -> String {
+	if h.boundHost == "::1" {
+		return "[::1]:" + h.boundPort.ToString()
+	}
+	h.boundHost + ":" + h.boundPort.ToString()
+}
+
+fun PlatStopProxy(var h: ProxyHandle) {
+	h.stopped.Store(true)
+	h.listener.Close()
+	h.wg.Wait()
+}
+
+fun PlatRelayPort(h: RelayHandle) -> U16 {
+	h.boundPort
+}
+
+fun PlatStopRelay(var h: RelayHandle) {
+	h.stopped.Store(true)
+	h.listener.Close()
+	h.wg.Wait()
+}
+
+fun PlatReplayPort(h: ReplayHandle) -> U16 {
+	h.boundPort
+}
+
+fun PlatStopReplay(var h: ReplayHandle) {
+	h.stopped.Store(true)
+	h.listener.Close()
+	h.wg.Wait()
+}
+
+fun ParseLoopbackSocketAddr(host: String, port: U16) -> struct(String, net.SocketAddr) ! OakError {
+	let canonical = try ValidateLoopbackHost(host)
+	let ip = match net.IpAddr.Parse(canonical) {
+		.Some(v) => v
+		.None => return .Err(OakError.New(.InvalidInput, "invalid loopback IP: " + canonical))
+	}
+	.Ok(.(canonical, net.SocketAddr.New(ip, port)))
+}
+
+fun PlatStartProxy(cfg: ProxyConfig, engine: FaultEngine, recorder: ?CassetteRecorder) -> ProxyHandle ! OakError {
+	let bindPair = try ParseLoopbackSocketAddr(cfg.listenHost, cfg.listenPort)
+	_ = try ValidateLoopbackTarget(cfg.upstreamHost, cfg.upstreamPort)
+	let upPair = try ParseLoopbackSocketAddr(cfg.upstreamHost, cfg.upstreamPort)
+	if cfg.maxRequestBytes <= 0 || cfg.maxResponseBytes <= 0 {
+		return .Err(OakError.New(.InvalidInput, "maxRequestBytes/maxResponseBytes must be positive"))
+	}
+	let listener = match net.TcpListener.Listen(bindPair.1) {
+		.Ok(l) => l
+		.Err(e) => return .Err(OakError.New(.NetworkError, "proxy listen failed: " + e.ToString()))
+	}
+	let upHostHdr = if upPair.0 == "::1" {
+		"[::1]:" + cfg.upstreamPort.ToString()
+	} else {
+		upPair.0 + ":" + cfg.upstreamPort.ToString()
+	}
+	let handle = ProxyHandle{
+		listener: listener
+		boundHost: bindPair.0
+		boundPort: listener.Port()
+		stopped: box atomic.Bool.New(false)
+		wg: sync.WaitGroup.New()
+	}
+	let lCopy = handle.listener
+	let stopRef = handle.stopped
+	let wgRef = handle.wg
+	wgRef.Add(1)
+	_ = spawn {
+		defer wgRef.Done()
+		for !stopRef.Load() {
+			let client = match lCopy.Accept() {
+				.Ok(s) => s
+				.Err(_) => {
+					if stopRef.Load() {
+						return
+					}
+					time.SleepMillis(1)
+					continue
+				}
+			}
+			wgRef.Add(1)
+			_ = spawn {
+				defer wgRef.Done()
+				var conn = client
+				defer conn.Close()
+				HandleHttpClient(var conn, upPair.1, upHostHdr, cfg, engine, recorder)
+			}
+		}
+	}
+	.Ok(handle)
+}
+
+fun PlatStartTcp(cfg: TcpRelayConfig, engine: FaultEngine) -> RelayHandle ! OakError {
+	let bindPair = try ParseLoopbackSocketAddr(cfg.listenHost, cfg.listenPort)
+	_ = try ValidateLoopbackTarget(cfg.upstreamHost, cfg.upstreamPort)
+	let upPair = try ParseLoopbackSocketAddr(cfg.upstreamHost, cfg.upstreamPort)
+	let listener = match net.TcpListener.Listen(bindPair.1) {
+		.Ok(l) => l
+		.Err(e) => return .Err(OakError.New(.NetworkError, "tcp relay listen failed: " + e.ToString()))
+	}
+	let handle = RelayHandle{
+		listener: listener
+		boundPort: listener.Port()
+		stopped: box atomic.Bool.New(false)
+		wg: sync.WaitGroup.New()
+	}
+	let lCopy = handle.listener
+	let stopRef = handle.stopped
+	let wgRef = handle.wg
+	let timeout = time.Duration.FromMillis(if cfg.ioTimeoutMs > 0 {
+		cfg.ioTimeoutMs
+	} else {
+		5000
+	})
+	wgRef.Add(1)
+	_ = spawn {
+		defer wgRef.Done()
+		for !stopRef.Load() {
+			let client = match lCopy.Accept() {
+				.Ok(s) => s
+				.Err(_) => {
+					if stopRef.Load() {
+						return
+					}
+					time.SleepMillis(1)
+					continue
+				}
+			}
+			wgRef.Add(1)
+			_ = spawn {
+				defer wgRef.Done()
+				var cConn = client
+				defer cConn.Close()
+				if engine.IsOffline() {
+					_ = cConn.Shutdown(.Both)
+					return
+				}
+				var uConn = match net.TcpStream.ConnectWith(
+					upPair.1,
+					net.ConnectConfig{ timeout: timeout; noDelay: true; keepAlive: false },
+				) {
+					.Ok(s) => s
+					.Err(_) => return
+				}
+				defer uConn.Close()
+				cConn.SetReadTimeout(timeout)
+				cConn.SetWriteTimeout(timeout)
+				uConn.SetReadTimeout(timeout)
+				uConn.SetWriteTimeout(timeout)
+				let relayWg = sync.WaitGroup.New()
+				relayWg.Add(1)
+				let cShare = cConn
+				let uShare = uConn
+				_ = spawn {
+					defer relayWg.Done()
+					var cLocal = cShare
+					var uLocal = uShare
+					PumpTcp(var cLocal, var uLocal)
+					_ = uLocal.Shutdown(.Write)
+				}
+				PumpTcp(var uConn, var cConn)
+				_ = cConn.Shutdown(.Write)
+				relayWg.Wait()
+			}
+		}
+	}
+	.Ok(handle)
+}
+
+fun PumpTcp(var src: net.TcpStream, var dst: net.TcpStream) {
+	for true {
+		let buf: List[U8] = []
+		let n = match src.Read(buf, 8192) {
+			.Ok(k) => k
+			.Err(_) => return
+		}
+		if n <= 0 {
+			return
+		}
+		match WriteAllTcp(var dst, buf.AsSlice()) {
+			.Ok(_) => {}
+			.Err(_) => return
+		}
+	}
+}
+
+fun PlatStartReplay(cfg: ReplayConfig, matcher: CassetteMatcher) -> ReplayHandle ! OakError {
+	let bindPair = try ParseLoopbackSocketAddr(cfg.listenHost, cfg.listenPort)
+	if cfg.maxRequestBytes <= 0 {
+		return .Err(OakError.New(.InvalidInput, "maxRequestBytes must be positive"))
+	}
+	let listener = match net.TcpListener.Listen(bindPair.1) {
+		.Ok(l) => l
+		.Err(e) => return .Err(OakError.New(.NetworkError, "replay listen failed: " + e.ToString()))
+	}
+	let handle = ReplayHandle{
+		listener: listener
+		boundPort: listener.Port()
+		stopped: box atomic.Bool.New(false)
+		wg: sync.WaitGroup.New()
+	}
+	let lCopy = handle.listener
+	let stopRef = handle.stopped
+	let wgRef = handle.wg
+	let timeout = time.Duration.FromMillis(if cfg.ioTimeoutMs > 0 {
+		cfg.ioTimeoutMs
+	} else {
+		5000
+	})
+	wgRef.Add(1)
+	_ = spawn {
+		defer wgRef.Done()
+		for !stopRef.Load() {
+			let client = match lCopy.Accept() {
+				.Ok(s) => s
+				.Err(_) => {
+					if stopRef.Load() {
+						return
+					}
+					time.SleepMillis(1)
+					continue
+				}
+			}
+			wgRef.Add(1)
+			_ = spawn {
+				defer wgRef.Done()
+				var conn = client
+				defer conn.Close()
+				conn.SetReadTimeout(timeout)
+				conn.SetWriteTimeout(timeout)
+				let req = match ReadHttpRequest(var conn, cfg.maxRequestBytes) {
+					.Ok(r) => r
+					.Err(_) => return
+				}
+				if req.method == "CONNECT" {
+					let wire = BuildHttpResponseBytes(405, "text/plain", "CONNECT rejected".Bytes())
+					_ = WriteAllTcp(var conn, wire.AsSlice())
+					return
+				}
+				if HasExpect100Continue(req.headers) {
+					let wire = BuildHttpResponseBytes(417, "text/plain", "Expect: 100-continue rejected".Bytes())
+					_ = WriteAllTcp(var conn, wire.AsSlice())
+					return
+				}
+				let ct = FindHeaderValue(req.headers, "content-type")
+				match matcher.MatchNext(req.method, req.target, ct, req.body.AsSlice()) {
+					.Ok(ex) => {
+						let wire = BuildReplayResponseBytes(ex)
+						_ = WriteAllTcp(var conn, wire.AsSlice())
+					}
+					.Err(e) => {
+						let status = if e.kind == .OpaqueRefused { 415 } else { 409 }
+						let wire = BuildHttpResponseBytes(status, "text/plain", e.message.Bytes())
+						_ = WriteAllTcp(var conn, wire.AsSlice())
+					}
+				}
+			}
+		}
+	}
+	.Ok(handle)
+}
+
+fun HandleHttpClient(
+	var client: net.TcpStream,
+	upstreamAddr: net.SocketAddr,
+	upstreamHostHeader: String,
+	cfg: ProxyConfig,
+	engine: FaultEngine,
+	recorder: ?CassetteRecorder,
+) {
+	let timeout = time.Duration.FromMillis(if cfg.ioTimeoutMs > 0 {
+		cfg.ioTimeoutMs
+	} else {
+		5000
+	})
+	client.SetReadTimeout(timeout)
+	client.SetWriteTimeout(timeout)
+	let req = match ReadHttpRequest(var client, cfg.maxRequestBytes) {
+		.Ok(r) => r
+		.Err(_) => return
+	}
+	if req.method == "CONNECT" {
+		let wire = BuildHttpResponseBytes(405, "text/plain", "CONNECT method rejected by oakbox proxy".Bytes())
+		_ = WriteAllTcp(var client, wire.AsSlice())
+		return
+	}
+	if HasExpect100Continue(req.headers) {
+		let wire = BuildHttpResponseBytes(417, "text/plain", "Expect: 100-continue rejected by oakbox proxy".Bytes())
+		_ = WriteAllTcp(var client, wire.AsSlice())
+		return
+	}
+	let vTimeMs = engine.Clock().NowMs()
+	let decision = engine.Evaluate(req.method, req.target)
+
+	match decision.action {
+		.ResetTcp => {
+			_ = client.Shutdown(.Both)
+			return
+		}
+		.Offline => {
+			_ = client.Shutdown(.Both)
+			return
+		}
+		.InjectStatus(code, bodyStr) => {
+			let wire = BuildHttpResponseBytes(code, "application/json", bodyStr.Bytes())
+			_ = WriteAllTcp(var client, wire.AsSlice())
+			return
+		}
+		.DelayMs(ms) => {
+			if ms > 0 {
+				time.SleepMillis(ms)
+			}
+			ForwardAndReply(
+				var client,
+				upstreamAddr,
+				upstreamHostHeader,
+				req,
+				vTimeMs,
+				timeout,
+				cfg.maxResponseBytes,
+				recorder,
+				0,
+				-1,
+			)
+		}
+		.Pass => {
+			ForwardAndReply(
+				var client,
+				upstreamAddr,
+				upstreamHostHeader,
+				req,
+				vTimeMs,
+				timeout,
+				cfg.maxResponseBytes,
+				recorder,
+				0,
+				-1,
+			)
+		}
+		.Reconnect => {
+			ForwardAndReply(
+				var client,
+				upstreamAddr,
+				upstreamHostHeader,
+				req,
+				vTimeMs,
+				timeout,
+				cfg.maxResponseBytes,
+				recorder,
+				0,
+				-1,
+			)
+		}
+		.DropProbability(_) => {
+			ForwardAndReply(
+				var client,
+				upstreamAddr,
+				upstreamHostHeader,
+				req,
+				vTimeMs,
+				timeout,
+				cfg.maxResponseBytes,
+				recorder,
+				0,
+				-1,
+			)
+		}
+		.DropAfterCommit => {
+			let resp = match ForwardToUpstream(upstreamAddr, upstreamHostHeader, req, vTimeMs, timeout, cfg.maxResponseBytes) {
+				.Ok(r) => r
+				.Err(_) => return
+			}
+			MaybeRecord(recorder, vTimeMs, req, resp)
+			let meta: Map[String, String] = [:]
+			meta.Set("upstream_status", resp.status.ToString())
+			meta.Set("upstream_body_bytes", resp.body.Len().ToString())
+			meta.Set("client_reply_bytes", "0")
+			_ = engine.RecordEvent(
+				"fault.drop_after_commit.confirmed",
+				req.method + " " + StripQueryString(req.target),
+				decision.matchedRuleId,
+				"upstream committed and replied; dropped client connection with 0 bytes",
+				meta,
+			)
+			_ = client.Shutdown(.Both)
+			return
+		}
+		.TruncateBody(maxBytes) => {
+			ForwardAndReply(
+				var client,
+				upstreamAddr,
+				upstreamHostHeader,
+				req,
+				vTimeMs,
+				timeout,
+				cfg.maxResponseBytes,
+				recorder,
+				1,
+				maxBytes,
+			)
+		}
+		.CorruptJson => {
+			ForwardAndReply(
+				var client,
+				upstreamAddr,
+				upstreamHostHeader,
+				req,
+				vTimeMs,
+				timeout,
+				cfg.maxResponseBytes,
+				recorder,
+				2,
+				-1,
+			)
+		}
+	}
+}
+
+fun ForwardAndReply(
+	var client: net.TcpStream,
+	upstreamAddr: net.SocketAddr,
+	upstreamHostHeader: String,
+	req: RawHttpRequest,
+	vTimeMs: I64,
+	timeout: time.Duration,
+	maxResponseBytes: I64,
+	recorder: ?CassetteRecorder,
+	mode: I64,
+	truncBytes: I64,
+) {
+	let resp = match ForwardToUpstream(upstreamAddr, upstreamHostHeader, req, vTimeMs, timeout, maxResponseBytes) {
+		.Ok(r) => r
+		.Err(e) => {
+			let errWire = BuildHttpResponseBytes(502, "text/plain", e.message.Bytes())
+			_ = WriteAllTcp(var client, errWire.AsSlice())
+			return
+		}
+	}
+	MaybeRecord(recorder, vTimeMs, req, resp)
+	if mode == 1 {
+		let trunc = TruncateBodyBytes(resp.body.AsSlice(), truncBytes)
+		let wire = SerializeResponse(resp, trunc.AsSlice(), resp.body.Len(), vTimeMs)
+		_ = WriteAllTcp(var client, wire.AsSlice())
+	} else if mode == 2 {
+		let bad = CorruptJsonBytes(resp.body.AsSlice())
+		let wire = SerializeResponse(resp, bad.AsSlice(), bad.Len(), vTimeMs)
+		_ = WriteAllTcp(var client, wire.AsSlice())
+	} else {
+		let wire = SerializeResponse(resp, resp.body.AsSlice(), resp.body.Len(), vTimeMs)
+		_ = WriteAllTcp(var client, wire.AsSlice())
+	}
+}
+
+fun MaybeRecord(recorder: ?CassetteRecorder, vTimeMs: I64, req: RawHttpRequest, resp: RawHttpResponse) {
+	match recorder {
+		.Some(rec) => {
+			let reqCt = FindHeaderValue(req.headers, "content-type")
+			let respCt = FindHeaderValue(resp.headers, "content-type")
+			_ = rec.Record(
+				vTimeMs,
+				req.method,
+				req.target,
+				HeaderListToMap(req.headers),
+				reqCt,
+				req.body.AsSlice(),
+				resp.status,
+				HeaderListToMap(resp.headers),
+				respCt,
+				resp.body.AsSlice(),
+			)
+		}
+		.None => {}
+	}
+}

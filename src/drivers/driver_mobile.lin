@@ -1,0 +1,338 @@
+//! Mobile & desktop simulator drivers (`android`, `mac-native`, `harmony`) with safe
+//! direct-argv command builders (zero shell injection) (`oakbox.drivers`).
+
+import oakbox.world
+import std.strings
+
+/// Parsed device target entry from `adb devices`, `xcrun simctl list`, or `hdc list targets`.
+pub struct MobileTargetInfo {
+	pub id: String
+	pub state: String
+	pub driver: DriverKind
+}
+
+/// Builds an `android` driver descriptor.
+pub fun NewAndroidDriver(deviceId: String, serial: String, workspaceDir: String) -> SandboxDriver {
+	SandboxDriver{
+		kind: .Android
+		deviceId: deviceId
+		provenance: .LinuxEmulated
+		available: ProbeBinaryOnPath("adb") != .None
+		capabilities: DriverCapabilities{
+			supportsSnapshot: true
+			supportsRestore: true
+			supportsFork: false
+			supportsMotion: true
+			supportsQmp: false
+			supportsOfflineRestore: true
+		}
+		licensingNotice: "Apache-2.0 (adb) / Android SDK License Agreement (emulator)"
+		limitsNotice: "App data tar/pull/push requires debuggable or root build; Quick Boot snapshots require matching AVD."
+		workspaceDir: workspaceDir
+		store: .None
+		activeTarget: serial
+	}
+}
+
+/// Builds a `mac-native` (`xcrun simctl`) driver descriptor. Strictly requires genuine macOS.
+pub fun NewMacNativeDriver(deviceId: String, udid: String, workspaceDir: String) -> SandboxDriver {
+	let onMac = HostOsName() == "macos"
+	let avail = onMac && ProbeBinaryOnPath("xcrun") != .None
+	SandboxDriver{
+		kind: .MacNative
+		deviceId: deviceId
+		provenance: if onMac {
+			.AppleHardware
+		} else {
+			.LinuxEmulated
+		}
+		available: avail
+		capabilities: DriverCapabilities{
+			supportsSnapshot: true
+			supportsRestore: true
+			supportsFork: false
+			supportsMotion: true
+			supportsQmp: false
+			supportsOfflineRestore: true
+		}
+		licensingNotice: "Apple Xcode and Apple SDKs Agreement (genuine Apple hardware required)"
+		limitsNotice: "macOS host only; mandatory for sign, archive, release, kmp-link, and xcode-asset."
+		workspaceDir: workspaceDir
+		store: .None
+		activeTarget: udid
+	}
+}
+
+/// Builds a `harmony` (`hdc`) driver descriptor.
+pub fun NewHarmonyDriver(deviceId: String, connectKey: String, workspaceDir: String) -> SandboxDriver {
+	SandboxDriver{
+		kind: .Harmony
+		deviceId: deviceId
+		provenance: .HarmonyDevice
+		available: ProbeBinaryOnPath("hdc") != .None
+		capabilities: DriverCapabilities{
+			supportsSnapshot: true
+			supportsRestore: true
+			supportsFork: false
+			supportsMotion: true
+			supportsQmp: false
+			supportsOfflineRestore: true
+		}
+		licensingNotice: "Apache-2.0 (OpenHarmony developtools_hdc)"
+		limitsNotice: "Requires HarmonyOS/OpenHarmony target with developer mode enabled."
+		workspaceDir: workspaceDir
+		store: .None
+		activeTarget: connectKey
+	}
+}
+
+// --- Safe Direct-Argv Builders: Android (adb) ---
+
+/// Safe argv for `adb devices`.
+pub fun BuildAdbDevicesArgv() -> List[String] {
+	["devices"]
+}
+
+/// Safe argv for `adb -s <serial> shell am force-stop <pkg>`.
+pub fun BuildAdbForceStopArgv(serial: String, packageName: String) -> List[String] ! world.OakError {
+	try ValidateSafeToken(serial, "adb serial")
+	try ValidateSafeToken(packageName, "android packageName")
+	.Ok(["-s", serial, "shell", "am", "force-stop", packageName])
+}
+
+/// Safe argv for `adb -s <serial> pull <remotePath> <localPath>`.
+pub fun BuildAdbPullArgv(serial: String, remotePath: String, localPath: String) -> List[String] ! world.OakError {
+	try ValidateSafeToken(serial, "adb serial")
+	try ValidateSafeToken(remotePath, "adb remotePath")
+	try ValidateSafeArgv("adb", [localPath])
+	.Ok(["-s", serial, "pull", remotePath, localPath])
+}
+
+/// Safe argv for `adb -s <serial> push <localPath> <remotePath>`.
+pub fun BuildAdbPushArgv(serial: String, localPath: String, remotePath: String) -> List[String] ! world.OakError {
+	try ValidateSafeToken(serial, "adb serial")
+	try ValidateSafeToken(remotePath, "adb remotePath")
+	try ValidateSafeArgv("adb", [localPath])
+	.Ok(["-s", serial, "push", localPath, remotePath])
+}
+
+/// Safe argv for Quick Boot `adb -s <serial> emu avd snapshot save|load|del <name>`.
+pub fun BuildAdbSnapshotArgv(serial: String, op: String, snapshotName: String) -> List[String] ! world.OakError {
+	try ValidateSafeToken(serial, "adb serial")
+	try ValidateSafeToken(snapshotName, "snapshot name")
+	let cleanOp = op.Trim().ToAsciiLower()
+	if cleanOp != "save" && cleanOp != "load" && cleanOp != "del" && cleanOp != "list" {
+		return .Err(world.OakError.New(.InvalidInput, "unsupported avd snapshot op: " + op))
+	}
+	if cleanOp == "list" {
+		return .Ok(["-s", serial, "emu", "avd", "snapshot", "list"])
+	}
+	.Ok(["-s", serial, "emu", "avd", "snapshot", cleanOp, snapshotName])
+}
+
+/// Safe argv for `adb -s <serial> emu kill`.
+pub fun BuildAdbEmuKillArgv(serial: String) -> List[String] ! world.OakError {
+	try ValidateSafeToken(serial, "adb serial")
+	.Ok(["-s", serial, "emu", "kill"])
+}
+
+/// Safe argv for `adb -s <serial> shell run-as <pkg> tar -cf - .` (app data export).
+pub fun BuildAdbAppTarExportArgv(serial: String, packageName: String) -> List[String] ! world.OakError {
+	try ValidateSafeToken(serial, "adb serial")
+	try ValidateSafeToken(packageName, "android packageName")
+	.Ok(["-s", serial, "shell", "run-as", packageName, "tar", "-cf", "-", "."])
+}
+
+/// Parses `adb devices` stdout into structured `MobileTargetInfo` entries.
+pub fun ParseAdbDevicesOutput(stdout: String) -> List[MobileTargetInfo] {
+	let out: List[MobileTargetInfo] = []
+	for line in stdout.Split("\n") {
+		let trimmed = line.Trim()
+		if trimmed.Len() == 0 || trimmed.StartsWith("List of devices") || trimmed.StartsWith("*") {
+			continue
+		}
+		let normalized = trimmed.Replace("\t", " ")
+		let parts = normalized.Split(" ")
+		var id = ""
+		var state = ""
+		for part in parts {
+			let p = part.Trim()
+			if p.Len() == 0 {
+				continue
+			}
+			if id.Len() == 0 {
+				id = p
+			} else if state.Len() == 0 {
+				state = p
+				break
+			}
+		}
+		if id.Len() > 0 && state.Len() > 0 {
+			out.Push(MobileTargetInfo{ id: id; state: state; driver: .Android })
+		}
+	}
+	out
+}
+
+// --- Safe Direct-Argv Builders: macOS/iOS Simulator (xcrun simctl) ---
+
+/// Safe argv for `xcrun simctl list devices --json`.
+pub fun BuildSimctlListArgv() -> List[String] {
+	["simctl", "list", "devices", "--json"]
+}
+
+/// Safe argv for `xcrun simctl terminate <udid> <bundleId>`.
+pub fun BuildSimctlTerminateArgv(udid: String, bundleId: String) -> List[String] ! world.OakError {
+	try ValidateSafeToken(udid, "simctl udid")
+	try ValidateSafeToken(bundleId, "simctl bundleId")
+	.Ok(["simctl", "terminate", udid, bundleId])
+}
+
+/// Safe argv for `xcrun simctl get_app_container <udid> <bundleId> data`.
+pub fun BuildSimctlGetAppContainerArgv(udid: String, bundleId: String) -> List[String] ! world.OakError {
+	try ValidateSafeToken(udid, "simctl udid")
+	try ValidateSafeToken(bundleId, "simctl bundleId")
+	.Ok(["simctl", "get_app_container", udid, bundleId, "data"])
+}
+
+/// Safe argv for `xcrun simctl shutdown <udid>`.
+pub fun BuildSimctlShutdownArgv(udid: String) -> List[String] ! world.OakError {
+	try ValidateSafeToken(udid, "simctl udid")
+	.Ok(["simctl", "shutdown", udid])
+}
+
+// --- Safe Direct-Argv Builders: HarmonyOS (hdc) ---
+
+/// Safe argv for `hdc list targets`.
+pub fun BuildHdcListTargetsArgv() -> List[String] {
+	["list", "targets"]
+}
+
+/// Safe argv for `hdc -t <target> shell aa force-stop <bundleName>`.
+pub fun BuildHdcForceStopArgv(target: String, bundleName: String) -> List[String] ! world.OakError {
+	try ValidateSafeToken(target, "hdc target")
+	try ValidateSafeToken(bundleName, "harmony bundleName")
+	.Ok(["-t", target, "shell", "aa", "force-stop", bundleName])
+}
+
+/// Safe argv for `hdc -t <target> file recv <remotePath> <localPath>`.
+pub fun BuildHdcFileRecvArgv(target: String, remotePath: String, localPath: String) -> List[String] ! world.OakError {
+	try ValidateSafeToken(target, "hdc target")
+	try ValidateSafeToken(remotePath, "hdc remotePath")
+	try ValidateSafeArgv("hdc", [localPath])
+	.Ok(["-t", target, "file", "recv", remotePath, localPath])
+}
+
+/// Safe argv for `hdc -t <target> file send <localPath> <remotePath>`.
+pub fun BuildHdcFileSendArgv(target: String, localPath: String, remotePath: String) -> List[String] ! world.OakError {
+	try ValidateSafeToken(target, "hdc target")
+	try ValidateSafeToken(remotePath, "hdc remotePath")
+	try ValidateSafeArgv("hdc", [localPath])
+	.Ok(["-t", target, "file", "send", localPath, remotePath])
+}
+
+/// Parses `hdc list targets` stdout into structured `MobileTargetInfo` entries.
+pub fun ParseHdcTargetsOutput(stdout: String) -> List[MobileTargetInfo] {
+	let out: List[MobileTargetInfo] = []
+	for line in stdout.Split("\n") {
+		let trimmed = line.Trim()
+		if trimmed.Len() == 0 || trimmed == "[Empty]" {
+			continue
+		}
+		out.Push(MobileTargetInfo{ id: trimmed; state: "connected"; driver: .Harmony })
+	}
+	out
+}
+
+/// Live capture dispatch for mobile drivers (uses safe direct-argv commands; fails closed if unavailable).
+pub fun MobileCapture(driver: SandboxDriver, _sourceDir: String, epochMs: I64) -> DriverSnapshotRef ! world.OakError {
+	if driver.kind == .MacNative && HostOsName() != "macos" {
+		return .Err(world.OakError.New(.Unsupported, "mac-native driver requires genuine macOS hardware"))
+	}
+	if !driver.available {
+		return .Err(world.OakError.New(.Unsupported, "driver toolchain unavailable on host: " + driver.kind.Name()))
+	}
+	let target = if driver.activeTarget.Len() > 0 {
+		driver.activeTarget
+	} else {
+		driver.deviceId
+	}
+	let snapId = driver.kind.Name() + "-" + epochMs.ToString()
+	match driver.kind {
+		.Android => {
+			let argv = try BuildAdbSnapshotArgv(target, "save", snapId)
+			let out = try RunHostCommand("adb", argv, driver.workspaceDir)
+			if out.status != 0 {
+				return .Err(world.OakError.New(.IoError, "adb snapshot save failed: " + out.stderr.Trim()))
+			}
+		}
+		.MacNative => {
+			let argv = try BuildSimctlGetAppContainerArgv(target, "com.oakbox.app")
+			let out = try RunHostCommand("xcrun", argv, driver.workspaceDir)
+			if out.status != 0 {
+				return .Err(world.OakError.New(.IoError, "simctl container lookup failed: " + out.stderr.Trim()))
+			}
+		}
+		.Harmony => {
+			let argv = try BuildHdcFileRecvArgv(target, "/data/app/oakbox.tar", driver.workspaceDir + "/" + snapId + ".tar")
+			let out = try RunHostCommand("hdc", argv, driver.workspaceDir)
+			if out.status != 0 {
+				return .Err(world.OakError.New(.IoError, "hdc sandbox capture failed: " + out.stderr.Trim()))
+			}
+		}
+		_ => return .Err(world.OakError.New(.InvalidInput, "not a mobile driver: " + driver.kind.Name()))
+	}
+	.Ok(DriverSnapshotRef{
+		driver: driver.kind
+		deviceId: driver.deviceId
+		snapshotId: snapId
+		worldDigest: ""
+		epochMs: epochMs
+		bytes: 0
+		metadata: ["target": target]
+	})
+}
+
+/// Live restore dispatch for mobile drivers (uses safe direct-argv commands; fails closed if unavailable).
+pub fun MobileRestore(driver: SandboxDriver, snap: DriverSnapshotRef, _targetDir: String) -> Unit ! world.OakError {
+	if driver.kind == .MacNative && HostOsName() != "macos" {
+		return .Err(world.OakError.New(.Unsupported, "mac-native driver requires genuine macOS hardware"))
+	}
+	if !driver.available {
+		return .Err(world.OakError.New(.Unsupported, "driver toolchain unavailable on host: " + driver.kind.Name()))
+	}
+	let target = if driver.activeTarget.Len() > 0 {
+		driver.activeTarget
+	} else {
+		driver.deviceId
+	}
+	match driver.kind {
+		.Android => {
+			let argv = try BuildAdbSnapshotArgv(target, "load", snap.snapshotId)
+			let out = try RunHostCommand("adb", argv, driver.workspaceDir)
+			if out.status != 0 {
+				return .Err(world.OakError.New(.IoError, "adb snapshot load failed: " + out.stderr.Trim()))
+			}
+		}
+		.MacNative => {
+			let argv = try BuildSimctlShutdownArgv(target)
+			let out = try RunHostCommand("xcrun", argv, driver.workspaceDir)
+			if out.status != 0 {
+				return .Err(world.OakError.New(.IoError, "simctl shutdown failed: " + out.stderr.Trim()))
+			}
+		}
+		.Harmony => {
+			let argv = try BuildHdcFileSendArgv(
+				target,
+				driver.workspaceDir + "/" + snap.snapshotId + ".tar",
+				"/data/app/oakbox.tar",
+			)
+			let out = try RunHostCommand("hdc", argv, driver.workspaceDir)
+			if out.status != 0 {
+				return .Err(world.OakError.New(.IoError, "hdc sandbox restore failed: " + out.stderr.Trim()))
+			}
+		}
+		_ => return .Err(world.OakError.New(.InvalidInput, "not a mobile driver: " + driver.kind.Name()))
+	}
+	.Ok(.())
+}
