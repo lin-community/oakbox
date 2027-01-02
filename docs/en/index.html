@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Oakbox __OAKBOX_VERSION__ · Linux-without-Mac iOS/macOS &amp; AI Verification Sandbox for Lin Programming Language</title>
-  <meta name="description" content="Oakbox __OAKBOX_VERSION__ for the Lin Programming Language (Lin Lang): a two-in-one 100% pure-Lin (0 C FFI) CLI — Half A orchestrates iOS simulators (x86Sim), SwiftUI (xtool), macOS KVM VMs (sysinfo/ssh/vmm@0.2.0), Android, and HarmonyOS without a Mac; Half B gives AI coding agents 19 MCP tools for deterministic snapshots, fault injection, SQLite3+WAL/bplist00 diffing, shrink, and bisect.">
+  <title>Oakbox 0.2.3 · Linux-without-Mac iOS/macOS &amp; AI Verification Sandbox for Lin Programming Language</title>
+  <meta name="description" content="Oakbox 0.2.3 for the Lin Programming Language (Lin Lang): a two-in-one 100% pure-Lin (0 C FFI) CLI — Half A orchestrates iOS simulators (x86Sim), SwiftUI (xtool), macOS KVM VMs (sysinfo/ssh/vmm@0.2.0), Android, and HarmonyOS without a Mac; Half B gives AI coding agents 19 MCP tools for deterministic snapshots, fault injection, SQLite3+WAL/bplist00 diffing, shrink, and bisect.">
   <link rel="canonical" href="https://lin-community.github.io/oakbox/en/">
   <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/oakbox/">
   <link rel="alternate" hreflang="en" href="https://lin-community.github.io/oakbox/en/">
@@ -12,7 +12,7 @@
   <link rel="alternate" type="text/plain" title="LLMs.txt" href="../llms.txt">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Oakbox · Lin Programming Language">
-  <meta property="og:title" content="Oakbox __OAKBOX_VERSION__ · Linux-without-Mac iOS/macOS &amp; AI Verification Sandbox">
+  <meta property="og:title" content="Oakbox 0.2.3 · Linux-without-Mac iOS/macOS &amp; AI Verification Sandbox">
   <meta property="og:description" content="Pure-Lin simbox parity for Lin Programming Language: Linux-without-Mac x86Sim/xtool/KVM macOS VMs plus 19 MCP tools for SQLite3+WAL &amp; bplist00 diff, fault proxy, shrink, and bisect.">
   <meta property="og:url" content="https://lin-community.github.io/oakbox/en/">
   <meta property="og:image" content="https://lin-community.github.io/oakbox/assets/og-card.png">
@@ -21,7 +21,7 @@
   <meta property="og:locale" content="en_US">
   <meta property="og:locale:alternate" content="zh_CN">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Oakbox __OAKBOX_VERSION__ · Linux-without-Mac iOS/macOS &amp; AI Sandbox for Lin Lang">
+  <meta name="twitter:title" content="Oakbox 0.2.3 · Linux-without-Mac iOS/macOS &amp; AI Sandbox for Lin Lang">
   <meta name="twitter:description" content="100% pure-Lin (0 C FFI) dual-core CLI: Linux-without-Mac x86Sim/xtool/macOS KVM VMs + 19-tool AI deterministic verification sandbox.">
   <meta name="twitter:image" content="https://lin-community.github.io/oakbox/assets/og-card.png">
   <script type="application/ld+json">
@@ -35,7 +35,7 @@
     "operatingSystem": "Linux, macOS, WebAssembly",
     "programmingLanguage": "Lin",
     "license": "https://www.apache.org/licenses/LICENSE-2.0",
-    "softwareVersion": "__OAKBOX_VERSION__",
+    "softwareVersion": "0.2.3",
     "codeRepository": "https://github.com/lin-community/oakbox",
     "url": "https://lin-community.github.io/oakbox/en/",
     "description": "100% pure-Lin dual-core CLI and library for the Lin Programming Language: Half A orchestrates iOS simulators (x86Sim), SwiftUI (xtool), macOS KVM VMs, Android, and HarmonyOS (hdc) on Linux without a Mac; Half B provides 19 MCP tools for deterministic snapshots, fault injection, SQLite3+WAL and bplist00 diffing, shrink, and bisect."
@@ -85,13 +85,14 @@
       <a class="brand" href="#top">
         <img class="brand-logo" src="../assets/oakbox.svg" width="32" height="32" alt="Oakbox logo">
         <span class="brand-word">Oakbox</span>
-        <span class="brand-ver">v__OAKBOX_VERSION__</span>
+        <span class="brand-ver">v0.2.3</span>
       </a>
       <nav class="main-nav" id="mainNav" aria-label="Primary">
         <a href="#mobile-apple">iOS on Linux</a>
         <a href="#loop">AI Verify Loop</a>
         <a href="#mcp-tools">MCP Tools</a>
         <a href="#drivers">Drivers</a>
+        <a href="#benchmarks">Benchmarks</a>
         <a href="../vs/simbox/">vs simbox</a>
         <a href="../guides/mcp-verification-loop/">Guide</a>
         <a href="../api/">API Docs<svg class="icon" aria-hidden="true"><use href="#i-external"></use></svg></a>
@@ -130,7 +131,7 @@
           <div class="badge-row">
             <span class="pill pill-pure">
               <span class="pulse-dot" aria-hidden="true"></span>
-              <span>v__OAKBOX_VERSION__ &middot; Pure Lin &middot; 0 FFI &middot; Apache-2.0</span>
+              <span>v0.2.3 &middot; Pure Lin &middot; 0 FFI &middot; Apache-2.0</span>
             </span>
           </div>
           <h1 id="heroTitle">
@@ -471,6 +472,41 @@
       </div>
     </section>
 
+    <section id="benchmarks" class="section" aria-labelledby="benchTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">Verified Lin 0.22.0 GA Baselines</span>
+            <h2 id="benchTitle">Pure-Lin Sandbox Microbenchmarks (v0.2.3)</h2>
+          </div>
+          <p class="section-sub">Measured with <code>lin bench --opt speed --time 100ms --samples 3 .</code> on <code>Lin 0.22.0</code> (<code>aarch64-macos</code>, zero C FFI).</p>
+        </div>
+        <div class="table-wrap">
+          <table class="driver-table">
+            <thead>
+              <tr>
+                <th>Benchmark</th>
+                <th>Median</th>
+                <th>Throughput</th>
+                <th>B/op</th>
+                <th>allocs/op</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code class="tool-code">BenchKernelHashDual4KB</code></td><td><strong>5.0 &mu;s</strong></td><td>787.4 MB/s</td><td>126 B</td><td>2</td></tr>
+              <tr><td><code class="tool-code">BenchFaultEngineEvaluate</code></td><td><strong>1.9 &mu;s</strong></td><td>&mdash;</td><td>759 B</td><td>10</td></tr>
+              <tr><td><code class="tool-code">BenchQmpResponseParse</code></td><td><strong>3.8 &mu;s</strong></td><td>16.3 MB/s</td><td>1.7 KB</td><td>12</td></tr>
+              <tr><td><code class="tool-code">BenchRedactorScrubText</code></td><td><strong>6.2 &mu;s</strong></td><td>24.7 MB/s</td><td>1.4 KB</td><td>25</td></tr>
+              <tr><td><code class="tool-code">BenchKernelHashCanonicalJson</code></td><td><strong>7.3 &mu;s</strong></td><td>32.9 MB/s</td><td>1.1 KB</td><td>16</td></tr>
+              <tr><td><code class="tool-code">BenchKernelPreflightArchive64</code></td><td><strong>38.6 &mu;s</strong></td><td>&mdash;</td><td>11.2 KB</td><td>140</td></tr>
+              <tr><td><code class="tool-code">BenchWorldDiffJsonSemantic</code></td><td><strong>148.3 &mu;s</strong></td><td>&mdash;</td><td>70.8 KB</td><td>253</td></tr>
+              <tr><td><code class="tool-code">BenchWorldStoreSnap16Files</code></td><td><strong>644.7 &mu;s</strong></td><td>&mdash;</td><td>266.0 KB</td><td>544</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
     <section id="resources" class="section" aria-labelledby="resourceTitle">
       <div class="container">
         <div class="section-head">
@@ -520,7 +556,7 @@
       <a class="footer-brand" href="#top">
         <img src="../assets/oakbox.svg" alt="" width="26" height="26">
         <div>
-          <strong>Oakbox __OAKBOX_VERSION__</strong>
+          <strong>Oakbox 0.2.3</strong>
           <span>Pure Lin &middot; 0 FFI &middot; Apache-2.0</span>
         </div>
       </a>
