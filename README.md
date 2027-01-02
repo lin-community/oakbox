@@ -1,4 +1,4 @@
-# oakbox (橡盒) `v0.2.0`
+# oakbox (橡盒) `v0.2.2`
 
 **100% Pure-Lin (`[pure]`) two-in-one CLI and library** (`simbox` dual-core parity):
 
@@ -42,7 +42,7 @@ Run the self-contained end-to-end demo and host readiness check:
 ./oakbox setup iphone --dry-run --json
 ```
 
-Linux-without-Mac iOS/macOS orchestration (`v0.2.0`):
+Linux-without-Mac iOS/macOS orchestration (`v0.2.2`):
 
 ```bash
 # Engine baselines, host virtualization audit & zero-root shader cache
@@ -51,8 +51,8 @@ Linux-without-Mac iOS/macOS orchestration (`v0.2.0`):
 ./oakbox host tune --profile macos26-x64 --apply --dir .oakbox --json
 
 # Plain-word simulator setup, SwiftUI scaffolding (xtool), TurboPool & VM lifecycle
-./oakbox new HelloOak --dir /tmp --json
-./oakbox run /tmp/HelloOak --device iphone --dry-run --json
+./oakbox new HelloOak --dir ./work --json
+./oakbox run ./work/HelloOak --device iphone --dry-run --json
 ./oakbox turbo status --json
 ./oakbox vm create --name mac26 --profile macos26-x64 --json
 ./oakbox vm standby --name mac26 --json
@@ -154,6 +154,21 @@ In accordance with Apple's macOS and Xcode Software License Agreements, `oakbox`
 - **Loopback SSRF Allowlist**: `FaultProxy`, `TcpRelay`, `ReplayServer`, and default `MeshBroker` restrict targets to `127.0.0.1`, `localhost`, and `::1`.
 - **Secret Redaction**: `Redactor` automatically scrubs `Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, `token`, `secret`, `password`, and related keys across cassettes, `.oakstate` archives, MCP tool outputs, and CLI `--json` outputs.
 - **Fail-Closed Verification**: `.oakspec` and `history.json` require SHA-256 pins; `FileJournal` uses CRC32+SHA-256 hash chains and never truncates corrupt logs; `GrantStore` and `MeshBroker` store only 32-byte SHA-256 token digests compared in constant time.
+
+## Benchmarks
+
+Measured with `lin bench --opt speed --time 100ms --samples 3 .` (Lin `0.22.0`, `aarch64-macos`):
+
+| Benchmark | Median | Throughput | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: |
+| `BenchKernelHashDual4KB` | `5.0 us` | `787.4 MB/s` | `126 B` | `2` |
+| `BenchKernelHashCanonicalJson` | `7.3 us` | `32.9 MB/s` | `1.1 KB` | `16` |
+| `BenchKernelPreflightArchive64` | `38.6 us` | — | `11.2 KB` | `140` |
+| `BenchWorldStoreSnap16Files` | `644.7 us` | — | `266.0 KB` | `544` |
+| `BenchWorldDiffJsonSemantic` | `148.3 us` | — | `70.8 KB` | `253` |
+| `BenchFaultEngineEvaluate` | `1.9 us` | — | `759 B` | `10` |
+| `BenchRedactorScrubText` | `6.2 us` | `24.7 MB/s` | `1.4 KB` | `25` |
+| `BenchQmpResponseParse` | `3.8 us` | `16.3 MB/s` | `1.7 KB` | `12` |
 
 ## License
 

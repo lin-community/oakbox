@@ -89,32 +89,96 @@ pub fun ScaffoldSwiftUiApp(parentDir: String, appName: String) -> ScaffoldResult
 	let appPath = sourcesDir + "/" + appName + "App.swift"
 	let plistPath = projectDir + "/Info.plist"
 
-	let pkgContent = "// swift-tools-version: 5.10\n" + "import PackageDescription\n\n" +
-		"let package = Package(\n" + "    name: \"" + appName + "\",\n" +
-		"    platforms: [.iOS(.v17)],\n" + "    products: [\n" + "        .executable(name: \"" +
-		appName + #"", targets: [""# + appName + "\"])\n" + "    ],\n" + "    targets: [\n" +
-		"        .executableTarget(\n" + "            name: \"" + appName + "\",\n" +
-		#"            path: "Sources"\#n"# + "        )\n" + "    ]\n" + ")\n"
+	let pkgSb = StringBuilder.WithCapacity(384)
+	pkgSb.Append("""
+		// swift-tools-version: 5.10
+		import PackageDescription
 
-	let appContent = "import SwiftUI\n\n" + "@main\n" + "struct " + appName + "App: App {\n" +
-		"    var body: some Scene {\n" + "        WindowGroup {\n" +
-		"            VStack(spacing: 12) {\n" + "                Text(\"" + appName + "\")\n" +
-		"                    .font(.title)\n" +
-		#"                Text("Built with oakbox + xtool")\#n"# +
-		"                    .font(.subheadline)\n" + "            }\n" +
-		"            .padding()\n" + "        }\n" + "    }\n" + "}\n"
+		let package = Package(
+		    name: "
+		""")
+	pkgSb.Append(appName)
+	pkgSb.Append("""
+		",
+		    platforms: [.iOS(.v17)],
+		    products: [
+		        .executable(name: "
+		""")
+	pkgSb.Append(appName)
+	pkgSb.Append(#"", targets: [""#)
+	pkgSb.Append(appName)
+	pkgSb.Append("""
+		"])
+		    ],
+		    targets: [
+		        .executableTarget(
+		            name: "
+		""")
+	pkgSb.Append(appName)
+	pkgSb.Append(#"",\#n            path: "Sources"\#n        )\#n    ]\#n)\#n"#)
+	let pkgContent = pkgSb.Build()
+
+	let appSb = StringBuilder.WithCapacity(384)
+	appSb.Append("import SwiftUI\n\n@main\nstruct ")
+	appSb.Append(appName)
+	appSb.Append("""
+		App: App {
+		    var body: some Scene {
+		        WindowGroup {
+		            VStack(spacing: 12) {
+		                Text("
+		""")
+	appSb.Append(appName)
+	appSb.Append("""
+		")
+		                    .font(.title)
+		                Text("Built with oakbox + xtool")
+		                    .font(.subheadline)
+		            }
+		            .padding()
+		        }
+		    }
+		}
+
+		""")
+	let appContent = appSb.Build()
 
 	let bundleId = "dev.oakbox." + appName.ToAsciiLower()
-	let plistContent = #"<?xml version="1.0" encoding="UTF-8"?>\#n"# +
-		#"<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\#n"# +
-		#"<plist version="1.0">\#n"# + "<dict>\n" + "    <key>CFBundleDevelopmentRegion</key>\n" +
-		"    <string>en</string>\n" + "    <key>CFBundleExecutable</key>\n" + "    <string>" +
-		appName + "</string>\n" + "    <key>CFBundleIdentifier</key>\n" + "    <string>" +
-		bundleId + "</string>\n" + "    <key>CFBundleInfoDictionaryVersion</key>\n" +
-		"    <string>6.0</string>\n" + "    <key>CFBundleName</key>\n" + "    <string>" + appName +
-		"</string>\n" + "    <key>CFBundlePackageType</key>\n" + "    <string>APPL</string>\n" +
-		"    <key>CFBundleShortVersionString</key>\n" + "    <string>0.1.0</string>\n" +
-		"    <key>CFBundleVersion</key>\n" + "    <string>1</string>\n" + "</dict>\n" + "</plist>\n"
+	let plistSb = StringBuilder.WithCapacity(640)
+	plistSb.Append(#"<?xml version="1.0" encoding="UTF-8"?>\#n"#)
+	plistSb.Append(#"<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\#n"#)
+	plistSb.Append("""
+		<plist version="1.0">
+		<dict>
+		    <key>CFBundleDevelopmentRegion</key>
+		    <string>en</string>
+		    <key>CFBundleExecutable</key>
+		    <string>
+		""")
+	plistSb.Append(appName)
+	plistSb.Append("</string>\n    <key>CFBundleIdentifier</key>\n    <string>")
+	plistSb.Append(bundleId)
+	plistSb.Append("""
+		</string>
+		    <key>CFBundleInfoDictionaryVersion</key>
+		    <string>6.0</string>
+		    <key>CFBundleName</key>
+		    <string>
+		""")
+	plistSb.Append(appName)
+	plistSb.Append("""
+		</string>
+		    <key>CFBundlePackageType</key>
+		    <string>APPL</string>
+		    <key>CFBundleShortVersionString</key>
+		    <string>0.1.0</string>
+		    <key>CFBundleVersion</key>
+		    <string>1</string>
+		</dict>
+		</plist>
+
+		""")
+	let plistContent = plistSb.Build()
 
 	match fs.WriteText(pkgPath, pkgContent) {
 		.Ok(_) => {}

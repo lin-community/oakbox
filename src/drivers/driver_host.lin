@@ -51,7 +51,7 @@ pub fun ValidateSafeToken(value: String, label: String) -> Unit ! world.OakError
 		let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') ||
 			b == b'.' || b == b'_' || b == b'-' || b == b':' || b == b'/'
 		if !ok {
-			return .Err(world.OakError.New(.InvalidInput, label + " contains unsafe character: " + value))
+			return .Err(world.OakError.New(.InvalidInput, label + " contains disallowed character: " + value))
 		}
 		i += 1
 	}

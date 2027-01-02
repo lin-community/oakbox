@@ -9,10 +9,19 @@ import std.time
 
 fun BuildReplayResponseBytes(ex: CassetteExchange) -> List[U8] {
 	let body = ex.responseBody.Bytes()
-	let head = "HTTP/1.1 " + ex.responseStatus.ToString() + " " + HttpReasonPhrase(ex.responseStatus) +
-		"\r\n" + "Content-Type: " + ex.responseContentType + "\r\n" + "X-Oakbox-Virtual-Time-Ms: " +
-		ex.virtualTimeMs.ToString() + "\r\n" + "Content-Length: " + body.Len().ToString() + "\r\n" +
-		"Connection: close\r\n\r\n"
+	let sb = StringBuilder.WithCapacity(192)
+	sb.Append("HTTP/1.1 ")
+	sb.Append(ex.responseStatus.ToString())
+	sb.AppendByte(b' ')
+	sb.Append(HttpReasonPhrase(ex.responseStatus))
+	sb.Append("\r\nContent-Type: ")
+	sb.Append(ex.responseContentType)
+	sb.Append("\r\nX-Oakbox-Virtual-Time-Ms: ")
+	sb.Append(ex.virtualTimeMs.ToString())
+	sb.Append("\r\nContent-Length: ")
+	sb.Append(body.Len().ToString())
+	sb.Append("\r\nConnection: close\r\n\r\n")
+	let head = sb.Build()
 	let out: List[U8] = List[U8].WithCapacity(head.Len() + body.Len())
 	out.AppendSlice(head.Bytes())
 	if body.Len() > 0 {

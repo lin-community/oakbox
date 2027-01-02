@@ -260,7 +260,7 @@ pub fun BuildAgentDeviceArgv(subcommand: String, args: List[String]) -> List[Str
 	let argv: List[String] = [sub]
 	for a in args {
 		if a.Contains(";") || a.Contains("|") || a.Contains("&") || a.Contains("`") || a.Contains("$(") {
-			return .Err(world.OakError.New(.InvalidInput, "unsafe shell metacharacter in agent-device arg"))
+			return .Err(world.OakError.New(.InvalidInput, "disallowed shell metacharacter in agent-device arg"))
 		}
 		argv.Push(a)
 	}

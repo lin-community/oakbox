@@ -409,7 +409,7 @@ fun ValidateEngineDirPath(path: String, label: String) -> Unit ! world.OakError 
 		return .Err(world.OakError.New(.InvalidPath, label + " cannot be empty or root '/'"))
 	}
 	if HasUnsafePathChars(path) {
-		return .Err(world.OakError.New(.InvalidPath, label + " contains unsafe characters or traversal"))
+		return .Err(world.OakError.New(.InvalidPath, label + " contains disallowed characters or traversal"))
 	}
 	.Ok(.())
 }

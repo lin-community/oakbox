@@ -459,7 +459,7 @@ pub fun BuildGuestSimctlArgv(action: String, target: String, extraArgs: List[Str
 		}
 		if a.Contains(";") || a.Contains("|") || a.Contains("&") || a.Contains("`") ||
 				a.Contains("$(") || a.Contains("..") {
-			return .Err(world.OakError.New(.InvalidInput, "vm_ctl: unsafe simctl argument rejected: " + a))
+			return .Err(world.OakError.New(.InvalidInput, "vm_ctl: disallowed simctl argument rejected: " + a))
 		}
 		args.Push(a)
 	}

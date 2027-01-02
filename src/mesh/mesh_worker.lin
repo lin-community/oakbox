@@ -1,6 +1,7 @@
 //! Public outbound-polling mesh worker client API (`oakbox.mesh`, zero inbound ports).
 
 import oakbox.world
+import std.json
 
 /// Configuration for an outbound-polling mesh worker client.
 pub struct MeshWorkerConfig {
@@ -38,8 +39,18 @@ def MeshWorkerClient {
 
 	/// Redeems a one-time join code against `POST /api/join` (no inbound port required).
 	pub fun JoinWithCode(self, joinCode: String, workerToken: String) -> WorkerHttpReply ! world.OakError {
-		let body = #"{"code":""# + EscJson(joinCode) + #"","node_id":""# + EscJson(self.config.nodeId) +
-			#"","worker_token":""# + EscJson(workerToken) + "\"}"
+		var w = json.Writer.WithCapacity(joinCode.Len() + self.config.nodeId.Len() + workerToken.Len() + 64)
+		w.BeginObject()
+		w.WriteField("code")
+		w.WriteString(joinCode)
+		w.Comma()
+		w.WriteField("node_id")
+		w.WriteString(self.config.nodeId)
+		w.Comma()
+		w.WriteField("worker_token")
+		w.WriteString(workerToken)
+		w.EndObject()
+		let body = w.Finish()
 		PlatWorkerRequest(
 			self.host,
 			self.port,
@@ -55,7 +66,12 @@ def MeshWorkerClient {
 
 	/// Polls `POST /api/worker/lease` for the next available job.
 	pub fun PollNextJob(self) -> WorkerHttpReply ! world.OakError {
-		let body = #"{"node_id":""# + EscJson(self.config.nodeId) + "\"}"
+		var w = json.Writer.WithCapacity(self.config.nodeId.Len() + 24)
+		w.BeginObject()
+		w.WriteField("node_id")
+		w.WriteString(self.config.nodeId)
+		w.EndObject()
+		let body = w.Finish()
 		PlatWorkerRequest(
 			self.host,
 			self.port,
@@ -138,8 +154,4 @@ def MeshWorkerClient {
 			self.config.ioTimeoutMs,
 		)
 	}
-}
-
-fun EscJson(s: String) -> String {
-	s.Replace("\\", #"\\"#).Replace("\"", #"\""#)
 }

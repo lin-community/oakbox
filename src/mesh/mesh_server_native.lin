@@ -46,11 +46,7 @@ fun HandleBrokerRequest(state: MeshBrokerState, var ctx: smart_http.RequestCtx) 
 	let method = ctx.Method()
 	let path = ctx.Path()
 	if path == "/healthz" && method == .Get {
-		WriteJsonReply(
-			var ctx,
-			200,
-			#"{"ok":true,"nodes":"# + state.NodeCount().ToString() + #","jobs":"# + state.JobCount().ToString() + "}",
-		)
+		WriteJsonReply(var ctx, 200, EncodeHealthJson(state.NodeCount(), state.JobCount()))
 		return
 	}
 	if path == "/api/join" && method == .Post {
@@ -59,14 +55,14 @@ fun HandleBrokerRequest(state: MeshBrokerState, var ctx: smart_http.RequestCtx) 
 	}
 	let caller = RequireBearer(state, var ctx)
 	if caller.Len() == 0 {
-		WriteJsonReply(var ctx, 401, #"{"error":"unauthorized"}"#)
+		WriteJsonReply(var ctx, 401, EncodeErrorJson("unauthorized"))
 		return
 	}
 	if path == "/api/jobs" && method == .Post {
 		let req = match DecodeJobRequest(ctx.BodyString()) {
 			.Ok(r) => r
 			.Err(e) => {
-				WriteJsonReply(var ctx, 400, #"{"error":""# + EscapeJsonMsg(e.message) + "\"}")
+				WriteJsonReply(var ctx, 400, EncodeErrorJson(e.message))
 				return
 			}
 		}
@@ -74,7 +70,7 @@ fun HandleBrokerRequest(state: MeshBrokerState, var ctx: smart_http.RequestCtx) 
 			.Ok(rec) => WriteJsonReply(var ctx, 201, EncodeJobRecord(rec))
 			.Err(e) => {
 				let code = if e.kind == .LimitExceeded { 429 } else { 409 }
-				WriteJsonReply(var ctx, code, #"{"error":""# + EscapeJsonMsg(e.message) + "\"}")
+				WriteJsonReply(var ctx, code, EncodeErrorJson(e.message))
 			}
 		}
 		return
@@ -94,7 +90,7 @@ fun HandleBrokerRequest(state: MeshBrokerState, var ctx: smart_http.RequestCtx) 
 		let res = match DecodeJobResult(ctx.BodyString()) {
 			.Ok(r) => r
 			.Err(e) => {
-				WriteJsonReply(var ctx, 400, #"{"error":""# + EscapeJsonMsg(e.message) + "\"}")
+				WriteJsonReply(var ctx, 400, EncodeErrorJson(e.message))
 				return
 			}
 		}
@@ -102,7 +98,7 @@ fun HandleBrokerRequest(state: MeshBrokerState, var ctx: smart_http.RequestCtx) 
 			.Ok(rec) => WriteJsonReply(var ctx, 200, EncodeJobRecord(rec))
 			.Err(e) => {
 				let code = if e.kind == .NotFound { 404 } else { 409 }
-				WriteJsonReply(var ctx, code, #"{"error":""# + EscapeJsonMsg(e.message) + "\"}")
+				WriteJsonReply(var ctx, code, EncodeErrorJson(e.message))
 			}
 		}
 		return
@@ -114,13 +110,13 @@ fun HandleBrokerRequest(state: MeshBrokerState, var ctx: smart_http.RequestCtx) 
 			ctx.SetStatus(200)
 			ctx.SetContentType("application/json")
 			ctx.SetHeader("ETag", etag)
-			ctx.WriteString(#"{"etag":""# + EscapeJsonMsg(etag) + "\"}")
+			ctx.WriteString(EncodeEtagJson(etag))
 			return
 		}
 		if method == .Get || method == .Head {
 			let frame = state.GetFrame()
 			if frame.etag.Len() == 0 {
-				WriteJsonReply(var ctx, 404, #"{"error":"no frame available"}"#)
+				WriteJsonReply(var ctx, 404, EncodeErrorJson("no frame available"))
 				return
 			}
 			let inm = ctx.Header("if-none-match") ?? ""
@@ -140,14 +136,14 @@ fun HandleBrokerRequest(state: MeshBrokerState, var ctx: smart_http.RequestCtx) 
 			return
 		}
 	}
-	WriteJsonReply(var ctx, 404, #"{"error":"not found"}"#)
+	WriteJsonReply(var ctx, 404, EncodeErrorJson("not found"))
 }
 
 fun HandleJoin(state: MeshBrokerState, var ctx: smart_http.RequestCtx) {
 	let parsed = match json.Parse(ctx.BodyString()) {
 		.Ok(v) => v
 		.Err(e) => {
-			WriteJsonReply(var ctx, 400, #"{"error":""# + EscapeJsonMsg(e.ToString()) + "\"}")
+			WriteJsonReply(var ctx, 400, EncodeErrorJson(e.ToString()))
 			return
 		}
 	}
@@ -156,15 +152,10 @@ fun HandleJoin(state: MeshBrokerState, var ctx: smart_http.RequestCtx) {
 	let workerToken = parsed.GetStr("worker_token") ?? ""
 	match state.RedeemJoinCode(code, nodeId, workerToken, NowUnixMs()) {
 		.Ok(rec) => {
-			WriteJsonReply(
-				var ctx,
-				201,
-				#"{"node_id":""# + EscapeJsonMsg(rec.nodeId) + #"","provenance":""# +
-					EscapeJsonMsg(rec.provenance) + "\"}",
-			)
+			WriteJsonReply(var ctx, 201, EncodeJoinOkJson(rec.nodeId, rec.provenance))
 		}
 		.Err(e) => {
-			WriteJsonReply(var ctx, 403, #"{"error":""# + EscapeJsonMsg(e.message) + "\"}")
+			WriteJsonReply(var ctx, 403, EncodeErrorJson(e.message))
 		}
 	}
 }
@@ -191,8 +182,49 @@ fun WriteJsonReply(var ctx: smart_http.RequestCtx, status: I64, body: String) {
 	ctx.WriteString(body)
 }
 
-fun EscapeJsonMsg(s: String) -> String {
-	s.Replace("\\", #"\\"#).Replace("\"", #"\""#).Replace("\n", " ").Replace("\r", " ")
+fun EncodeHealthJson(nodes: I64, jobs: I64) -> String {
+	var w = json.Writer.WithCapacity(64)
+	w.BeginObject()
+	w.WriteField("ok")
+	w.WriteBool(true)
+	w.Comma()
+	w.WriteField("nodes")
+	w.WriteI64(nodes)
+	w.Comma()
+	w.WriteField("jobs")
+	w.WriteI64(jobs)
+	w.EndObject()
+	w.Finish()
+}
+
+fun EncodeErrorJson(msg: String) -> String {
+	var w = json.Writer.WithCapacity(msg.Len() + 24)
+	w.BeginObject()
+	w.WriteField("error")
+	w.WriteString(msg)
+	w.EndObject()
+	w.Finish()
+}
+
+fun EncodeEtagJson(etag: String) -> String {
+	var w = json.Writer.WithCapacity(etag.Len() + 24)
+	w.BeginObject()
+	w.WriteField("etag")
+	w.WriteString(etag)
+	w.EndObject()
+	w.Finish()
+}
+
+fun EncodeJoinOkJson(nodeId: String, provenance: String) -> String {
+	var w = json.Writer.WithCapacity(nodeId.Len() + provenance.Len() + 48)
+	w.BeginObject()
+	w.WriteField("node_id")
+	w.WriteString(nodeId)
+	w.Comma()
+	w.WriteField("provenance")
+	w.WriteString(provenance)
+	w.EndObject()
+	w.Finish()
 }
 
 fun NowUnixMs() -> I64 {

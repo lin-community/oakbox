@@ -301,10 +301,19 @@ pub fun InitSpec(dir: String) -> PinnedSpec ! world.OakError {
 	if fs.Exists(pinPath) {
 		return .Err(world.OakError.New(.AlreadyExists, "InitSpec: refusing to overwrite existing " + pinPath))
 	}
-	let starter = "{\n" + #"  "version": "1",\#n"# + #"  "name": "oakbox-starter-spec",\#n"# +
-		#"  "description": "Starter deterministic verification specification for oakbox.",\#n"# +
-		#"  "invariants": [\#n"# + "    {\n" + #"      "id": "world-converged",\#n"# +
-		#"      "kind": "world_converged"\#n"# + "    }\n" + "  ]\n" + "}\n"
+	let sb = StringBuilder.WithCapacity(256)
+	sb.Append("{\n")
+	sb.Append(#"  "version": "1",\#n"#)
+	sb.Append(#"  "name": "oakbox-starter-spec",\#n"#)
+	sb.Append(#"  "description": "Starter deterministic verification specification for oakbox.",\#n"#)
+	sb.Append(#"  "invariants": [\#n"#)
+	sb.Append("    {\n")
+	sb.Append(#"      "id": "world-converged",\#n"#)
+	sb.Append(#"      "kind": "world_converged"\#n"#)
+	sb.Append("    }\n")
+	sb.Append("  ]\n")
+	sb.Append("}\n")
+	let starter = sb.Build()
 	let sha = kernel.Sha256Hex(starter.Bytes())
 	match fs.WriteText(specPath, starter) {
 		.Ok(_) => {}

@@ -37,12 +37,17 @@ fun EvalHttpAtMostOnce(inv: InvariantSpec, actualDir: String) -> InvariantResult
 			if wantPrefix.Len() > 0 && !ev.target.StartsWith(wantPrefix) {
 				continue
 			}
-			var key = method + " " + ev.target
+			let keySb = StringBuilder.WithCapacity(method.Len() + ev.target.Len() + 32)
+			keySb.Append(method)
+			keySb.AppendByte(b' ')
+			keySb.Append(ev.target)
 			if idemHdr.Len() > 0 {
 				if let .Some(hv) = ev.metadata.Get(idemHdr) {
-					key = key + "#" + hv
+					keySb.AppendByte(b'#')
+					keySb.Append(hv)
 				}
 			}
+			let key = keySb.Build()
 			let next = (counts.Get(key) ?? 0) + 1
 			counts.Set(key, next)
 			if next > maxAllowed {
@@ -75,22 +80,28 @@ fun EvalHttpAtMostOnce(inv: InvariantSpec, actualDir: String) -> InvariantResult
 		if wantPrefix.Len() > 0 && !target.StartsWith(wantPrefix) {
 			continue
 		}
-		var key = method + " " + target
+		let keySb = StringBuilder.WithCapacity(method.Len() + target.Len() + 32)
+		keySb.Append(method)
+		keySb.AppendByte(b' ')
+		keySb.Append(target)
 		if idemHdr.Len() > 0 {
 			if let .Some(hdrs) = item.GetObj("request_headers") {
 				for hk, hv in hdrs {
 					if hk.ToAsciiLower() == idemHdr {
-						key = key + "#" + (hv.AsStr() ?? hv.Stringify())
+						keySb.AppendByte(b'#')
+						keySb.Append(hv.AsStr() ?? hv.Stringify())
 					}
 				}
 			} else if let .Some(hdrs) = item.GetObj("headers") {
 				for hk, hv in hdrs {
 					if hk.ToAsciiLower() == idemHdr {
-						key = key + "#" + (hv.AsStr() ?? hv.Stringify())
+						keySb.AppendByte(b'#')
+						keySb.Append(hv.AsStr() ?? hv.Stringify())
 					}
 				}
 			}
 		}
+		let key = keySb.Build()
 		let next = (counts.Get(key) ?? 0) + 1
 		counts.Set(key, next)
 		if next > maxAllowed {

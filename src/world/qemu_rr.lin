@@ -15,28 +15,28 @@ pub struct QmpResponse {
 
 /// Builds the QMP capability negotiation command (`qmp_capabilities`).
 pub fun BuildQmpCapabilitiesCmd() -> String {
-	#"{"execute":"qmp_capabilities"}"# + "\n"
+	#"{"execute":"qmp_capabilities"}\#n"#
 }
 
 /// Builds the QMP standby (`stop`) command to pause guest vCPUs cleanly.
 pub fun BuildQmpStandbyCmd() -> String {
-	#"{"execute":"stop"}"# + "\n"
+	#"{"execute":"stop"}\#n"#
 }
 
 /// Builds the QMP wake (`cont`) command to resume guest vCPUs cleanly.
 pub fun BuildQmpWakeCmd() -> String {
-	#"{"execute":"cont"}"# + "\n"
+	#"{"execute":"cont"}\#n"#
 }
 
 /// Builds the QMP register sample command (`human-monitor-command` -> `info registers`)
 /// for capturing deterministic CPU state at an `icount` checkpoint.
 pub fun BuildQmpRegisterSampleCmd() -> String {
-	#"{"execute":"human-monitor-command","arguments":{"command-line":"info registers"}}"# + "\n"
+	#"{"execute":"human-monitor-command","arguments":{"command-line":"info registers"}}\#n"#
 }
 
 /// Builds a QMP `query-status` command to inspect VM running/paused state.
 pub fun BuildQmpQueryStatusCmd() -> String {
-	#"{"execute":"query-status"}"# + "\n"
+	#"{"execute":"query-status"}\#n"#
 }
 
 /// Parses a single QMP JSON line into a structured `QmpResponse`.

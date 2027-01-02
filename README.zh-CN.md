@@ -1,4 +1,4 @@
-# oakbox（橡盒）`v0.2.0`
+# oakbox（橡盒）`v0.2.2`
 
 **100% 纯 Lin（`[pure]`）一盒两用 CLI 与库**（完整对标 `simbox` 双主线）：
 
@@ -42,7 +42,7 @@ lin build --opt speed -o oakbox ./cmd/oakbox
 ./oakbox setup iphone --dry-run --json
 ```
 
-Linux 无 Mac iOS/macOS 编排示例（`v0.2.0`）：
+Linux 无 Mac iOS/macOS 编排示例（`v0.2.2`）：
 
 ```bash
 # 引擎基线检查、宿主机虚拟化审计与零 root 着色器缓存调优
@@ -51,8 +51,8 @@ Linux 无 Mac iOS/macOS 编排示例（`v0.2.0`）：
 ./oakbox host tune --profile macos26-x64 --apply --dir .oakbox --json
 
 # 口语化模拟器规划、SwiftUI 脚手架（xtool）、TurboPool 与 VM 生命周期
-./oakbox new HelloOak --dir /tmp --json
-./oakbox run /tmp/HelloOak --device iphone --dry-run --json
+./oakbox new HelloOak --dir ./work --json
+./oakbox run ./work/HelloOak --device iphone --dry-run --json
 ./oakbox turbo status --json
 ./oakbox vm create --name mac26 --profile macos26-x64 --json
 ./oakbox vm standby --name mac26 --json
@@ -154,6 +154,21 @@ Linux 无 Mac iOS/macOS 编排示例（`v0.2.0`）：
 - **回环 SSRF 白名单**：`FaultProxy`、`TcpRelay`、`ReplayServer` 与默认 `MeshBroker` 仅允许 `127.0.0.1`、`localhost`、`::1`。
 - **自动敏感脱敏**：`Redactor` 自动清洗 HTTP 磁带、`.oakstate` 归档、MCP 工具输出与 CLI `--json` 输出中的凭据字段。
 - **Fail-Closed 完整性校验**：`.oakspec` 与 `history.json` 强制校验 SHA-256 指纹；`FileJournal` 采用 CRC32+SHA-256 哈希链且损坏时不截断磁盘日志；`GrantStore` 与 `MeshBroker` 仅存储 32 字节 SHA-256 摘要并执行常量时间比对。
+
+## 性能基准
+
+实测命令：`lin bench --opt speed --time 100ms --samples 3 .`（Lin `0.22.0`，`aarch64-macos`）：
+
+| 基准项 | 中位数 | 吞吐量 | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: |
+| `BenchKernelHashDual4KB` | `5.0 us` | `787.4 MB/s` | `126 B` | `2` |
+| `BenchKernelHashCanonicalJson` | `7.3 us` | `32.9 MB/s` | `1.1 KB` | `16` |
+| `BenchKernelPreflightArchive64` | `38.6 us` | — | `11.2 KB` | `140` |
+| `BenchWorldStoreSnap16Files` | `644.7 us` | — | `266.0 KB` | `544` |
+| `BenchWorldDiffJsonSemantic` | `148.3 us` | — | `70.8 KB` | `253` |
+| `BenchFaultEngineEvaluate` | `1.9 us` | — | `759 B` | `10` |
+| `BenchRedactorScrubText` | `6.2 us` | `24.7 MB/s` | `1.4 KB` | `25` |
+| `BenchQmpResponseParse` | `3.8 us` | `16.3 MB/s` | `1.7 KB` | `12` |
 
 ## 许可证
 
