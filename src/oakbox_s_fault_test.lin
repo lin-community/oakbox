@@ -1,0 +1,263 @@
+//! S-grade vault/storage tamper detection, lock-checked staging recovery, lease fencing,
+//! capability grant boundary, and secret-redaction fault-injection tests for `oakbox`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import oakbox.kernel
+import oakbox.world
+import std.fs
+import std.os
+import std.testing
+import std.time
+
+fun OakSFaultDir(tag: String) -> String {
+	let raw = os.TempDir().Replace("\\", "/")
+	let dir = raw + "/oakbox-s-fault-" + tag + "-" + time.NowNanos().ToString()
+	_ = fs.RemoveAll(dir)
+	_ = fs.EnsureDir(dir)
+	dir
+}
+
+@Test
+fun TestSGradeCorruptVaultManifestAndCasBlobFailClosedAndRecover(t: ^testing.Test) {
+	let base = OakSFaultDir("vault")
+	defer {
+		_ = fs.RemoveAll(base)
+	}
+	let home = base + "/home"
+	let srcDir = base + "/work"
+	let restoreDir = base + "/restore"
+	_ = fs.EnsureDir(srcDir + "/nested")
+	_ = fs.WriteText(srcDir + "/app.json", #"{"version":"0.2.3","ok":true}"#)
+	_ = fs.WriteText(srcDir + "/nested/data.txt", "oakbox-s-grade-payload")
+
+	let store = match world.WorldStore.Open(home) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("WorldStore.Open failed: " + e.ToString())
+			return
+		}
+	}
+	let snap = match store.Snap(srcDir, 1_700_000_000) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Snap failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(snap.totalFiles, 2, "snapped 2 files")
+
+	// Fault 1: Tamper sealed .oakworld manifest on disk -> Load must fail closed with VerifyFailed.
+	let manifestPath = home + "/worlds/" + snap.digest + ".oakworld"
+	let origManifest = match fs.ReadText(manifestPath) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("read manifest: " + e.ToString())
+			return
+		}
+	}
+	_ = fs.WriteText(manifestPath, origManifest.Replace("1700000000", "1700000001"))
+	match store.Load(snap.digest) {
+		.Ok(_) => t.Fail("tampered manifest must fail closed")
+		.Err(e) => t.Equal(e.kind, world.OakErrorKind.VerifyFailed, "tampered manifest returns VerifyFailed")
+	}
+	_ = fs.WriteText(manifestPath, origManifest)
+
+	// Fault 2: Tamper 1 byte in a CAS blob -> ReadBlob & Restore must fail closed with VerifyFailed.
+	let targetBlobHash = snap.files[0].blake3
+	let blobPath = home + "/blobs/" + targetBlobHash
+	let origBlob = match fs.ReadBytes(blobPath) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("read blob: " + e.ToString())
+			return
+		}
+	}
+	let badBlob = List[U8].WithCapacity(origBlob.Len())
+	badBlob.AppendSlice(origBlob.AsSlice())
+	badBlob[0] = badBlob[0] ^ 0xFFu8
+	_ = fs.WriteBytes(blobPath, badBlob.AsSlice())
+
+	match store.ReadBlob(targetBlobHash) {
+		.Ok(_) => t.Fail("corrupt CAS blob must fail closed on ReadBlob")
+		.Err(e) => t.Equal(e.kind, world.OakErrorKind.VerifyFailed, "corrupt blob returns VerifyFailed")
+	}
+	match store.Restore(snap.digest, restoreDir) {
+		.Ok(_) => t.Fail("corrupt CAS blob must fail closed on Restore")
+		.Err(e) => t.Equal(e.kind, world.OakErrorKind.VerifyFailed, "Restore returns VerifyFailed")
+	}
+
+	// Recovery: restore valid CAS blob -> Restore and Fork succeed cleanly, duplicate Fork rejected.
+	_ = fs.WriteBytes(blobPath, origBlob.AsSlice())
+	match store.Restore(snap.digest, restoreDir) {
+		.Ok(rs) => t.Equal(rs.digest, snap.digest, "Restore recovers cleanly")
+		.Err(e) => t.Fail("Restore recovery failed: " + e.ToString())
+	}
+	match store.Fork(snap.digest, "exp-a") {
+		.Ok(fk) => t.Equal(fk.parentDigest, snap.digest, "Fork succeeds")
+		.Err(e) => t.Fail("Fork failed: " + e.ToString())
+	}
+	match store.Fork(snap.digest, "exp-a") {
+		.Ok(_) => t.Fail("duplicate fork label must fail")
+		.Err(e) => t.Equal(e.kind, world.OakErrorKind.AlreadyExists, "duplicate fork returns AlreadyExists")
+	}
+}
+
+@Test
+fun TestSGradeStagingLockCheckedRecovery(t: ^testing.Test) {
+	let base = OakSFaultDir("staging")
+	defer {
+		_ = fs.RemoveAll(base)
+	}
+	let store = match world.WorldStore.Open(base + "/home") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Open failed: " + e.ToString())
+			return
+		}
+	}
+	let stDir = base + "/home/staging"
+	_ = fs.WriteText(stDir + "/abandoned.tmp", "stale-orphan")
+	_ = fs.WriteText(stDir + "/active.tmp", "in-flight")
+	_ = fs.WriteText(stDir + "/active.tmp.lock", "locked\n")
+
+	match store.RecoverStaging() {
+		.Ok(cleaned) => t.Equal(cleaned, 1, "only unlocked abandoned staging file cleaned")
+		.Err(e) => t.Fail("RecoverStaging failed: " + e.ToString())
+	}
+	t.Assert(!fs.Exists(stDir + "/abandoned.tmp"), "abandoned file removed")
+	t.Assert(fs.Exists(stDir + "/active.tmp"), "locked active staging file preserved")
+}
+
+@Test
+fun TestSGradeFileJournalTamperFenceAndRecovery(t: ^testing.Test) {
+	let base = OakSFaultDir("journal")
+	defer {
+		_ = fs.RemoveAll(base)
+	}
+	let jPath = base + "/dev-01.journal"
+	let runState = kernel.DeviceRuntimeState{ running: true; frozen: false; allEffectsCleared: false }
+
+	var journal = match kernel.FileJournal.Open(jPath, "dev-01") {
+		.Ok(j) => j
+		.Err(e) => {
+			t.Fail("FileJournal.Open failed: " + e.ToString())
+			return
+		}
+	}
+	let lease = match journal.Acquire("worker-a", runState, 1000, 5000) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("Acquire failed: " + e.ToString())
+			return
+		}
+	}
+
+	// Conflict & stale-fence rejections
+	match journal.Acquire("worker-b", runState, 2000, 5000) {
+		.Ok(_) => t.Fail("conflicting Acquire must fail")
+		.Err(e) => t.Equal(e.kind, kernel.KernelErrorKind.LeaseConflict, "conflict returns LeaseConflict")
+	}
+	match journal.Release("worker-a", lease.revision - 1, lease.generation, 2500) {
+		.Ok(_) => t.Fail("stale revision Release must fail")
+		.Err(e) => t.Equal(e.kind, kernel.KernelErrorKind.FenceViolation, "stale rev returns FenceViolation")
+	}
+	match journal.Release("worker-b", lease.revision, lease.generation, 2500) {
+		.Ok(_) => t.Fail("wrong holder Release must fail")
+		.Err(e) => t.Equal(e.kind, kernel.KernelErrorKind.FenceViolation, "wrong holder returns FenceViolation")
+	}
+
+	// Corrupt 1 character on disk -> Open must fail closed WITHOUT mutating or truncating disk bytes.
+	let cleanDisk = match fs.ReadText(jPath) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("read journal: " + e.ToString())
+			return
+		}
+	}
+	let tampered = cleanDisk.Replace("worker-a", "worker-X")
+	_ = fs.WriteText(jPath, tampered)
+	match kernel.FileJournal.Open(jPath, "dev-01") {
+		.Ok(_) => t.Fail("tampered journal must fail closed")
+		.Err(e) => t.Equal(e.kind, kernel.KernelErrorKind.CorruptJournal, "tamper returns CorruptJournal")
+	}
+	let afterDisk = match fs.ReadText(jPath) {
+		.Ok(s) => s
+		.Err(_) => ""
+	}
+	t.Equal(afterDisk, tampered, "corrupt journal bytes left untouched for forensics")
+
+	// Wrong deviceId binding rejected fail-closed even on clean journal
+	_ = fs.WriteText(jPath, cleanDisk)
+	match kernel.FileJournal.Open(jPath, "dev-99") {
+		.Ok(_) => t.Fail("deviceId mismatch must fail closed")
+		.Err(e) => t.Equal(e.kind, kernel.KernelErrorKind.DeviceMismatch, "deviceId mismatch returns DeviceMismatch")
+	}
+
+	// Reopen clean journal and reconcile expired lease back to Free
+	var recovered = match kernel.FileJournal.Open(jPath, "dev-01") {
+		.Ok(j) => j
+		.Err(e) => {
+			t.Fail("clean reopen failed: " + e.ToString())
+			return
+		}
+	}
+	match recovered.Reconcile(7000) {
+		.Ok(r) => t.Equal(r.state, kernel.LeaseState.Free, "expired lease reconciled to Free")
+		.Err(e) => t.Fail("Reconcile failed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestSGradeGrantStoreBoundariesAndSecretRedaction(t: ^testing.Test) {
+	var grants = kernel.GrantStore.New()
+	let scope = kernel.GrantScope{ role: "verifier"; project: "oak"; target: "local" }
+	let wrongScope = kernel.GrantScope{ role: "admin"; project: "oak"; target: "local" }
+	let rawTok = "oak_secret_token_9876543210"
+	let rec = match grants.Issue("g-1", rawTok, scope, 1000, 2000) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("Issue failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(rec.grantId, "g-1", "grant issued")
+
+	// Boundary checks: before window, inside window, at exact expiry, wrong scope, revoked
+	match grants.Verify(rawTok, scope, 999) {
+		.NotYetValid => .()
+		_ => t.Fail("expected NotYetValid at issuedAtMs - 1")
+	}
+	match grants.Verify(rawTok, scope, 1000) {
+		.Allowed(r) => t.Equal(r.grantId, "g-1", "allowed at issuedAtMs")
+		_ => t.Fail("expected Allowed at issuedAtMs")
+	}
+	match grants.Verify(rawTok, scope, 2000) {
+		.Expired => .()
+		_ => t.Fail("expected Expired at exact expiresAtMs")
+	}
+	match grants.Verify(rawTok, wrongScope, 1500) {
+		.ScopeMismatch => .()
+		_ => t.Fail("expected ScopeMismatch")
+	}
+	match grants.Verify(rawTok + "X", scope, 1500) {
+		.InvalidToken => .()
+		_ => t.Fail("expected InvalidToken on tampered token")
+	}
+	grants.Revoke("g-1")
+	match grants.Verify(rawTok, scope, 1500) {
+		.Revoked => .()
+		_ => t.Fail("expected Revoked after Revoke")
+	}
+
+	// Secret redaction must scrub Authorization, Cookie, URL token, and JSON access_token
+	let redactor = world.Redactor.Default()
+	let scrubbed = redactor.RedactText("Authorization: Bearer " + rawTok + """
+
+		GET /v1/run?api_key=sk_live_abc123&ok=1
+		{"access_token":"at_secret_99"}
+		""")
+	t.Assert(!scrubbed.Contains(rawTok), "bearer token redacted")
+	t.Assert(!scrubbed.Contains("sk_live_abc123"), "query api_key redacted")
+	t.Assert(!scrubbed.Contains("at_secret_99"), "json access_token redacted")
+}

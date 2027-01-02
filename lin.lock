@@ -63,9 +63,9 @@ deps = ["regex"]
 name = "mcp"
 git = "https://github.com/lin-community/mcp.git"
 requested = "version:>=0.1.6"
-rev = "a45a59e033bd2ec0250aa983be0132b172057fa6"
+rev = "3424ed7c06739b914ff61c74a7a2c273a49809ed"
 pkg = "lin-community/mcp"
-version = "0.1.7"
+version = "0.1.8"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["json_schema", "smart_http"]
 
@@ -83,9 +83,9 @@ deps = ["bytes", "net_pkt"]
 name = "net_pkt"
 git = "https://github.com/lin-community/net-pkt.git"
 requested = "version:^0.1.1"
-rev = "ff93c7e1f29ef637faedeecf642c1572db25fcd3"
+rev = "ece81de7b58b34811fd110c34eefe4447acfc2e7"
 pkg = "lin-community/net-pkt"
-version = "0.1.2"
+version = "0.1.3"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
@@ -120,18 +120,18 @@ deps = ["bytes", "smart_socket"]
 name = "smart_socket"
 git = "https://github.com/lin-community/smart-socket.git"
 requested = "version:>=0.2.6"
-rev = "df525afb119d4926b3bc5d25fd7af09b3a323168"
+rev = "a16e4eafc3059c1f6141ad88fc5a2943bedf5ca9"
 pkg = "lin-community/smart-socket"
-version = "0.2.9"
+version = "0.2.10"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "ssh"
 git = "https://github.com/lin-community/ssh.git"
 requested = "version:>=0.2.0"
-rev = "a64b032b3795cbfe9ad17af2de4398dd76207ae8"
+rev = "3473957d0ab71192c08b05a2d9fca9b793bf4023"
 pkg = "lin-community/ssh"
-version = "0.3.0"
+version = "0.3.1"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["pqc"]
 
@@ -139,18 +139,18 @@ deps = ["pqc"]
 name = "storage"
 git = "https://github.com/lin-community/storage.git"
 requested = "version:>=0.1.0"
-rev = "99175993e5eea20741b9dc69eb7b914f54208dc8"
+rev = "d04a23d217a3cc7f311075b00f4513e7e183ae2c"
 pkg = "lin-community/storage"
-version = "0.1.4"
+version = "0.1.5"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "sysinfo"
 git = "https://github.com/lin-community/sysinfo.git"
 requested = "version:>=0.2.0"
-rev = "50d185fbe55d720b9e0052eedb4fa21c6827a605"
+rev = "484cfd50b5dfaf3b2b39cf5511a8ac1cb8f28733"
 pkg = "lin-community/sysinfo"
-version = "0.2.1"
+version = "0.2.2"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
@@ -186,9 +186,9 @@ deps = ["fs_bare", "net_bare"]
 name = "xml"
 git = "https://github.com/lin-community/xml.git"
 requested = "version:>=0.1.5"
-rev = "31fb53635a9bcf579df62ebedb9aae183cb584f6"
+rev = "757ee7f49df8fcdbe0c062b0829a4e2080deabfa"
 pkg = "lin-community/xml"
-version = "0.1.6"
+version = "0.1.7"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]

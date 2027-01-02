@@ -1,4 +1,4 @@
-# oakbox（橡盒）`v0.2.2`
+# oakbox（橡盒）`v0.2.3`
 
 **100% 纯 Lin（`[pure]`）一盒两用 CLI 与库**（完整对标 `simbox` 双主线）：
 
@@ -42,7 +42,7 @@ lin build --opt speed -o oakbox ./cmd/oakbox
 ./oakbox setup iphone --dry-run --json
 ```
 
-Linux 无 Mac iOS/macOS 编排示例（`v0.2.2`）：
+Linux 无 Mac iOS/macOS 编排示例（`v0.2.3`）：
 
 ```bash
 # 引擎基线检查、宿主机虚拟化审计与零 root 着色器缓存调优

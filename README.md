@@ -1,4 +1,4 @@
-# oakbox (橡盒) `v0.2.2`
+# oakbox (橡盒) `v0.2.3`
 
 **100% Pure-Lin (`[pure]`) two-in-one CLI and library** (`simbox` dual-core parity):
 
@@ -42,7 +42,7 @@ Run the self-contained end-to-end demo and host readiness check:
 ./oakbox setup iphone --dry-run --json
 ```
 
-Linux-without-Mac iOS/macOS orchestration (`v0.2.2`):
+Linux-without-Mac iOS/macOS orchestration (`v0.2.3`):
 
 ```bash
 # Engine baselines, host virtualization audit & zero-root shader cache
